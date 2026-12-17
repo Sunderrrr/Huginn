@@ -20,7 +20,7 @@
     "qrcode": "^1.5.4",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
-    "react-router-dom": "^6.30.6"
+    "react-router-dom": "^7.18.8"
   },
   "devDependencies": {
     "@testing-library/jest-dom": "^6.4.8",
@@ -37,7 +37,7 @@
     "eslint-plugin-react-refresh": "^0.4.9",
     "jsdom": "^24.1.1",
     "typescript": "^5.5.3",
-    "vite": "^5.4.0",
-    "vitest": "^2.0.5"
+    "vite": "^8.4.4",
+    "vitest": "^5.1.2"
   }
 }
