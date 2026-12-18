@@ -4,6 +4,7 @@ import { startAuthentication } from "@simplewebauthn/browser";
 import { api, setToken } from "../api/client";
 import { useMe } from "../api/hooks";
 import type { LoginChallenge, User } from "../api/types";
+import { loginKind } from "./loginResult";
 
 interface TokenResponse {
   access_token: string;
@@ -16,7 +17,8 @@ interface OIDCStart {
 export type LoginResult =
   | { kind: "ok" }
   | { kind: "mfa"; methods: string[] }
-  | { kind: "mfa_setup"; methods: string[] };
+  | { kind: "mfa_setup"; methods: string[] }
+  | { kind: "passkey" };
 
 interface AuthValue {
   user: User | null;
@@ -57,13 +59,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         username,
         password,
       });
-      if (res.mfa_required) {
+      const kind = loginKind(res);
+      if (kind === "passkey") return { kind };
+      if (kind === "mfa") {
         setChallengeToken(res.challenge_token);
-        return { kind: "mfa", methods: res.methods };
+        return { kind, methods: res.methods };
       }
-      if (res.mfa_setup_required) {
+      if (kind === "mfa_setup") {
         setSetupToken(res.challenge_token);
-        return { kind: "mfa_setup", methods: res.methods };
+        return { kind, methods: res.methods };
       }
       await adopt(res.access_token);
       return { kind: "ok" };

@@ -249,7 +249,8 @@ export interface AuthConfig {
 export interface LoginChallenge {
   mfa_required?: boolean;
   mfa_setup_required?: boolean;
-  challenge_token: string;
+  /** `null` when the second factor is a passkey. */
+  challenge_token: string | null;
   methods: string[];
 }
 

@@ -194,3 +194,176 @@ async fn an_mfa_reset_revokes_the_sessions_opened_with_the_factor() {
 
     assert_eq!(me_status(&state, &token).await, StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn a_password_alone_does_not_open_an_account_that_has_a_passkey() {
+    // Audit C5: with a passkey registered, the password login must not hand
+    // out an access token; the passkey ceremony is what issues it.
+    let Some((state, _guard)) = fresh_state().await else {
+        return;
+    };
+    let user_id = make_admin(&state).await;
+    add_passkey(&state, user_id, "dGVzdC1jcmVkZW50aWFs").await;
+
+    let app = crate::routes::authapi::router(state.clone());
+    let response = tower::ServiceExt::oneshot(
+        app,
+        request(
+            "POST",
+            "/api/auth/login",
+            json!({"username": "admin", "password": PASSWORD}),
+            None,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        body.get("access_token").is_none(),
+        "password login must not issue a token to a passkey account: {body}"
+    );
+    assert_eq!(
+        body.get("challenge_token"),
+        Some(&serde_json::Value::Null),
+        "the key stays in the response, as an explicit null"
+    );
+    assert_eq!(body["mfa_required"], json!(true));
+    assert_eq!(body["methods"], json!(["passkey"]));
+}
+
+/// Register a dummy passkey for `user_id` (the login only counts them).
+async fn add_passkey(state: &AuthState, user_id: Uuid, credential_id: &str) {
+    crate::models::webauthn::create_credential(
+        &state.pool,
+        crate::models::webauthn::CredentialNew {
+            user_id,
+            name: "test key".into(),
+            credential_id: credential_id.into(),
+            public_key: vec![1, 2, 3],
+            sign_count: 0,
+            transports: None,
+            aaguid: None,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+/// `POST /api/auth/login` and return the status and the raw body.
+async fn password_login(
+    state: &AuthState,
+    username: &str,
+    password: &str,
+) -> (StatusCode, axum::body::Bytes) {
+    let app = crate::routes::authapi::router(state.clone());
+    let response = tower::ServiceExt::oneshot(
+        app,
+        request(
+            "POST",
+            "/api/auth/login",
+            json!({"username": username, "password": password}),
+            None,
+        ),
+    )
+    .await
+    .unwrap();
+    let status = response.status();
+    (
+        status,
+        response.into_body().collect().await.unwrap().to_bytes(),
+    )
+}
+
+#[tokio::test]
+async fn a_wrong_password_on_a_passkey_account_looks_like_any_wrong_password() {
+    // Audit C5: the "passkey required" answer comes only after a correct
+    // password; a wrong one must not reveal that the account has a passkey.
+    let Some((state, _guard)) = fresh_state().await else {
+        return;
+    };
+    let with_passkey = make_admin(&state).await;
+    add_passkey(&state, with_passkey, "d3JvbmctcGFzc3dvcmQ").await;
+    crate::models::user::create(
+        &state.pool,
+        UserNew {
+            username: "plain".into(),
+            password_hash: Some(crate::security::hash_password(PASSWORD).unwrap()),
+            role: UserRole::Admin,
+            is_active: true,
+            ..UserNew::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let (status_passkey, body_passkey) = password_login(&state, "admin", "wrong password").await;
+    let (status_plain, body_plain) = password_login(&state, "plain", "wrong password").await;
+    assert_eq!(status_passkey, StatusCode::UNAUTHORIZED);
+    assert_eq!(status_plain, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        body_passkey, body_plain,
+        "same 401 body with or without a passkey"
+    );
+    assert!(!String::from_utf8_lossy(&body_passkey).contains("passkey"));
+}
+
+#[tokio::test]
+async fn an_ldap_account_with_a_passkey_gets_no_token_from_the_password() {
+    // Audit C5, LDAP path: a directory bind is still only a first factor.
+    // No directory runs in the tests, so this drives the second-factor step
+    // that the LDAP branch of `login` calls, with a real LDAP-origin account.
+    let Some((state, _guard)) = fresh_state().await else {
+        return;
+    };
+    let user = crate::services::ldap::upsert_ldap_user(
+        &state.pool,
+        "uid=alice,ou=users,dc=example,dc=test",
+        "alice",
+        Some("alice@example.test"),
+    )
+    .await
+    .unwrap();
+    add_passkey(&state, user.id, "bGRhcC1wYXNza2V5").await;
+
+    let response = crate::routes::authapi::auth::second_factor_step(
+        &state,
+        Some("127.0.0.1".into()),
+        user,
+        state.config.require_admin_mfa,
+    )
+    .await
+    .unwrap();
+    let body = serde_json::to_value(&response.0).unwrap();
+    assert!(
+        body.get("access_token").is_none(),
+        "LDAP password login must not issue a token to a passkey account: {body}"
+    );
+    assert_eq!(body["mfa_required"], json!(true));
+    assert_eq!(body["methods"], json!(["passkey"]));
+}
+
+#[tokio::test]
+async fn an_account_with_totp_and_a_passkey_gets_a_challenge_never_a_token() {
+    let Some((state, _guard)) = fresh_state().await else {
+        return;
+    };
+    let user_id = make_admin(&state).await;
+    add_passkey(&state, user_id, "dG90cC1hbmQtcGFzc2tleQ").await;
+    sqlx::query("UPDATE users SET totp_enabled = true WHERE id = $1")
+        .bind(user_id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+    let (status, body) = password_login(&state, "admin", PASSWORD).await;
+    assert_eq!(status, StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        body.get("access_token").is_none(),
+        "TOTP + passkey account must get a challenge: {body}"
+    );
+    assert_eq!(body["mfa_required"], json!(true));
+    assert!(!body["challenge_token"].as_str().unwrap().is_empty());
+}

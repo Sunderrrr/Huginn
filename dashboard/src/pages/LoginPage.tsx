@@ -47,6 +47,8 @@ export function LoginPage() {
       if (res.kind === "ok") return navigate("/");
       if (res.kind === "mfa") return setStep("mfa");
       if (res.kind === "mfa_setup") return setStep("setup");
+      // Passkey account: the password is checked, the passkey issues the token.
+      if (res.kind === "passkey") return passkey();
     } catch (err) {
       toast("err", err instanceof ApiError ? err.message : "login failed");
     } finally {

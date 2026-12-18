@@ -6,6 +6,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+- **A password alone no longer opens an account that has a passkey.** The
+  password login (local or LDAP) used to return an access token even when a
+  passkey was registered, so the passkey protected nothing. It now answers
+  `mfa_required` with `methods: ["passkey"]` and `challenge_token: null`, for
+  every role, and the passkey ceremony issues the token. Accounts with TOTP
+  keep the TOTP challenge. API clients that log in with a password to a
+  passkey account must run the passkey ceremony.
+
 ### Fixed
 - **A Windows worker could keep running with a stale identity.** After a
   re-enrollment, the running service still held the previous (revoked)

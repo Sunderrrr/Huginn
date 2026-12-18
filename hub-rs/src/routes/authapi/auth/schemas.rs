@@ -33,7 +33,8 @@ impl LoginRequest {
 pub struct LoginChallengeResponse {
     pub mfa_required: bool,
     pub mfa_setup_required: bool,
-    pub challenge_token: String,
+    /// `null` when the second factor is a passkey: that ceremony needs none.
+    pub challenge_token: Option<String>,
     pub methods: Vec<String>,
 }
 
@@ -43,7 +44,7 @@ impl LoginChallengeResponse {
         Self {
             mfa_required: true,
             mfa_setup_required: false,
-            challenge_token,
+            challenge_token: Some(challenge_token),
             methods: vec!["totp".into(), "backup".into()],
         }
     }
@@ -53,8 +54,20 @@ impl LoginChallengeResponse {
         Self {
             mfa_required: false,
             mfa_setup_required: true,
-            challenge_token,
+            challenge_token: Some(challenge_token),
             methods: vec!["totp".into(), "webauthn".into()],
+        }
+    }
+
+    /// Password OK on an account that has a passkey: no challenge token is
+    /// issued, the client runs the passkey ceremony, which issues the access
+    /// token (audit C5).
+    pub fn passkey_required() -> Self {
+        Self {
+            mfa_required: true,
+            mfa_setup_required: false,
+            challenge_token: None,
+            methods: vec!["passkey".into()],
         }
     }
 }
