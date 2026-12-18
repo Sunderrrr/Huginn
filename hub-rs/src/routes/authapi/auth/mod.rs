@@ -104,6 +104,9 @@ async fn auth_config(State(state): State<AuthState>) -> Result<Json<AuthConfigRe
 pub(crate) enum LoginOutcome {
     /// User with TOTP enabled: challenge token (scope `mfa`).
     MfaChallenge,
+    /// User with a passkey and no TOTP: no token; the passkey ceremony
+    /// (`/api/auth/mfa/webauthn/login/*`) is what issues it (audit C5).
+    PasskeyRequired,
     /// Admin without any factor (and `require_admin_mfa`): setup token.
     MfaSetupRequired,
     /// No second factor needed: issue an access token.
@@ -118,8 +121,10 @@ pub(crate) fn decide_second_factor(
     if user.totp_enabled {
         return LoginOutcome::MfaChallenge;
     }
-    let has_mfa = user.totp_enabled || passkey_count > 0;
-    if user.is_admin() && require_admin_mfa && !has_mfa {
+    if passkey_count > 0 {
+        return LoginOutcome::PasskeyRequired;
+    }
+    if user.is_admin() && require_admin_mfa {
         return LoginOutcome::MfaSetupRequired;
     }
     LoginOutcome::IssueToken
@@ -253,15 +258,28 @@ async fn login(
         .map(|r| r.require_admin_mfa)
         .unwrap_or(state.config.require_admin_mfa);
 
+    let ip = client_ip(&headers, &state.config, peer_addr(peer));
+    second_factor_step(&state, ip, user, require_admin_mfa).await
+}
+
+/// Second-factor step, shared by the local and the LDAP first factor: the
+/// answer depends only on the account, never on where the password was
+/// checked (audit C5).
+pub(crate) async fn second_factor_step(
+    state: &AuthState,
+    ip: Option<String>,
+    user: crate::models::user::User,
+    require_admin_mfa: bool,
+) -> Result<Json<LoginResponse>, ApiError> {
     if user.totp_enabled {
         record_audit(
-            &state,
+            state,
             AuditNew::new(
                 ActorType::User,
                 user.id.to_string(),
                 "login_password_ok_mfa_pending",
             ),
-            client_ip(&headers, &state.config, peer_addr(peer)),
+            ip.clone(),
         )
         .await?;
         let challenge_token = state
@@ -278,24 +296,37 @@ async fn login(
         )));
     }
 
-    let passkey_count = if user.is_admin() && require_admin_mfa {
-        crate::models::webauthn::count_credentials(&state.pool, user.id)
-            .await
-            .map_err(db_err)?
-    } else {
-        0
-    };
+    // Every account, not only admins: a registered passkey is always asked for.
+    let passkey_count = crate::models::webauthn::count_credentials(&state.pool, user.id)
+        .await
+        .map_err(db_err)?;
     match decide_second_factor(&user, require_admin_mfa, passkey_count) {
+        // Passkey account: the password alone never yields a token.
+        LoginOutcome::PasskeyRequired => {
+            record_audit(
+                state,
+                AuditNew::new(
+                    ActorType::User,
+                    user.id.to_string(),
+                    "login_password_ok_passkey_pending",
+                ),
+                ip.clone(),
+            )
+            .await?;
+            Ok(Json(LoginResponse::Challenge(
+                LoginChallengeResponse::passkey_required(),
+            )))
+        }
         // Admin without any factor must enrol before getting an access token.
         LoginOutcome::MfaSetupRequired => {
             record_audit(
-                &state,
+                state,
                 AuditNew::new(
                     ActorType::User,
                     user.id.to_string(),
                     "login_password_ok_mfa_setup_required",
                 ),
-                client_ip(&headers, &state.config, peer_addr(peer)),
+                ip.clone(),
             )
             .await?;
             let challenge_token = state
@@ -313,12 +344,12 @@ async fn login(
         }
         LoginOutcome::MfaChallenge | LoginOutcome::IssueToken => {
             record_audit(
-                &state,
+                state,
                 AuditNew::new(ActorType::User, user.id.to_string(), "login"),
-                client_ip(&headers, &state.config, peer_addr(peer)),
+                ip.clone(),
             )
             .await?;
-            Ok(Json(LoginResponse::Token(token_response(&state, &user)?)))
+            Ok(Json(LoginResponse::Token(token_response(state, &user)?)))
         }
     }
 }
@@ -560,18 +591,40 @@ mod tests {
             decide_second_factor(&admin, true, 0),
             LoginOutcome::MfaSetupRequired
         );
-        // ...but not when MFA is not required, when a passkey exists, or for non-admins.
+        // ...but not when MFA is not required, or for non-admins without a factor.
         assert_eq!(
             decide_second_factor(&admin, false, 0),
             LoginOutcome::IssueToken
         );
         assert_eq!(
-            decide_second_factor(&admin, true, 1),
-            LoginOutcome::IssueToken
-        );
-        assert_eq!(
             decide_second_factor(&sample_user(UserRole::Readonly), true, 0),
             LoginOutcome::IssueToken
+        );
+    }
+
+    #[test]
+    fn a_password_alone_never_opens_an_account_that_has_a_passkey() {
+        // Audit C5: a passkey that counts toward `require_admin_mfa` must
+        // also be asked for at login, otherwise a stolen password is enough.
+        let admin = sample_user(UserRole::Admin);
+        assert_eq!(
+            decide_second_factor(&admin, true, 1),
+            LoginOutcome::PasskeyRequired
+        );
+        assert_eq!(
+            decide_second_factor(&admin, false, 1),
+            LoginOutcome::PasskeyRequired
+        );
+        assert_eq!(
+            decide_second_factor(&sample_user(UserRole::Operator), true, 2),
+            LoginOutcome::PasskeyRequired
+        );
+        // TOTP keeps its own challenge when both factors exist.
+        let mut both = sample_user(UserRole::Admin);
+        both.totp_enabled = true;
+        assert_eq!(
+            decide_second_factor(&both, true, 1),
+            LoginOutcome::MfaChallenge
         );
     }
 
