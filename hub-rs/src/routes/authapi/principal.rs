@@ -258,9 +258,13 @@ pub(crate) async fn enrolling_actor(
     if is_setup && !allow_setup {
         return Err(ApiError::unauthorized("setup token not valid here"));
     }
-    load_active_user(state, user_id)
-        .await
-        .map(|u| (u, is_setup))
+    let user = load_active_user(state, user_id).await?;
+    // `mfa_setup` tokens carry no epoch yet (C15 will add it), so forced
+    // first-time setup must stay possible after an epoch bump.
+    if !is_setup && !crate::security::session_is_current(&payload, user.session_epoch) {
+        return Err(ApiError::unauthorized("session revoked"));
+    }
+    Ok((user, is_setup))
 }
 
 // ---------------------------------------------------------------------------

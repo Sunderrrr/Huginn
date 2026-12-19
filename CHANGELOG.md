@@ -34,6 +34,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   comes from an explicitly trusted proxy (proxy trust enabled, proxy list
   configured and matching the peer), and keeps the direct peer otherwise, so a
   forged `X-Forwarded-For` still cannot buy extra attempts.
+- **A revoked session can no longer enroll MFA factors.** Logging out, changing
+  the password or resetting MFA now also blocks a stolen access token from
+  registering a passkey or starting TOTP enrollment; those endpoints answer
+  401 `session revoked` like the rest of the API. Forced first-time MFA setup
+  tokens keep working.
 - **A password alone no longer opens an account that has a passkey.** The
   password login (local or LDAP) used to return an access token even when a
   passkey was registered, so the passkey protected nothing. It now answers
