@@ -40,12 +40,17 @@ fn normalize(v: &Value) -> Value {
         Value::Array(items) => Value::Array(items.iter().map(normalize).collect()),
         Value::Object(map) => Value::Object(
             map.iter()
-                // `backup_s3_*`, `enrollment_base_url`, `browser_engine_*`
-                // and `browser_enabled` were added after the reference
-                // goldens were captured; the parity suite predates them.
+                // `backup_s3_*`, `backup_age_recipient`,
+                // `backup_allow_unencrypted`, `enrollment_base_url`,
+                // `browser_engine_*` and `browser_enabled` were added after the
+                // reference goldens were captured; the parity suite predates
+                // them. Use exact names for the backup settings so neither
+                // masks other `backup_*` fields.
                 .filter(|(k, _)| {
                     let key = k.as_str();
                     !key.starts_with("backup_s3_")
+                        && key != "backup_age_recipient"
+                        && key != "backup_allow_unencrypted"
                         && !key.starts_with("browser_engine_")
                         && key != "browser_enabled"
                         && key != "enrollment_base_url"
@@ -508,6 +513,20 @@ mod tests {
             normalize_str("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcdefghijklmnopqrstuvwxyz"),
             "<JWT>"
         );
+    }
+
+    #[test]
+    fn normalize_strips_post_golden_backup_settings() {
+        let input = json!({
+            "backup_age_recipient": "age1example",
+            "backup_allow_unencrypted": false,
+            "backup_other": "kept",
+        });
+        let out = normalize(&input);
+        let obj = out.as_object().unwrap();
+        assert!(!obj.contains_key("backup_age_recipient"));
+        assert!(!obj.contains_key("backup_allow_unencrypted"));
+        assert_eq!(obj.get("backup_other"), Some(&json!("kept")));
     }
 
     #[test]
