@@ -1185,6 +1185,38 @@ mod claim_reauthorize_tests {
         .unwrap()
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn new_schedule(
+        pool: &PgPool,
+        name: &str,
+        task_kind: &str,
+        action_name: Option<&str>,
+        params: serde_json::Value,
+        command: Option<&str>,
+        target_kind: &str,
+        target_vm_id: Option<Uuid>,
+        target_tag_id: Option<Uuid>,
+    ) -> scheduled_command::ScheduledCommand {
+        scheduled_command::create(
+            pool,
+            scheduled_command::ScheduledCommandNew {
+                name: name.into(),
+                enabled: true,
+                target_kind: target_kind.into(),
+                target_vm_id,
+                target_tag_id,
+                task_kind: task_kind.into(),
+                action_name: action_name.map(str::to_owned),
+                params,
+                command: command.map(str::to_owned),
+                cron_expression: "0 3 * * *".into(),
+                created_by: None,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
     async fn operator_with_access(pool: &PgPool, name: &str, vm_id: Uuid) -> user::User {
         let user = user::create(
             pool,
@@ -1584,6 +1616,390 @@ mod claim_reauthorize_tests {
         .unwrap();
         let t = action_task(&pool, vm.id, "status", &format!("schedule:{}", schedule.id)).await;
         assert_claimed(&pool, vm.id, t.id).await;
+    }
+
+    #[tokio::test]
+    async fn modified_schedule_command_cancels_queued_task_with_schedule_changed() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let vm = active_vm(&pool, "vm-schedule-cmd").await;
+        vm::set_exec_mode(&pool, vm.id, ExecMode::Unrestricted)
+            .await
+            .unwrap();
+        let schedule = new_schedule(
+            &pool,
+            "nightly-cmd",
+            "command",
+            None,
+            json!({}),
+            Some("ls"),
+            "vm",
+            Some(vm.id),
+            None,
+        )
+        .await;
+        let author = format!("schedule:{}", schedule.id);
+        let refused = command_task(&pool, vm.id, "ls", &author).await;
+        make_older(&pool, refused.id).await;
+        scheduled_command::update(
+            &pool,
+            schedule.id,
+            scheduled_command::ScheduledCommandPatch {
+                command: Some("rm -rf /".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let valid = action_task(&pool, vm.id, "status", "system").await;
+        let outcome = assert_cancelled_then_valid(&pool, vm.id, refused.id, valid.id).await;
+        assert_eq!(outcome.cancelled[0].reason, "schedule changed");
+    }
+
+    #[tokio::test]
+    async fn modified_schedule_action_cancels_queued_task_with_schedule_changed() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let vm = active_vm(&pool, "vm-schedule-action").await;
+        let schedule = new_schedule(
+            &pool,
+            "nightly-action",
+            "action",
+            Some("status"),
+            json!({}),
+            None,
+            "vm",
+            Some(vm.id),
+            None,
+        )
+        .await;
+        let author = format!("schedule:{}", schedule.id);
+        let refused = action_task(&pool, vm.id, "status", &author).await;
+        make_older(&pool, refused.id).await;
+        scheduled_command::update(
+            &pool,
+            schedule.id,
+            scheduled_command::ScheduledCommandPatch {
+                action_name: Some("metrics".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let valid = action_task(&pool, vm.id, "status", "system").await;
+        let outcome = assert_cancelled_then_valid(&pool, vm.id, refused.id, valid.id).await;
+        assert_eq!(outcome.cancelled[0].reason, "schedule changed");
+    }
+
+    #[tokio::test]
+    async fn modified_schedule_params_cancels_queued_task_with_schedule_changed() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let vm = active_vm(&pool, "vm-schedule-params").await;
+        let schedule = new_schedule(
+            &pool,
+            "nightly-restart",
+            "action",
+            Some("restart_service"),
+            json!({"service": "nginx"}),
+            None,
+            "vm",
+            Some(vm.id),
+            None,
+        )
+        .await;
+        let author = format!("schedule:{}", schedule.id);
+        let refused = task::create_action_task(
+            &pool,
+            ActionTaskNew {
+                vm_id: vm.id,
+                action_name: "restart_service".into(),
+                params: json!({"service": "nginx"}),
+                timeout_seconds: 60,
+                created_by: author,
+                idempotency_key: None,
+            },
+        )
+        .await
+        .unwrap();
+        make_older(&pool, refused.id).await;
+        scheduled_command::update(
+            &pool,
+            schedule.id,
+            scheduled_command::ScheduledCommandPatch {
+                params: Some(json!({"service": "apache"})),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let valid = action_task(&pool, vm.id, "status", "system").await;
+        let outcome = assert_cancelled_then_valid(&pool, vm.id, refused.id, valid.id).await;
+        assert_eq!(outcome.cancelled[0].reason, "schedule changed");
+    }
+
+    #[tokio::test]
+    async fn retargeted_schedule_vm_cancels_queued_task_as_no_longer_targeted() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let vm = active_vm(&pool, "vm-schedule-target").await;
+        let other = active_vm(&pool, "vm-schedule-target-other").await;
+        let schedule = new_schedule(
+            &pool,
+            "nightly-target",
+            "action",
+            Some("status"),
+            json!({}),
+            None,
+            "vm",
+            Some(vm.id),
+            None,
+        )
+        .await;
+        let author = format!("schedule:{}", schedule.id);
+        let refused = action_task(&pool, vm.id, "status", &author).await;
+        make_older(&pool, refused.id).await;
+        scheduled_command::update(
+            &pool,
+            schedule.id,
+            scheduled_command::ScheduledCommandPatch {
+                target_vm_id: Some(other.id),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let valid = action_task(&pool, vm.id, "status", "system").await;
+        let outcome = assert_cancelled_then_valid(&pool, vm.id, refused.id, valid.id).await;
+        assert_eq!(
+            outcome.cancelled[0].reason,
+            "schedule no longer targets this VM"
+        );
+    }
+
+    #[tokio::test]
+    async fn schedule_tag_change_cancels_queued_task_as_no_longer_targeted() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let vm = active_vm(&pool, "vm-schedule-tag-removed").await;
+        let tag = tag::create_tag(&pool, "sched-target", "#46d39a")
+            .await
+            .unwrap();
+        tag::set_vm_tags(&pool, vm.id, &[tag.id]).await.unwrap();
+        let schedule = new_schedule(
+            &pool,
+            "nightly-tag",
+            "action",
+            Some("status"),
+            json!({}),
+            None,
+            "tag",
+            None,
+            Some(tag.id),
+        )
+        .await;
+        let author = format!("schedule:{}", schedule.id);
+        let refused = action_task(&pool, vm.id, "status", &author).await;
+        make_older(&pool, refused.id).await;
+        tag::set_vm_tags(&pool, vm.id, &[]).await.unwrap();
+        let valid = action_task(&pool, vm.id, "status", "system").await;
+        let outcome = assert_cancelled_then_valid(&pool, vm.id, refused.id, valid.id).await;
+        assert_eq!(
+            outcome.cancelled[0].reason,
+            "schedule no longer targets this VM"
+        );
+    }
+
+    #[tokio::test]
+    async fn schedule_tag_retarget_cancels_queued_task_as_no_longer_targeted() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let vm = active_vm(&pool, "vm-schedule-tag-retarget").await;
+        let tag = tag::create_tag(&pool, "sched-old", "#46d39a")
+            .await
+            .unwrap();
+        let other_tag = tag::create_tag(&pool, "sched-new", "#46d39a")
+            .await
+            .unwrap();
+        tag::set_vm_tags(&pool, vm.id, &[tag.id]).await.unwrap();
+        let schedule = new_schedule(
+            &pool,
+            "nightly-tag-retarget",
+            "action",
+            Some("status"),
+            json!({}),
+            None,
+            "tag",
+            None,
+            Some(tag.id),
+        )
+        .await;
+        let author = format!("schedule:{}", schedule.id);
+        let refused = action_task(&pool, vm.id, "status", &author).await;
+        make_older(&pool, refused.id).await;
+        scheduled_command::update(
+            &pool,
+            schedule.id,
+            scheduled_command::ScheduledCommandPatch {
+                target_tag_id: Some(other_tag.id),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let valid = action_task(&pool, vm.id, "status", "system").await;
+        let outcome = assert_cancelled_then_valid(&pool, vm.id, refused.id, valid.id).await;
+        assert_eq!(
+            outcome.cancelled[0].reason,
+            "schedule no longer targets this VM"
+        );
+    }
+
+    #[tokio::test]
+    async fn schedule_name_and_cron_changes_do_not_cancel_queued_tasks() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let vm = active_vm(&pool, "vm-schedule-renamed").await;
+        vm::set_exec_mode(&pool, vm.id, ExecMode::Unrestricted)
+            .await
+            .unwrap();
+        let action_schedule = new_schedule(
+            &pool,
+            "nightly-action-old-name",
+            "action",
+            Some("status"),
+            json!({}),
+            None,
+            "vm",
+            Some(vm.id),
+            None,
+        )
+        .await;
+        let action_task = action_task(
+            &pool,
+            vm.id,
+            "status",
+            &format!("schedule:{}", action_schedule.id),
+        )
+        .await;
+        scheduled_command::update(
+            &pool,
+            action_schedule.id,
+            scheduled_command::ScheduledCommandPatch {
+                name: Some("nightly-action-new-name".into()),
+                cron_expression: Some("5 4 * * *".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_claimed(&pool, vm.id, action_task.id).await;
+
+        let command_schedule = new_schedule(
+            &pool,
+            "nightly-cmd-old-name",
+            "command",
+            None,
+            json!({}),
+            Some("ls"),
+            "vm",
+            Some(vm.id),
+            None,
+        )
+        .await;
+        let command_task = command_task(
+            &pool,
+            vm.id,
+            "ls",
+            &format!("schedule:{}", command_schedule.id),
+        )
+        .await;
+        scheduled_command::update(
+            &pool,
+            command_schedule.id,
+            scheduled_command::ScheduledCommandPatch {
+                name: Some("nightly-cmd-new-name".into()),
+                cron_expression: Some("5 4 * * *".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_claimed(&pool, vm.id, command_task.id).await;
+    }
+
+    #[tokio::test]
+    async fn schedule_params_absence_empty_and_null_are_equivalent() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let vm = active_vm(&pool, "vm-schedule-params-null").await;
+        let schedule = new_schedule(
+            &pool,
+            "nightly-null-params",
+            "action",
+            Some("status"),
+            json!(null),
+            None,
+            "all_active",
+            None,
+            None,
+        )
+        .await;
+        let author = format!("schedule:{}", schedule.id);
+        let cases = [
+            json!({"action": "status", "timeout": 60}),
+            json!({"action": "status", "params": {}, "timeout": 60}),
+            json!({"action": "status", "params": null, "timeout": 60}),
+        ];
+        for payload in cases {
+            let t = task::insert_idempotent(
+                &pool,
+                TaskNew {
+                    vm_id: vm.id,
+                    task_type: TaskType::Action,
+                    action_name: Some("status".into()),
+                    payload,
+                    created_by: author.clone(),
+                    idempotency_key: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert_claimed(&pool, vm.id, t.id).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn claim_cancels_at_most_fifty_tasks_and_reports_more() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let vm = active_vm(&pool, "vm-claim-batch").await;
+        for i in 0..120 {
+            command_task(&pool, vm.id, &format!("id {i}"), "system").await;
+        }
+        sqlx::query("UPDATE tasks SET created_at = now() - interval '1 hour'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let valid = action_task(&pool, vm.id, "status", "system").await;
+        let outcome = task::claim_next_task(&pool, vm.id).await.unwrap();
+        assert_eq!(outcome.cancelled.len(), 50);
+        assert!(outcome.task.is_none());
+        assert!(outcome.more, "more pending tasks remain to be checked");
+        for cancelled in &outcome.cancelled {
+            assert_eq!(cancelled.reason, "exec_mode is not unrestricted");
+        }
+        let still_pending = task::get_by_id(&pool, valid.id).await.unwrap().unwrap();
+        assert_eq!(still_pending.status, TaskStatus::Pending);
     }
 
     #[tokio::test]

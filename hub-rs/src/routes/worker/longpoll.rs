@@ -89,35 +89,43 @@ pub(super) async fn next_task(
             let events = Arc::clone(&state.events);
             let bus = Arc::clone(&state.bus);
             async move {
-                let outcome = crate::models::task::claim_next_task(&pool, vm_id)
-                    .await
-                    .map_err(db_err)?;
-                if !outcome.cancelled.is_empty() {
-                    for cancelled in &outcome.cancelled {
-                        let mut entry = crate::models::audit::AuditNew::new(
-                            crate::models::ActorType::System,
-                            "system",
-                            "task_cancelled",
-                        );
-                        entry.vm_id = Some(vm_id);
-                        entry.detail = serde_json::json!({
-                            "task_id": cancelled.id.to_string(),
-                            "reason": cancelled.reason,
-                        });
-                        if let Err(e) = crate::routes::fleet::audit::record(&pool, entry).await {
-                            tracing::error!(
-                                task_id = %cancelled.id,
-                                error = %e,
-                                "task_cancelled audit append failed"
+                loop {
+                    let outcome = crate::models::task::claim_next_task(&pool, vm_id)
+                        .await
+                        .map_err(db_err)?;
+                    if !outcome.cancelled.is_empty() {
+                        for cancelled in &outcome.cancelled {
+                            let mut entry = crate::models::audit::AuditNew::new(
+                                crate::models::ActorType::System,
+                                "system",
+                                "task_cancelled",
                             );
+                            entry.vm_id = Some(vm_id);
+                            entry.detail = serde_json::json!({
+                                "task_id": cancelled.id.to_string(),
+                                "reason": cancelled.reason,
+                            });
+                            if let Err(e) = crate::routes::fleet::audit::record(&pool, entry).await
+                            {
+                                tracing::error!(
+                                    task_id = %cancelled.id,
+                                    error = %e,
+                                    "task_cancelled audit append failed"
+                                );
+                            }
                         }
+                        for cancelled in &outcome.cancelled {
+                            events.notify(&cancelled.id.to_string());
+                        }
+                        bus.publish_hint("tasks");
                     }
-                    for cancelled in &outcome.cancelled {
-                        events.notify(&cancelled.id.to_string());
+                    if let Some(task) = outcome.task {
+                        break Ok(Some(task));
                     }
-                    bus.publish_hint("tasks");
+                    if !outcome.more {
+                        break Ok(None);
+                    }
                 }
-                Ok(outcome.task)
             }
         },
     )
@@ -524,5 +532,103 @@ mod tests {
             .expect("dashboard hint published")
             .unwrap();
         assert_eq!(hint, serde_json::json!({"type": "tasks"}));
+    }
+
+    #[tokio::test]
+    async fn next_task_claims_past_many_cancelled_tasks_in_one_call() {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let _guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = crate::db::connect(&url, 4).await.expect("connect");
+        sqlx::query("DROP SCHEMA public CASCADE")
+            .execute(&pool)
+            .await
+            .expect("drop schema");
+        sqlx::query("CREATE SCHEMA public")
+            .execute(&pool)
+            .await
+            .expect("create schema");
+        crate::db::run_migrations(&pool).await.expect("migrations");
+
+        let config = crate::config::Config {
+            require_tls: false,
+            ..crate::config::Config::default()
+        };
+        let state = WorkerState::new(pool.clone(), config);
+        let app = router(state.clone());
+
+        let secret = "s3cret-batch";
+        let mut vm_new =
+            crate::models::vm::VmNew::new("worker-batch", crate::models::WorkerArch::Amd64);
+        vm_new.worker_secret_hash = Some(state.security.hash_secret(secret));
+        let vm = crate::models::vm::create(&pool, vm_new).await.expect("vm");
+        crate::models::vm::approve(&pool, vm.id, None)
+            .await
+            .expect("approve")
+            .expect("vm exists");
+
+        for i in 0..120 {
+            crate::models::task::create_command_task(
+                &pool,
+                crate::models::task::CommandTaskNew {
+                    vm_id: vm.id,
+                    command: format!("id {i}"),
+                    timeout_seconds: 60,
+                    created_by: "system".into(),
+                    idempotency_key: None,
+                },
+            )
+            .await
+            .expect("stale task");
+        }
+        sqlx::query("UPDATE tasks SET created_at = now() - interval '1 hour'")
+            .execute(&pool)
+            .await
+            .expect("age stale tasks");
+        let valid = crate::models::task::create_action_task(
+            &pool,
+            crate::models::task::ActionTaskNew {
+                vm_id: vm.id,
+                action_name: "status".into(),
+                params: serde_json::json!({}),
+                timeout_seconds: 60,
+                created_by: "system".into(),
+                idempotency_key: None,
+            },
+        )
+        .await
+        .expect("valid task");
+
+        let request = axum::http::Request::builder()
+            .method("GET")
+            .uri("/api/worker/tasks/next?wait=0")
+            .header("x-forwarded-proto", "https")
+            .header("x-worker-id", vm.id.to_string())
+            .header("x-worker-secret", secret)
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["id"], serde_json::json!(valid.id.to_string()));
+
+        let (audit_count, distinct_tasks): (i64, i64) = sqlx::query_as(
+            "SELECT count(*), count(DISTINCT detail->>'task_id') FROM audit_log \
+             WHERE event_type = 'task_cancelled'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(audit_count, 120, "each cancelled task is audited");
+        assert_eq!(distinct_tasks, 120, "one audit entry per cancelled task");
+
+        let (cancelled_count,): (i64,) =
+            sqlx::query_as("SELECT count(*) FROM tasks WHERE status = 'cancelled'::task_status")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(cancelled_count, 120);
     }
 }
