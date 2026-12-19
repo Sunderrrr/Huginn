@@ -20,7 +20,6 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 
-use crate::config::Config;
 use crate::models::setting::Setting;
 use crate::models::user::{self, User, UserNew};
 
@@ -35,13 +34,36 @@ mod verify;
 
 use self::verify::{extract_claims, verify_id_token};
 
+#[cfg(test)]
+pub(crate) fn test_signed_id_token(
+    issuer: &str,
+    client_id: &str,
+    nonce: &str,
+) -> (String, serde_json::Value) {
+    let (key, jwk) = verify::tests::gen_rsa();
+    let token = key.sign(
+        "RS256",
+        Some("rsa-key"),
+        &serde_json::json!({
+            "sub": "subject-1",
+            "preferred_username": "alice",
+            "email": "alice@example.com",
+            "iss": issuer,
+            "aud": client_id,
+            "nonce": nonce,
+            "iat": 1_700_000_000_i64,
+            "exp": 4_000_000_000_i64,
+        }),
+    );
+    (token, jwk)
+}
+
 // ---------------------------------------------------------------------------
-// Configuration source (env `Config` or DB `Setting`)
+// Configuration source (DB `Setting`)
 // ---------------------------------------------------------------------------
 
-/// The OIDC settings a client needs. The DB row and the env `Config` expose the
-/// same attribute names, so either source maps in here — mirroring the Python
-/// `OIDCClient`, which works structurally with either `_oidc_source`.
+/// The OIDC settings a client needs, mapped from the admin-managed `Setting` row.
+/// `Setting` uses the same attribute names as the Python `OIDCClient`.
 #[derive(Clone, Default)]
 pub struct OidcConfig {
     /// Raw `oidc_enabled` flag (the full `is_enabled` check adds issuer + id).
@@ -69,17 +91,6 @@ impl std::fmt::Debug for OidcConfig {
 }
 
 impl OidcConfig {
-    pub fn from_config(c: &Config) -> Self {
-        Self {
-            enabled: c.oidc_enabled,
-            issuer: c.oidc_issuer.clone(),
-            client_id: c.oidc_client_id.clone(),
-            client_secret: c.oidc_client_secret.clone(),
-            redirect_url: c.oidc_redirect_url.clone(),
-            post_login_redirect: c.oidc_post_login_redirect.clone(),
-        }
-    }
-
     pub fn from_setting(s: &Setting) -> Self {
         Self {
             enabled: s.oidc_enabled,
@@ -833,7 +844,7 @@ mod tests {
 
     #[test]
     fn enabled_requires_flag_and_issuer_and_client_id() {
-        let mut cfg = OidcConfig::from_config(&Config::default());
+        let mut cfg = OidcConfig::default();
         assert!(!cfg.is_enabled(), "disabled by default");
         cfg.enabled = true;
         assert!(!cfg.is_enabled(), "missing issuer + client id");
@@ -847,7 +858,7 @@ mod tests {
     fn client_secret_never_appears_in_debug_output() {
         let cfg = OidcConfig {
             client_secret: "super-secret-value".into(),
-            ..OidcConfig::from_config(&Config::default())
+            ..OidcConfig::default()
         };
         let dbg = format!("{cfg:?}");
         assert!(

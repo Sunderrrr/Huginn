@@ -13,6 +13,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   whole channel or inject a link. Those fields are now escaped, newlines and
   control characters are flattened, and the Discord payload disables mention
   parsing; the generic webhook keeps its structured raw fields.
+- **OIDC now follows the admin settings instead of the environment.** Disabling
+  OIDC in the web app still left `/api/auth/oidc/login` and `/api/auth/oidc/callback`
+  active when `HUGINN_OIDC_*` enabled it in the environment, and the callback
+  could fall back to an environment post-login redirect. Both endpoints now
+  answer 404 without contacting the provider unless OIDC is enabled in the
+  settings row, the post-login redirect comes only from that row, and the
+  environment variables merely seed it on first boot.
 - **Webhook URLs are now masked in the settings audit log.** `PUT /api/settings`
   recorded `discord_webhook_url` and `generic_webhook_url` in clear, exposing
   their tokens to any operator who could read the audit. Both are now written

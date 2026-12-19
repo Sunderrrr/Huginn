@@ -37,17 +37,20 @@ pub(super) struct OidcCallbackQuery {
 const OIDC_STATE_COOKIE: &str = "huginn_oidc_state";
 const OIDC_NONCE_COOKIE: &str = "huginn_oidc_nonce";
 
-/// Prefer the admin-configured DB settings row; fall back to env config
-/// (`auth._oidc_source`). Both sources expose the same OIDC attribute names, so
-/// [`OidcConfig`] works with either.
+/// OIDC is configured exclusively from the admin-managed settings row; the
+/// environment only seeds that row on first boot.
 async fn oidc_source(state: &AuthState) -> Result<OidcConfig, ApiError> {
     let row = crate::models::setting::get_settings_row(&state.pool)
         .await
         .map_err(db_err)?;
-    Ok(match &row {
-        Some(r) if r.oidc_enabled => OidcConfig::from_setting(r),
-        _ => OidcConfig::from_config(&state.config),
-    })
+    let Some(row) = row else {
+        return Err(ApiError::not_found("OIDC is not enabled"));
+    };
+    let config = OidcConfig::from_setting(&row);
+    if !config.is_enabled() {
+        return Err(ApiError::not_found("OIDC is not enabled"));
+    }
+    Ok(config)
 }
 
 /// Read a named cookie from the `Cookie` request header.
@@ -192,14 +195,7 @@ pub(super) async fn oidc_callback(
     let is_prod = state.config.is_prod();
     // If a SPA dashboard URL is configured, hand the token back via the URL
     // fragment (never logged by servers/proxies) and redirect the browser there.
-    let post_login_redirect = {
-        let src = client.config().post_login_redirect.as_str();
-        if !src.is_empty() {
-            src.to_owned()
-        } else {
-            state.config.oidc_post_login_redirect.clone()
-        }
-    };
+    let post_login_redirect = client.config().post_login_redirect.clone();
     if !post_login_redirect.is_empty() {
         let mut resp_headers = HeaderMap::new();
         let location = format!("{post_login_redirect}#access_token={}", token.access_token);

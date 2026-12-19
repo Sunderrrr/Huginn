@@ -8,12 +8,15 @@
 //! Skipped unless `HUGINN_TEST_DATABASE_URL` is set.
 use crate::config::Config;
 use crate::models::enums::UserRole;
+use crate::models::setting::SettingValues;
 use crate::models::user::UserNew;
 use crate::routes::authapi::AuthState;
 use axum::body::Body;
 use axum::http::StatusCode;
 use http_body_util::BodyExt;
 use serde_json::json;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use uuid::Uuid;
 
 const PASSWORD: &str = "correct horse battery";
@@ -642,4 +645,291 @@ async fn a_refused_passkey_delete_keeps_the_session() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
     assert_eq!(me_status(&state, &token).await, StatusCode::OK);
+}
+
+// ---------------------------------------------------------------------------
+// OIDC: the admin settings row is the only source of truth
+// ---------------------------------------------------------------------------
+
+async fn response_json(response: axum::response::Response) -> serde_json::Value {
+    let bytes = Body::collect(response.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    serde_json::from_slice(&bytes).unwrap_or(json!(null))
+}
+
+#[derive(Clone)]
+struct MockIdp {
+    discovery: serde_json::Value,
+    jwks: serde_json::Value,
+    token: serde_json::Value,
+}
+
+async fn mock_discovery(
+    axum::extract::State(idp): axum::extract::State<MockIdp>,
+) -> axum::Json<serde_json::Value> {
+    axum::Json(idp.discovery)
+}
+
+async fn mock_jwks(
+    axum::extract::State(idp): axum::extract::State<MockIdp>,
+) -> axum::Json<serde_json::Value> {
+    axum::Json(idp.jwks)
+}
+
+async fn mock_token(
+    axum::extract::State(idp): axum::extract::State<MockIdp>,
+) -> axum::Json<serde_json::Value> {
+    axum::Json(idp.token)
+}
+
+fn spawn_mock_idp(listener: tokio::net::TcpListener, idp: MockIdp) {
+    use axum::routing::{get, post};
+
+    let app = axum::Router::new()
+        .route("/.well-known/openid-configuration", get(mock_discovery))
+        .route("/jwks", get(mock_jwks))
+        .route("/token", post(mock_token))
+        .with_state(idp);
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+}
+
+#[tokio::test]
+async fn oidc_disabled_in_settings_ignores_env_config_and_blocks_network() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let issuer = format!("http://{addr}");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let app = axum::Router::new().fallback(move || {
+        let counter = counter.clone();
+        async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            (StatusCode::INTERNAL_SERVER_ERROR, "unexpected IdP request")
+        }
+    });
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let Some((state, _guard)) = fresh_state_with(Config {
+        oidc_enabled: true,
+        oidc_issuer: issuer.clone(),
+        oidc_client_id: "client-1".into(),
+        oidc_client_secret: "secret".into(),
+        oidc_redirect_url: "http://localhost:8000/api/auth/oidc/callback".into(),
+        oidc_post_login_redirect: "http://localhost:5173/login".into(),
+        ..Config::default()
+    })
+    .await
+    else {
+        return;
+    };
+    crate::models::setting::upsert(
+        &state.pool,
+        SettingValues {
+            oidc_enabled: false,
+            oidc_issuer: issuer.clone(),
+            oidc_client_id: "client-1".into(),
+            oidc_client_secret: Some("secret".into()),
+            oidc_redirect_url: "http://localhost:8000/api/auth/oidc/callback".into(),
+            ..SettingValues::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let login = axum::http::Request::builder()
+        .uri("/api/auth/oidc/login")
+        .body(Body::empty())
+        .unwrap();
+    let login = tower::ServiceExt::oneshot(crate::routes::authapi::router(state.clone()), login)
+        .await
+        .unwrap();
+    let login_status = login.status();
+    let login_body = response_json(login).await;
+
+    let callback = axum::http::Request::builder()
+        .uri("/api/auth/oidc/callback?code=abc&state=st-1")
+        .header("cookie", "huginn_oidc_state=st-1; huginn_oidc_nonce=n-1")
+        .body(Body::empty())
+        .unwrap();
+    let callback =
+        tower::ServiceExt::oneshot(crate::routes::authapi::router(state.clone()), callback)
+            .await
+            .unwrap();
+    let callback_status = callback.status();
+    let callback_body = response_json(callback).await;
+
+    assert_eq!(login_status, StatusCode::NOT_FOUND, "{login_body}");
+    assert_eq!(
+        login_body,
+        json!({"detail": "OIDC is not enabled"}),
+        "login must report disabled OIDC"
+    );
+    assert_eq!(callback_status, StatusCode::NOT_FOUND, "{callback_body}");
+    assert_eq!(
+        callback_body,
+        json!({"detail": "OIDC is not enabled"}),
+        "callback must report disabled OIDC"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "a disabled OIDC setting must never contact the provider"
+    );
+
+    // A missing settings row is disabled too, even with env OIDC configured.
+    sqlx::query("DELETE FROM settings")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let login = axum::http::Request::builder()
+        .uri("/api/auth/oidc/login")
+        .body(Body::empty())
+        .unwrap();
+    let login = tower::ServiceExt::oneshot(crate::routes::authapi::router(state), login)
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        response_json(login).await,
+        json!({"detail": "OIDC is not enabled"})
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn oidc_enabled_in_settings_starts_login() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let issuer = format!("http://{addr}");
+    spawn_mock_idp(
+        listener,
+        MockIdp {
+            discovery: json!({
+                "issuer": issuer,
+                "authorization_endpoint": format!("{issuer}/auth"),
+                "token_endpoint": format!("{issuer}/token"),
+                "jwks_uri": format!("{issuer}/jwks"),
+            }),
+            jwks: json!({"keys": []}),
+            token: json!({}),
+        },
+    );
+
+    let Some((state, _guard)) = fresh_state().await else {
+        return;
+    };
+    crate::models::setting::upsert(
+        &state.pool,
+        SettingValues {
+            oidc_enabled: true,
+            oidc_issuer: issuer.clone(),
+            oidc_client_id: "client-1".into(),
+            oidc_client_secret: Some("secret".into()),
+            oidc_redirect_url: "http://localhost:8000/api/auth/oidc/callback".into(),
+            ..SettingValues::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let request = axum::http::Request::builder()
+        .uri("/api/auth/oidc/login")
+        .body(Body::empty())
+        .unwrap();
+    let response = tower::ServiceExt::oneshot(crate::routes::authapi::router(state), request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response_json(response).await;
+    let url = body["authorization_url"].as_str().unwrap_or_default();
+    assert!(
+        url.starts_with(&format!("{issuer}/auth?")),
+        "login starts at the configured provider: {body}"
+    );
+    assert!(url.contains("client_id=client-1"), "{body}");
+    assert!(body["state"].as_str().is_some_and(|s| !s.is_empty()));
+}
+
+#[tokio::test]
+async fn oidc_callback_ignores_env_post_login_redirect_when_settings_empty() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let issuer = format!("http://{addr}");
+    let (id_token, jwk) =
+        crate::services::oidc::test_signed_id_token(&issuer, "client-1", "nonce-1");
+    spawn_mock_idp(
+        listener,
+        MockIdp {
+            discovery: json!({
+                "issuer": issuer,
+                "authorization_endpoint": format!("{issuer}/auth"),
+                "token_endpoint": format!("{issuer}/token"),
+                "jwks_uri": format!("{issuer}/jwks"),
+            }),
+            jwks: json!({"keys": [jwk]}),
+            token: json!({
+                "id_token": id_token,
+                "access_token": "at",
+                "token_type": "Bearer",
+            }),
+        },
+    );
+
+    let Some((state, _guard)) = fresh_state_with(Config {
+        oidc_post_login_redirect: "http://localhost:5173/login".into(),
+        ..Config::default()
+    })
+    .await
+    else {
+        return;
+    };
+    crate::models::setting::upsert(
+        &state.pool,
+        SettingValues {
+            oidc_enabled: true,
+            oidc_issuer: issuer,
+            oidc_client_id: "client-1".into(),
+            oidc_client_secret: Some("secret".into()),
+            oidc_redirect_url: "http://localhost:8000/api/auth/oidc/callback".into(),
+            oidc_post_login_redirect: String::new(),
+            ..SettingValues::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let request = axum::http::Request::builder()
+        .uri("/api/auth/oidc/callback?code=the-code&state=st-1")
+        .header(
+            "cookie",
+            "huginn_oidc_state=st-1; huginn_oidc_nonce=nonce-1",
+        )
+        .body(Body::empty())
+        .unwrap();
+    let response = tower::ServiceExt::oneshot(crate::routes::authapi::router(state), request)
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "empty settings redirect must return the token, not a redirect"
+    );
+    assert!(
+        response
+            .headers()
+            .get(axum::http::header::LOCATION)
+            .is_none(),
+        "no redirect may come from the environment fallback"
+    );
+    let body = response_json(response).await;
+    assert!(
+        body["access_token"].is_string(),
+        "callback returns the access token: {body}"
+    );
 }
