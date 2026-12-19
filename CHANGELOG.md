@@ -7,6 +7,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Security
+- **Production now refuses the shipped bootstrap admin password.** Copying
+  `deploy/.env.prod.example` kept `HUGINN_BOOTSTRAP_ADMIN_PASSWORD` set to the
+  public `CHANGE_ME_on_first_login` placeholder, creating an admin account with
+  a known password. Startup validation now rejects placeholder values and
+  passwords shorter than 12 characters while naming the variable, without ever
+  printing the value; an unset or empty value still disables the bootstrap.
 - **An invalid trusted-proxy network now stops the MCP at startup.** Entries in
   `HUGINN_MCP_TRUSTED_PROXY_CIDRS` that failed to parse were silently dropped,
   so a typo could leave the list empty and make the MCP trust client-IP headers
