@@ -179,7 +179,7 @@ mod tests {
                 .unwrap();
         let resp = handle_message(&s, &ctx, &list).await.unwrap();
         let tools_arr = resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools_arr.len(), 14, "14 tools expected");
+        assert_eq!(tools_arr.len(), 15, "15 tools expected");
         let names: Vec<&str> = tools_arr
             .iter()
             .filter_map(|t| t["name"].as_str())
@@ -189,6 +189,7 @@ mod tests {
             "get_vm_status",
             "list_actions",
             "execute_action",
+            "bulk_action",
             "execute_command",
             "trigger_update",
             "get_task",
@@ -204,6 +205,52 @@ mod tests {
         for removed in ["browser_enable", "browser_install", "browser_engine_check"] {
             assert!(!names.contains(&removed), "{removed} must not be exposed");
         }
+    }
+
+    #[tokio::test]
+    async fn hub_429_is_returned_as_a_tool_error_with_retry_after() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/vms"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(429)
+                    .insert_header("Retry-After", "7")
+                    .set_body_json(serde_json::json!({
+                        "detail": "rate limit exceeded; slow down"
+                    })),
+            )
+            .mount(&server)
+            .await;
+        let settings = crate::config::Settings {
+            hub_url: server.uri(),
+            service_token: "svc".into(),
+            user_token: String::new(),
+            transport: "stdio".into(),
+            host: "127.0.0.1".into(),
+            port: 0,
+            trust_proxy: false,
+            trusted_proxy_cidrs: vec![],
+        };
+        let s = AppState {
+            hub: Arc::new(HubClient::new(&settings)),
+            validator: Arc::new(crate::auth::TokenValidator::new(Arc::new(HubClient::new(
+                &settings,
+            )))),
+            trust_proxy: false,
+            trusted_proxies: vec![],
+            auth_limiter: Arc::new(crate::auth::AuthLimiter::new(30)),
+        };
+        let ctx = CallCtx::default();
+        let call = serde_json::from_str::<Value>(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_vms","arguments":{}}}"#,
+        )
+        .unwrap();
+        let resp = handle_message(&s, &ctx, &call).await.unwrap();
+        assert_eq!(resp["result"]["isError"], true);
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["error"]["status"], 429);
+        assert_eq!(parsed["error"]["retry_after_seconds"], 7);
     }
 
     #[tokio::test]

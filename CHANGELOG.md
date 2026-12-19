@@ -7,6 +7,17 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Security
+- **MCP tool calls now surface hub rate limits without retrying, and bulk
+  actions are restricted to named actions.** A 429 from the hub used to look
+  like a generic tool error with no wait hint, so an agent could immediately
+  hammer the hub again. The tool result now keeps `isError: true` with a short
+  message and adds `retry_after_seconds`, read from `Retry-After` (an integer
+  from 1 to 3600, or 60 when absent or unreadable), and the MCP server never
+  retries by itself. The new `bulk_action` tool targets 1-100 VMs by id or name
+  with no duplicates, validates the action name and parameters exactly like
+  `execute_action`, and refuses free-form commands and `tag_ids`; it returns
+  the hub's per-VM results as-is without waiting, and the agent follows the
+  returned task ids with `wait_for_task`.
 - **MCP tokens are capped at operator and can no longer administer the fleet
   or their own account.** An admin's MCP token used to pass admin checks, so a
   prompt-injected agent could change exec modes, settings or users, mint or

@@ -4,7 +4,7 @@
 
 use crate::hub_client::{CallCtx, HubClient, HubError};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub const INSTRUCTIONS: &str = r#"Huginn — fleet control. How to use these tools as designed:
@@ -21,7 +21,9 @@ pub const INSTRUCTIONS: &str = r#"Huginn — fleet control. How to use these too
    launching with wait=false, call wait_for_task(task_id) ONCE — it blocks
    server-side and returns the instant the worker reports a result. Only if it
    returns still-running (timeout) should you call wait_for_task again. get_task is
-   for a single one-off status check, not for busy-waiting.
+   for a single one-off status check, not for busy-waiting. Use bulk_action to
+   run one named action on up to 100 VMs: it returns one entry per VM with its
+   task_id immediately; call wait_for_task(task_id) for each task you follow.
 4. Every action is audited and attributed to your user. Stay within scope.
 5. Browser automation (Linux VMs only): browser_start executes a sequence of steps
    on a headless browser — navigate, click, type, press_key, hover, scroll,
@@ -57,6 +59,7 @@ const MAX_COMMAND_BYTES: usize = 64 * 1024;
 const MAX_ACTION_PARAMS: usize = 32;
 const MAX_PARAM_VALUE_BYTES: usize = 4 * 1024;
 const MAX_PARAM_KEY_BYTES: usize = 128;
+const MAX_BULK_VMS: usize = 100;
 
 /// Browser automation guards (defense in depth — the hub re-validates every
 /// step; these fail fast before any hub call). Exact step contract — see
@@ -328,23 +331,96 @@ pub fn tool_error(status: u16, detail: impl Into<String>) -> Value {
 }
 
 fn from_hub_error(e: HubError) -> Value {
+    if e.status_code == 429 {
+        let detail = if e.detail.trim().is_empty() || e.detail.chars().count() > 200 {
+            "rate limit exceeded; slow down".to_string()
+        } else {
+            e.detail
+        };
+        return json!({
+            "error": {
+                "status": 429,
+                "detail": detail,
+                "retry_after_seconds": e.retry_after_seconds.unwrap_or(60),
+            }
+        });
+    }
     tool_error(e.status_code, e.detail)
+}
+
+/// Validates and normalizes the `action`/`params` pair shared by
+/// `execute_action` and `bulk_action`.
+fn validate_action_args(
+    args: &HashMap<String, Value>,
+) -> Result<(String, HashMap<String, String>), Value> {
+    let Some(action) = args.get("action").and_then(Value::as_str) else {
+        return Err(tool_error(400, "action is required"));
+    };
+    if action.is_empty() || action.len() > MAX_ACTION_NAME {
+        return Err(tool_error(
+            400,
+            format!("action must be 1-{MAX_ACTION_NAME} characters"),
+        ));
+    }
+    let raw_params = match args.get("params") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(p)) => Some(p),
+        Some(_) => {
+            return Err(tool_error(400, "params must be an object of string values"));
+        }
+    };
+    let mut params = HashMap::new();
+    if let Some(p) = raw_params {
+        if p.len() > MAX_ACTION_PARAMS {
+            return Err(tool_error(
+                400,
+                format!("too many params: {} (max {MAX_ACTION_PARAMS})", p.len()),
+            ));
+        }
+        for (k, v) in p {
+            if k.len() > MAX_PARAM_KEY_BYTES {
+                return Err(tool_error(
+                    400,
+                    format!("param name exceeds {MAX_PARAM_KEY_BYTES} chars"),
+                ));
+            }
+            let Some(s) = v.as_str() else {
+                return Err(tool_error(400, format!("params[{k:?}] must be a string")));
+            };
+            if s.len() > MAX_PARAM_VALUE_BYTES {
+                return Err(tool_error(
+                    400,
+                    format!("param {k:?} exceeds {MAX_PARAM_VALUE_BYTES} bytes"),
+                ));
+            }
+            params.insert(k.clone(), s.to_string());
+        }
+    }
+    Ok((action.to_string(), params))
 }
 
 /// Accepts a VM id **or name** and returns the id. Names are stable across
 /// re-enrollment (which mints a new id), so an agent can refer to
 /// `"web-01"` instead of a UUID that may have changed. Returns a structured
 /// error dict if a name is unknown or ambiguous.
+fn canonical_uuid(s: &str) -> Option<String> {
+    uuid::Uuid::parse_str(s).ok().map(|u| u.to_string())
+}
+
 async fn resolve_vm(hub: &HubClient, ctx: &CallCtx, vm: &str) -> Result<String, Value> {
-    if uuid::Uuid::parse_str(vm).is_ok() {
-        return Ok(vm.to_string());
+    if let Some(id) = canonical_uuid(vm) {
+        return Ok(id);
     }
     let vms = match hub.list_vms(ctx, None).await {
         Ok(v) => v,
         Err(e) => return Err(from_hub_error(e)),
     };
+    resolve_vm_in_list(&vms, vm)
+}
+
+fn resolve_vm_in_list(vms: &Value, vm: &str) -> Result<String, Value> {
     let Some(list) = vms.as_array() else {
-        return Err(vms); // propagate a hub error
+        return Err(vms.clone()); // propagate a hub error
     };
     // Exact match first; fall back to case-insensitive.
     let mut matches: Vec<&Value> = list
@@ -380,12 +456,38 @@ async fn resolve_vm(hub: &HubClient, ctx: &CallCtx, vm: &str) -> Result<String, 
             format!("{:?} matches {} VMs; use the id", vm, chosen.len()),
         ));
     }
-    chosen[0]
+    let raw = chosen[0]
         .get("id")
         .and_then(Value::as_str)
         .filter(|id| safe_id(id))
-        .map(str::to_string)
-        .ok_or_else(|| tool_error(500, "VM record has no usable id"))
+        .ok_or_else(|| tool_error(500, "VM record has no usable id"))?;
+    Ok(canonical_uuid(raw).unwrap_or_else(|| raw.to_string()))
+}
+
+/// Resolves ids and names for a bulk call from a single VM list read.
+async fn resolve_vms(hub: &HubClient, ctx: &CallCtx, vms: &[String]) -> Result<Vec<String>, Value> {
+    let needs_list = vms.iter().any(|v| canonical_uuid(v).is_none());
+    let list = if needs_list {
+        match hub.list_vms(ctx, None).await {
+            Ok(v) => Some(v),
+            Err(e) => return Err(from_hub_error(e)),
+        }
+    } else {
+        None
+    };
+    let mut resolved = Vec::with_capacity(vms.len());
+    let mut seen = HashSet::new();
+    for vm in vms {
+        let id = match canonical_uuid(vm) {
+            Some(id) => id,
+            None => resolve_vm_in_list(list.as_ref().expect("VM list loaded"), vm)?,
+        };
+        if !seen.insert(id.clone()) {
+            return Err(tool_error(400, format!("duplicate VM: {vm}")));
+        }
+        resolved.push(id);
+    }
+    Ok(resolved)
 }
 
 /// Shared tail of the browser tools: resolve the VM (id or name), run the
@@ -452,6 +554,9 @@ async fn finish_task(hub: &HubClient, ctx: &CallCtx, task: Value, budget: u64) -
     }
     match hub.wait_task(ctx, id, budget).await {
         Ok(finished) => finished,
+        // On a wait error (including a 429), keep the created task handle:
+        // returning an error would make the agent retry the action and run it
+        // twice. The agent can still call `wait_for_task`.
         Err(_) => task,
     }
 }
@@ -576,51 +681,14 @@ pub async fn call_tool(
             let Some(vm) = args.get("vm_id").and_then(Value::as_str) else {
                 return tool_error(400, "vm_id is required");
             };
-            let Some(action) = args.get("action").and_then(Value::as_str) else {
-                return tool_error(400, "action is required");
+            let (action, params) = match validate_action_args(args) {
+                Ok(v) => v,
+                Err(e) => return e,
             };
-            if action.is_empty() || action.len() > MAX_ACTION_NAME {
-                return tool_error(
-                    400,
-                    format!("action must be 1-{MAX_ACTION_NAME} characters"),
-                );
-            }
             let wait = wants_wait(args);
-            let raw_params = args.get("params").and_then(Value::as_object);
-            if let Some(p) = raw_params {
-                if p.len() > MAX_ACTION_PARAMS {
-                    return tool_error(
-                        400,
-                        format!("too many params: {} (max {MAX_ACTION_PARAMS})", p.len()),
-                    );
-                }
-                for (k, v) in p {
-                    if k.len() > MAX_PARAM_KEY_BYTES {
-                        return tool_error(
-                            400,
-                            format!("param name exceeds {MAX_PARAM_KEY_BYTES} chars"),
-                        );
-                    }
-                    if let Some(s) = v.as_str() {
-                        if s.len() > MAX_PARAM_VALUE_BYTES {
-                            return tool_error(
-                                400,
-                                format!("param {k:?} exceeds {MAX_PARAM_VALUE_BYTES} bytes"),
-                            );
-                        }
-                    }
-                }
-            }
-            let params: HashMap<String, String> = raw_params
-                .map(|m| {
-                    m.iter()
-                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                        .collect()
-                })
-                .unwrap_or_default();
             match resolve_vm(&hub, ctx, vm).await {
                 Err(e) => e,
-                Ok(id) => match hub.execute_action(ctx, &id, action, &params).await {
+                Ok(id) => match hub.execute_action(ctx, &id, &action, &params).await {
                     Ok(v) => {
                         if wait {
                             finish_task(&hub, ctx, v, TASK_WAIT_BUDGET_SECONDS).await
@@ -630,6 +698,57 @@ pub async fn call_tool(
                     }
                     Err(e) => from_hub_error(e),
                 },
+            }
+        }
+        "bulk_action" => {
+            if let Some(key) = args
+                .keys()
+                .find(|k| !matches!(k.as_str(), "vm_ids" | "action" | "params"))
+            {
+                if key == "command" {
+                    return tool_error(
+                        400,
+                        "bulk_action only runs named actions; free-form commands are not supported",
+                    );
+                }
+                return tool_error(400, format!("unknown argument for bulk_action: {key:?}"));
+            }
+            let Some(raw_ids) = args.get("vm_ids") else {
+                return tool_error(400, "vm_ids is required");
+            };
+            let Some(list) = raw_ids.as_array() else {
+                return tool_error(400, "vm_ids must be an array of VM ids or names");
+            };
+            if list.is_empty() {
+                return tool_error(400, "vm_ids must not be empty");
+            }
+            if list.len() > MAX_BULK_VMS {
+                return tool_error(
+                    400,
+                    format!("too many VMs: {} (max {MAX_BULK_VMS})", list.len()),
+                );
+            }
+            let mut targets = Vec::with_capacity(list.len());
+            for item in list {
+                let Some(vm) = item.as_str() else {
+                    return tool_error(400, "vm_ids entries must be strings");
+                };
+                if vm.is_empty() {
+                    return tool_error(400, "vm_ids entries must not be empty");
+                }
+                targets.push(vm.to_string());
+            }
+            let (action, params) = match validate_action_args(args) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let ids = match resolve_vms(&hub, ctx, &targets).await {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            match hub.bulk_action(ctx, &ids, &action, &params).await {
+                Ok(v) => v,
+                Err(e) => from_hub_error(e),
             }
         }
         "execute_command" => {
@@ -898,6 +1017,26 @@ pub fn tool_definitions() -> Value {
                     "wait": {"type": "boolean", "default": true, "description": "wait for the result (default) or return the task handle"}
                 },
                 "required": ["vm_id", "action"]
+            }
+        },
+        {
+            "name": "bulk_action",
+            "description": "Run one named action on up to 100 VMs in a single call (``vm_ids`` accepts VM ids or names, with no duplicates).\n\nOnly named actions are accepted (built-ins or admin-defined custom commands); free-form commands are refused. The action name and ``params`` follow the same rules as ``execute_action``. Returns the per-VM results as-is (vm_id, task_id, status, error); tasks are not awaited, so use wait_for_task(task_id) on the task ids you want to follow.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "vm_ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 1,
+                        "maxItems": 100,
+                        "description": "VM ids or names, 1-100 items, no duplicates"
+                    },
+                    "action": {"type": "string", "description": "named action (built-in or custom command)"},
+                    "params": {"type": "object", "additionalProperties": {"type": "string"}}
+                },
+                "required": ["vm_ids", "action"],
+                "additionalProperties": false
             }
         },
         {
@@ -1486,6 +1625,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn non_string_or_non_object_params_are_refused_for_action_tools() {
+        let hub = Arc::new(HubClient::new(&test_settings("http://127.0.0.1:1".into())));
+        let ctx = CallCtx::default();
+        let vm = json!("55555555-5555-5555-5555-555555555555");
+        let action = json!("restart_service");
+        let invalid = [
+            json!({"service": 5}),
+            json!({"service": null}),
+            json!(["service"]),
+            json!("service=nginx"),
+            json!(5),
+        ];
+        for params in invalid {
+            let out = call_tool(
+                hub.clone(),
+                &ctx,
+                "execute_action",
+                &tool_args(&[
+                    ("vm_id", vm.clone()),
+                    ("action", action.clone()),
+                    ("params", params.clone()),
+                ]),
+            )
+            .await;
+            assert_eq!(
+                out["error"]["status"], 400,
+                "execute_action must refuse params {params}"
+            );
+            assert!(
+                out["error"]["detail"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("params"),
+                "the error must name params: {out}"
+            );
+            let out = call_tool(
+                hub.clone(),
+                &ctx,
+                "bulk_action",
+                &tool_args(&[
+                    ("vm_ids", json!([vm.clone()])),
+                    ("action", action.clone()),
+                    ("params", params.clone()),
+                ]),
+            )
+            .await;
+            assert_eq!(
+                out["error"]["status"], 400,
+                "bulk_action must refuse params {params}"
+            );
+            assert!(
+                out["error"]["detail"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("params"),
+                "the error must name params: {out}"
+            );
+        }
+        // null or absent params means no parameters.
+        for args in [
+            tool_args(&[("action", action.clone()), ("params", Value::Null)]),
+            tool_args(&[("action", action.clone())]),
+        ] {
+            let (_, params) = validate_action_args(&args).unwrap();
+            assert!(params.is_empty());
+        }
+        let out = call_tool(
+            hub.clone(),
+            &ctx,
+            "execute_action",
+            &tool_args(&[
+                ("vm_id", vm.clone()),
+                ("action", action.clone()),
+                ("params", Value::Null),
+            ]),
+        )
+        .await;
+        assert_eq!(
+            out["error"]["status"], 0,
+            "null params must reach the hub (dead hub → status 0)"
+        );
+        let out = call_tool(
+            hub,
+            &ctx,
+            "bulk_action",
+            &tool_args(&[
+                ("vm_ids", json!([vm.clone()])),
+                ("action", action),
+                ("params", Value::Null),
+            ]),
+        )
+        .await;
+        assert_eq!(
+            out["error"]["status"], 0,
+            "null params must reach the hub (dead hub → status 0)"
+        );
+    }
+
+    #[tokio::test]
     async fn browser_start_posts_steps_and_obo_to_hub() {
         let server = wiremock::MockServer::start().await;
         let steps = json!([
@@ -1861,6 +2099,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn execute_action_returns_the_task_when_the_automatic_wait_is_rate_limited() {
+        let server = wiremock::MockServer::start().await;
+        let id = "11111111-1111-1111-1111-111111111111";
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/vms"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(json!([vm(id, "web-01", "active")])),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(format!("/api/vms/{id}/actions")))
+            .respond_with(wiremock::ResponseTemplate::new(202).set_body_json(json!({
+                "id": "t7",
+                "type": "action",
+                "status": "pending"
+            })))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/tasks/t7/wait"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(429)
+                    .insert_header("Retry-After", "5")
+                    .set_body_json(json!({"detail": "rate limit exceeded; slow down"})),
+            )
+            .mount(&server)
+            .await;
+
+        let hub = Arc::new(HubClient::new(&test_settings(server.uri())));
+        let out = call_tool(
+            hub,
+            &CallCtx::default(),
+            "execute_action",
+            &tool_args(&[("vm_id", json!("web-01")), ("action", json!("status"))]),
+        )
+        .await;
+        assert_eq!(out["id"], "t7");
+        assert_eq!(out["status"], "pending");
+        assert!(
+            out.get("error").is_none(),
+            "a created task must not be reported as an error: {out}"
+        );
+        let requests = server.received_requests().await.unwrap_or_default();
+        let creates = requests
+            .iter()
+            .filter(|r| r.url.path().ends_with("/actions"))
+            .count();
+        assert_eq!(creates, 1, "the action must be posted only once");
+    }
+
+    #[tokio::test]
     async fn browser_screenshot_posts_navigate_screenshot_steps() {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
@@ -1939,5 +2230,397 @@ mod tests {
         )
         .await;
         assert_eq!(out["result"]["stdout"], "Example Domain");
+    }
+
+    #[tokio::test]
+    async fn hub_429_is_surfaced_with_retry_after_seconds() {
+        for (header, expected) in [
+            (Some("7"), 7u64),
+            (Some("3600"), 3600),
+            (None, 60),
+            (Some("soon"), 60),
+            (Some("0"), 60),
+            (Some("3601"), 60),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            let mut template = wiremock::ResponseTemplate::new(429).set_body_json(json!({
+                "detail": "rate limit exceeded; slow down"
+            }));
+            if let Some(h) = header {
+                template = template.insert_header("Retry-After", h);
+            }
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/api/vms"))
+                .respond_with(template)
+                .mount(&server)
+                .await;
+            let hub = Arc::new(HubClient::new(&test_settings(server.uri())));
+            let out = call_tool(hub, &CallCtx::default(), "list_vms", &tool_args(&[])).await;
+            assert_eq!(out["error"]["status"], 429, "header {header:?}");
+            assert_eq!(
+                out["error"]["retry_after_seconds"], expected,
+                "header {header:?}"
+            );
+            assert_eq!(out["error"]["detail"], "rate limit exceeded; slow down");
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_for_task_429_carries_retry_after_seconds() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/tasks/t1/wait"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(429)
+                    .insert_header("Retry-After", "5")
+                    .set_body_json(json!({"detail": "rate limit exceeded; slow down"})),
+            )
+            .mount(&server)
+            .await;
+        let hub = Arc::new(HubClient::new(&test_settings(server.uri())));
+        let out = call_tool(
+            hub,
+            &CallCtx::default(),
+            "wait_for_task",
+            &tool_args(&[("task_id", json!("t1"))]),
+        )
+        .await;
+        assert_eq!(out["error"]["status"], 429);
+        assert_eq!(out["error"]["retry_after_seconds"], 5);
+    }
+
+    #[tokio::test]
+    async fn vm_ids_are_canonicalized_to_lowercase_uuids() {
+        let server = wiremock::MockServer::start().await;
+        let upper = "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA";
+        let lower = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/vms"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(json!([vm(upper, "web-01", "active")])),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/api/vms/bulk/actions"))
+            .and(wiremock::matchers::body_json(json!({
+                "vm_ids": [lower],
+                "action": "status",
+                "params": {}
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(202).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+        let hub = Arc::new(HubClient::new(&test_settings(server.uri())));
+        let ctx = CallCtx::default();
+        for target in [upper, "web-01"] {
+            let out = call_tool(
+                hub.clone(),
+                &ctx,
+                "bulk_action",
+                &tool_args(&[("vm_ids", json!([target])), ("action", json!("status"))]),
+            )
+            .await;
+            assert_eq!(out, json!([]), "target {target} must be sent as {lower}");
+        }
+        // Direct resolution returns the canonical form too.
+        let hub_client = HubClient::new(&test_settings(server.uri()));
+        assert_eq!(resolve_vm(&hub_client, &ctx, upper).await.unwrap(), lower);
+        assert_eq!(
+            resolve_vm(&hub_client, &ctx, "web-01").await.unwrap(),
+            lower
+        );
+    }
+
+    #[tokio::test]
+    async fn bulk_action_detects_duplicate_uuids_case_insensitively() {
+        let server = wiremock::MockServer::start().await;
+        let upper = "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA";
+        let lower = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/vms"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(json!([vm(upper, "web-01", "active")])),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/api/vms/bulk/actions"))
+            .respond_with(wiremock::ResponseTemplate::new(202).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+        let hub = Arc::new(HubClient::new(&test_settings(server.uri())));
+        let ctx = CallCtx::default();
+        for targets in [json!([upper, lower]), json!(["web-01", lower])] {
+            let out = call_tool(
+                hub.clone(),
+                &ctx,
+                "bulk_action",
+                &tool_args(&[("vm_ids", targets), ("action", json!("status"))]),
+            )
+            .await;
+            assert_eq!(out["error"]["status"], 400);
+            assert!(
+                out["error"]["detail"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("duplicate"),
+                "expected a duplicate error: {out}"
+            );
+        }
+        let requests = server.received_requests().await.unwrap_or_default();
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.url.path() != "/api/vms/bulk/actions"),
+            "duplicate calls must never reach the hub"
+        );
+    }
+
+    #[tokio::test]
+    async fn bulk_action_posts_resolved_vms_and_returns_results() {
+        let server = wiremock::MockServer::start().await;
+        let id1 = "11111111-1111-1111-1111-111111111111";
+        let id2 = "22222222-2222-2222-2222-222222222222";
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/vms"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!([
+                vm(id1, "web-01", "active"),
+                vm(id2, "web-02", "active")
+            ])))
+            .mount(&server)
+            .await;
+        let results = json!([
+            {"vm_id": id1, "task_id": "33333333-3333-3333-3333-333333333333", "status": "queued", "error": null},
+            {"vm_id": id2, "task_id": "44444444-4444-4444-4444-444444444444", "status": "queued", "error": null}
+        ]);
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/api/vms/bulk/actions"))
+            .and(wiremock::matchers::header(
+                "X-MCP-On-Behalf-Of",
+                "user-token-1",
+            ))
+            .and(wiremock::matchers::body_json(json!({
+                "vm_ids": [id1, id2],
+                "action": "restart_service",
+                "params": {"service": "nginx"}
+            })))
+            .respond_with(wiremock::ResponseTemplate::new(202).set_body_json(results.clone()))
+            .mount(&server)
+            .await;
+
+        let hub = Arc::new(HubClient::new(&test_settings(server.uri())));
+        let ctx = CallCtx {
+            obo_token: Some("user-token-1".into()),
+            client_ip: None,
+        };
+        let out = call_tool(
+            hub,
+            &ctx,
+            "bulk_action",
+            &tool_args(&[
+                ("vm_ids", json!([id1, "web-02"])),
+                ("action", json!("restart_service")),
+                ("params", json!({"service": "nginx"})),
+            ]),
+        )
+        .await;
+        assert_eq!(out, results, "per-VM results are rendered as-is");
+        let requests = server.received_requests().await.unwrap_or_default();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.url.path() == "/api/vms")
+                .count(),
+            1,
+            "names must resolve from a single VM list read"
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|r| !r.url.path().starts_with("/api/tasks")),
+            "bulk_action must not wait on tasks"
+        );
+    }
+
+    #[tokio::test]
+    async fn bulk_action_rejects_invalid_input_without_calling_hub() {
+        let server = wiremock::MockServer::start().await;
+        let id1 = "11111111-1111-1111-1111-111111111111";
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/vms"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(json!([vm(id1, "web-01", "active")])),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/api/vms/bulk/actions"))
+            .respond_with(wiremock::ResponseTemplate::new(202).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+        let hub = Arc::new(HubClient::new(&test_settings(server.uri())));
+        let ctx = CallCtx::default();
+        let call = |pairs: &[(&str, Value)]| {
+            let (hub, ctx) = (hub.clone(), ctx.clone());
+            let args = tool_args(pairs);
+            async move { call_tool(hub, &ctx, "bulk_action", &args).await }
+        };
+        let action = json!("status");
+
+        // missing / empty / wrong-typed vm_ids
+        assert_eq!(
+            call(&[("action", action.clone())]).await["error"]["status"],
+            400
+        );
+        assert_eq!(
+            call(&[("vm_ids", json!([])), ("action", action.clone())]).await["error"]["status"],
+            400
+        );
+        assert_eq!(
+            call(&[("vm_ids", json!("web-01")), ("action", action.clone())]).await["error"]
+                ["status"],
+            400
+        );
+        assert_eq!(
+            call(&[("vm_ids", json!([123])), ("action", action.clone())]).await["error"]["status"],
+            400
+        );
+        // too many VMs (101 > 100)
+        let too_many: Vec<String> = (0..101)
+            .map(|i| format!("00000000-0000-0000-0000-{i:012x}"))
+            .collect();
+        assert_eq!(
+            call(&[("vm_ids", json!(too_many)), ("action", action.clone())]).await["error"]
+                ["status"],
+            400
+        );
+        // duplicate id
+        assert_eq!(
+            call(&[("vm_ids", json!([id1, id1])), ("action", action.clone())]).await["error"]
+                ["status"],
+            400
+        );
+        // duplicate after resolving a name to an already listed id
+        assert_eq!(
+            call(&[
+                ("vm_ids", json!(["web-01", id1])),
+                ("action", action.clone())
+            ])
+            .await["error"]["status"],
+            400
+        );
+        // free-form command attempts (missing action, or alongside action)
+        assert_eq!(
+            call(&[("vm_ids", json!([id1])), ("command", json!("rm -rf /"))]).await["error"]
+                ["status"],
+            400
+        );
+        assert_eq!(
+            call(&[
+                ("vm_ids", json!([id1])),
+                ("action", action.clone()),
+                ("command", json!("rm -rf /"))
+            ])
+            .await["error"]["status"],
+            400
+        );
+        // tag_ids is not part of the MCP schema
+        assert_eq!(
+            call(&[
+                ("vm_ids", json!([id1])),
+                ("action", action.clone()),
+                ("tag_ids", json!([id1]))
+            ])
+            .await["error"]["status"],
+            400
+        );
+        // action and params validation mirrors execute_action
+        assert_eq!(
+            call(&[("vm_ids", json!([id1])), ("action", json!(""))]).await["error"]["status"],
+            400
+        );
+        assert_eq!(
+            call(&[
+                ("vm_ids", json!([id1])),
+                ("action", json!("a".repeat(MAX_ACTION_NAME + 1)))
+            ])
+            .await["error"]["status"],
+            400
+        );
+        assert_eq!(
+            call(&[
+                ("vm_ids", json!([id1])),
+                ("action", action.clone()),
+                (
+                    "params",
+                    json!({"service": "x".repeat(MAX_PARAM_VALUE_BYTES + 1)})
+                )
+            ])
+            .await["error"]["status"],
+            400
+        );
+        let requests = server.received_requests().await.unwrap_or_default();
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.url.path() != "/api/vms/bulk/actions"),
+            "invalid calls must never reach the hub"
+        );
+    }
+
+    #[tokio::test]
+    async fn bulk_action_accepts_the_100_vm_bound() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/api/vms/bulk/actions"))
+            .respond_with(wiremock::ResponseTemplate::new(202).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+        let hub = Arc::new(HubClient::new(&test_settings(server.uri())));
+        let ids: Vec<String> = (0..100)
+            .map(|i| format!("00000000-0000-0000-0000-{i:012x}"))
+            .collect();
+        let out = call_tool(
+            hub,
+            &CallCtx::default(),
+            "bulk_action",
+            &tool_args(&[("vm_ids", json!(ids)), ("action", json!("status"))]),
+        )
+        .await;
+        assert_eq!(out, json!([]));
+    }
+
+    #[test]
+    fn bulk_action_schema_is_strict() {
+        let defs = tool_definitions();
+        let tool = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "bulk_action")
+            .expect("bulk_action must be exposed");
+        let props = tool["inputSchema"]["properties"].as_object().unwrap();
+        for key in ["vm_ids", "action", "params"] {
+            assert!(props.contains_key(key), "missing property {key}");
+        }
+        for forbidden in ["command", "tag_ids", "wait"] {
+            assert!(
+                !props.contains_key(forbidden),
+                "{forbidden} must not be in the bulk_action schema"
+            );
+        }
+        assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+        let required: Vec<&str> = tool["inputSchema"]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(required.contains(&"vm_ids"));
+        assert!(required.contains(&"action"));
     }
 }

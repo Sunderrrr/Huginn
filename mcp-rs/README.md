@@ -30,15 +30,15 @@ mcp-rs/
     ├── auth.rs          # per-user token validation, cache, client-IP extraction
     ├── hub_client.rs    # REST client to the hub (service token + on-behalf-of)
     ├── protocol.rs      # MCP handshake: initialize, tools/list
-    └── tools.rs         # tool definitions + call_tool dispatch (14 tools)
+    └── tools.rs         # tool definitions + call_tool dispatch (15 tools)
 ```
 
 ## Tools
 
-`list_vms`, `get_vm_status`, `list_actions`, `execute_action`, `execute_command`,
-`trigger_update`, `get_task`, `wait_for_task`, `get_audit_log`. Browser
-automation: `browser_start`, `browser_navigate`, `browser_screenshot`,
-`browser_pdf`, `browser_eval`. Signatures and docstrings live in
+`list_vms`, `get_vm_status`, `list_actions`, `execute_action`, `bulk_action`,
+`execute_command`, `trigger_update`, `get_task`, `wait_for_task`,
+`get_audit_log`. Browser automation: `browser_start`, `browser_navigate`,
+`browser_screenshot`, `browser_pdf`, `browser_eval`. Signatures and docstrings live in
 `tools.rs::tool_definitions()`. Usage rules ship as connection `instructions`
 so compliant clients surface them to the model. Enabling the browser capability
 and installing the engine stay in the dashboard/admin API (the former
@@ -52,6 +52,14 @@ engine install): then call `wait_for_task(task_id)` once. The wait uses the
 hub's `GET /api/tasks/{id}/wait` endpoint (the hub holds it server-side),
 bounded by the task's own timeout and by a 90 s ceiling that keeps the
 response under the 100 s limit a CDN in front of the MCP imposes.
+
+`bulk_action` is the exception: it submits one named action to 1-100 VMs (ids
+or names, no duplicates) and returns the hub's per-VM results as-is without
+waiting; follow each returned `task_id` with `wait_for_task`. It only accepts
+named actions and rejects free-form commands and `tag_ids`. A 429 from the hub
+is returned to the agent as a tool error (`isError: true`) with a short message
+and `retry_after_seconds` (from `Retry-After`, 1-3600, default 60); the MCP
+server does not retry on its own.
 
 ## Transports
 
