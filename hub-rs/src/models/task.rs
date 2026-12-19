@@ -570,8 +570,27 @@ pub async fn find_idempotent(
 /// authority (parity with `tasks_service._insert_idempotent`).
 pub async fn insert_idempotent(pool: &PgPool, new: TaskNew) -> Result<Task, DbError> {
     let now = Utc::now();
+    let mut tx = pool.begin().await?;
+    // Same lock order as revoke, claim and sweep: vms first, then tasks.
+    let vm_row: Option<(VMState,)> =
+        sqlx::query_as("SELECT state FROM vms WHERE id = $1 FOR SHARE")
+            .bind(new.vm_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if matches!(vm_row, Some((VMState::Revoked,))) {
+        tx.rollback().await?;
+        return Err(DbError::VmRevoked);
+    }
     if let Some(key) = new.idempotency_key.as_deref() {
-        if let Some(existing) = find_idempotent(pool, new.vm_id, key).await? {
+        let existing = sqlx::query_as::<_, Task>(&format!(
+            "SELECT {COLUMNS} FROM tasks WHERE vm_id = $1 AND idempotency_key = $2"
+        ))
+        .bind(new.vm_id)
+        .bind(key)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(existing) = existing {
+            tx.commit().await?;
             return Ok(existing);
         }
     }
@@ -592,17 +611,27 @@ pub async fn insert_idempotent(pool: &PgPool, new: TaskNew) -> Result<Task, DbEr
     .bind(&new.created_by)
     .bind(&new.idempotency_key)
     .bind(now)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?;
     if let Some(task) = inserted {
+        tx.commit().await?;
         return Ok(task);
     }
     // A concurrent insert with the same key won: return its row.
     if let Some(key) = new.idempotency_key.as_deref() {
-        if let Some(existing) = find_idempotent(pool, new.vm_id, key).await? {
+        let existing = sqlx::query_as::<_, Task>(&format!(
+            "SELECT {COLUMNS} FROM tasks WHERE vm_id = $1 AND idempotency_key = $2"
+        ))
+        .bind(new.vm_id)
+        .bind(key)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(existing) = existing {
+            tx.commit().await?;
             return Ok(existing);
         }
     }
+    tx.rollback().await?;
     Err(DbError::Conflict("task insert conflicted".into()))
 }
 
@@ -759,7 +788,10 @@ async fn task_still_authorized(
                 if !allowed {
                     return Ok(Some("custom action tags not allowed on this VM".into()));
                 }
-                if task.payload.get("commands") != Some(&commands) {
+                let Some(payload_commands) = task.payload.get("commands") else {
+                    return Ok(Some("custom action task has no commands".into()));
+                };
+                if payload_commands != &commands {
                     return Ok(Some("custom action commands changed".into()));
                 }
             }
@@ -1176,8 +1208,10 @@ pub async fn sweep_timeouts(pool: &PgPool, cfg: SweepConfig) -> Result<SweepResu
     let rows: Vec<SweepRow> = sqlx::query_as(
         "SELECT id, vm_id, type, action_name, payload, created_at, dispatched_at, retries \
          FROM tasks \
-         WHERE status IN ('dispatched'::task_status, 'running'::task_status)",
+         WHERE status IN ('dispatched'::task_status, 'running'::task_status) \
+           AND COALESCE(dispatched_at, created_at) + make_interval(secs => $1) <= now()",
     )
+    .bind(cfg.grace_seconds as f64)
     .fetch_all(pool)
     .await?;
 

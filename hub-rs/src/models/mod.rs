@@ -1664,6 +1664,152 @@ mod claim_reauthorize_tests {
         }
     }
 
+    #[tokio::test]
+    async fn insert_into_a_revoked_vm_is_refused_without_a_row() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let vm = active_vm(&pool, "vm-insert-revoked").await;
+        vm::revoke(&pool, vm.id).await.unwrap().unwrap();
+        let created = task::insert_idempotent(
+            &pool,
+            TaskNew {
+                vm_id: vm.id,
+                task_type: TaskType::Command,
+                action_name: None,
+                payload: json!({"command": "id", "timeout": 60}),
+                created_by: "system".into(),
+                idempotency_key: None,
+            },
+        )
+        .await;
+        assert!(
+            matches!(created, Err(crate::db::DbError::VmRevoked)),
+            "queuing a task on a revoked VM must be refused, got {created:?}"
+        );
+        let (rows,): (i64,) = sqlx::query_as("SELECT count(*) FROM tasks WHERE vm_id = $1")
+            .bind(vm.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0, "no task row may be inserted for a revoked VM");
+    }
+
+    #[tokio::test]
+    async fn revoke_and_task_insert_race_never_leaves_a_pending_task() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        for i in 0..20 {
+            let vm = active_vm(&pool, &format!("vm-insert-race-{i}")).await;
+            vm::set_exec_mode(&pool, vm.id, ExecMode::Unrestricted)
+                .await
+                .unwrap();
+            let (revoked, created) =
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    tokio::join!(
+                        vm::revoke(&pool, vm.id),
+                        task::create_command_task(
+                            &pool,
+                            CommandTaskNew {
+                                vm_id: vm.id,
+                                command: "id".into(),
+                                timeout_seconds: 60,
+                                created_by: "system".into(),
+                                idempotency_key: None,
+                            }
+                        )
+                    )
+                })
+                .await
+                .expect("revoke and insert must not deadlock");
+            revoked.expect("revoke must not fail").expect("vm exists");
+            match created {
+                Ok(task) => assert_eq!(task.status, TaskStatus::Pending),
+                Err(crate::db::DbError::VmRevoked) => {}
+                Err(e) => panic!("iteration {i}: unexpected insert error: {e:?}"),
+            }
+            let (pending,): (i64,) = sqlx::query_as(
+                "SELECT count(*) FROM tasks \
+                 WHERE vm_id = $1 AND status = 'pending'::task_status",
+            )
+            .bind(vm.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                pending, 0,
+                "iteration {i}: a revoked VM must not keep a pending task"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_idempotent_inserts_return_one_task() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let vm = active_vm(&pool, "vm-idempotent-race").await;
+        let make = || CommandTaskNew {
+            vm_id: vm.id,
+            command: "echo same".into(),
+            timeout_seconds: 60,
+            created_by: "system".into(),
+            idempotency_key: Some("race-key".into()),
+        };
+        let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(
+                task::create_command_task(&pool, make()),
+                task::create_command_task(&pool, make())
+            )
+        })
+        .await
+        .expect("concurrent idempotent inserts must not deadlock");
+        let a = a.expect("first insert");
+        let b = b.expect("second insert");
+        assert_eq!(a.id, b.id, "both calls return the same task");
+        let (rows,): (i64,) =
+            sqlx::query_as("SELECT count(*) FROM tasks WHERE vm_id = $1 AND idempotency_key = $2")
+                .bind(vm.id)
+                .bind("race-key")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(rows, 1, "exactly one task row for the key");
+    }
+
+    #[tokio::test]
+    async fn custom_action_task_without_commands_gets_its_own_reason() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let vm = active_vm(&pool, "vm-custom-no-commands").await;
+        vm::set_exec_mode(&pool, vm.id, ExecMode::Custom)
+            .await
+            .unwrap();
+        let action = custom_action_on_vm(&pool, vm.id, "restart-nginx").await;
+        let refused = task::insert_idempotent(
+            &pool,
+            TaskNew {
+                vm_id: vm.id,
+                task_type: TaskType::Action,
+                action_name: Some(action.name.clone()),
+                payload: json!({"action": action.name, "timeout": 60}),
+                created_by: "system".into(),
+                idempotency_key: None,
+            },
+        )
+        .await
+        .unwrap();
+        make_older(&pool, refused.id).await;
+        let valid = action_task(&pool, vm.id, "status", "system").await;
+        let outcome = assert_cancelled_then_valid(&pool, vm.id, refused.id, valid.id).await;
+        assert_eq!(
+            outcome.cancelled[0].reason,
+            "custom action task has no commands"
+        );
+    }
+
     // ---- sweep_timeouts (N27) ---------------------------------------------
 
     async fn dispatch_ago(pool: &PgPool, id: Uuid, seconds: i64) {

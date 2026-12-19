@@ -42,7 +42,10 @@ pub enum ExecError {
 
 impl From<DbError> for ExecError {
     fn from(err: DbError) -> Self {
-        ExecError::Db(err)
+        match err {
+            DbError::VmRevoked => ExecError::Forbidden("VM is not approved/active".into()),
+            other => ExecError::Db(other),
+        }
     }
 }
 
@@ -445,6 +448,19 @@ mod tests {
                 matches!(&err, ExecError::Forbidden(m) if m == "VM is not approved/active"),
                 "{err:?}"
             );
+        }
+    }
+
+    #[test]
+    fn revoked_vm_error_maps_to_the_require_active_refusal() {
+        let direct = require_active(&vm_with(VMState::Revoked, ExecMode::Unrestricted))
+            .expect_err("require_active must refuse a revoked VM");
+        let mapped = ExecError::from(DbError::VmRevoked);
+        match (&mapped, &direct) {
+            (ExecError::Forbidden(a), ExecError::Forbidden(b)) => {
+                assert_eq!(a, b, "same refusal as require_active")
+            }
+            _ => panic!("expected Forbidden, got {mapped:?}"),
         }
     }
 
