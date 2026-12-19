@@ -11,9 +11,6 @@ use axum::http::HeaderMap;
 use crate::config::Config;
 use crate::error::ApiError;
 
-use super::principal::{require_operator, Principal};
-use super::AuthState;
-
 /// Best-effort real client IP (`deps.client_ip`). Behind the bundled reverse
 /// proxy `peer` is the proxy's address, so when `trust_forwarded_for` is set we
 /// read `X-Forwarded-For` — taking the LAST hop, i.e. the entry appended by
@@ -50,19 +47,6 @@ pub fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 /// layer installs it).
 pub fn peer_addr(peer: Option<Extension<ConnectInfo<SocketAddr>>>) -> Option<SocketAddr> {
     peer.map(|Extension(ConnectInfo(addr))| addr)
-}
-
-/// Authorize as operator, then throttle execution endpoints per principal
-/// (`deps.rate_limit_exec`).
-pub fn rate_limit_exec(state: &AuthState, principal: &Principal) -> Result<(), ApiError> {
-    require_operator(principal)?;
-    let key = format!("{}:{}", principal.actor_type.as_str(), principal.actor_id);
-    if !state.exec_limiter.allow(&key) {
-        return Err(ApiError::too_many_requests(
-            "rate limit exceeded; slow down",
-        ));
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -126,6 +110,23 @@ impl RateLimiter {
         true
     }
 
+    /// Whole seconds until the current window resets (at least 1), for a
+    /// `Retry-After` header after [`Self::allow`] refused the key.
+    pub fn retry_after_seconds(&self, key: &str) -> u64 {
+        let buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        match buckets.get(key) {
+            Some((start, count))
+                if now.duration_since(*start) < self.window && *count >= self.max_per_window =>
+            {
+                let remaining = self.window.saturating_sub(now.duration_since(*start));
+                let seconds = remaining.as_secs_f64().ceil() as u64;
+                seconds.max(1)
+            }
+            _ => 1,
+        }
+    }
+
     /// Whether the key is currently under the limit, without consuming
     /// (`RateLimiter.check`).
     pub fn check(&self, key: &str) -> bool {
@@ -164,8 +165,6 @@ pub(crate) fn map_json_rejection(err: axum::extract::rejection::JsonRejection) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::enums::UserRole;
-    use crate::routes::authapi::support;
 
     // ---- client IP / MCP allow-list ---------------------------------------
 
@@ -269,23 +268,5 @@ mod tests {
         assert!(limiter.allow("fresh:2"));
         assert!(limiter.allow("fresh:3"));
         assert_eq!(limiter.bucket_count(), 3);
-    }
-
-    #[tokio::test]
-    async fn rate_limit_exec_throttles_per_principal() {
-        let state = AuthState::new(
-            crate::db::pool_options(1)
-                .connect_lazy("postgres://huginn@localhost/huginn_test")
-                .unwrap(),
-            Config {
-                rate_limit_exec_per_minute: 2,
-                ..Config::default()
-            },
-        );
-        let principal = Principal::from_user(support::sample_user(UserRole::Operator));
-        assert!(rate_limit_exec(&state, &principal).is_ok());
-        assert!(rate_limit_exec(&state, &principal).is_ok());
-        let err = rate_limit_exec(&state, &principal).unwrap_err();
-        assert_eq!(err.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
     }
 }

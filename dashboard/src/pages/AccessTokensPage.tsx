@@ -3,10 +3,12 @@ import { motion } from "framer-motion";
 import {
   useCreateMcpToken,
   useMcpTokens,
+  useMe,
   useRevokeMcpToken,
+  useSetMcpTokenProfile,
   useUpdateMcpToken,
 } from "../api/hooks";
-import type { McpTokenCreated } from "../api/types";
+import type { McpTokenCreated, RateProfile } from "../api/types";
 import { Modal } from "../components/Dialog";
 import { useToast } from "../components/Toast";
 import { fmtTime } from "../lib/format";
@@ -45,12 +47,17 @@ function buildConfig(client: ClientId, url: string, token: string): string {
   }
 }
 
+const RATE_PROFILES: RateProfile[] = ["human", "agent", "batch"];
+
 export function AccessTokensPage() {
   const { data: tokens, isLoading } = useMcpTokens();
+  const { data: me } = useMe();
   const create = useCreateMcpToken();
   const revoke = useRevokeMcpToken();
   const update = useUpdateMcpToken();
+  const setProfile = useSetMcpTokenProfile();
   const toast = useToast();
+  const isAdmin = me?.role === "admin";
 
   const [name, setName] = useState("");
   const [allowedIp, setAllowedIp] = useState("");
@@ -105,6 +112,15 @@ export function AccessTokensPage() {
       toast("ok", "IP restriction updated");
     } catch (err) {
       toast("err", err instanceof Error ? err.message : "invalid IP / CIDR");
+    }
+  }
+
+  async function saveProfile(id: string, rateProfile: RateProfile) {
+    try {
+      await setProfile.mutateAsync({ id, rate_profile: rateProfile });
+      toast("ok", "rate profile updated");
+    } catch (err) {
+      toast("err", err instanceof Error ? err.message : "could not update profile");
     }
   }
 
@@ -182,6 +198,8 @@ export function AccessTokensPage() {
             <thead>
               <tr>
                 <th>Name</th>
+                {isAdmin && <th>Owner</th>}
+                <th>Profile</th>
                 <th>Allowed IP</th>
                 <th>Created</th>
                 <th>Last used</th>
@@ -194,6 +212,26 @@ export function AccessTokensPage() {
               {tokens?.map((t) => (
                 <tr key={t.id} style={{ cursor: "default" }}>
                   <td style={{ fontWeight: 600 }}>{t.name}</td>
+                  {isAdmin && <td className="muted tiny">{t.owner_username}</td>}
+                  <td className="tiny">
+                    {isAdmin ? (
+                      <select
+                        aria-label={`rate profile for ${t.name}`}
+                        className="field"
+                        style={{ height: 28, width: 100, padding: "2px 8px" }}
+                        value={t.rate_profile}
+                        onChange={(e) => saveProfile(t.id, e.target.value as RateProfile)}
+                      >
+                        {RATE_PROFILES.map((profile) => (
+                          <option key={profile} value={profile}>
+                            {profile}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <span className="muted">{t.rate_profile ?? "agent"}</span>
+                    )}
+                  </td>
                   <td className="tiny">
                     {editingId === t.id ? (
                       <div className="row" style={{ gap: 6 }}>
@@ -212,7 +250,7 @@ export function AccessTokensPage() {
                         <button className="btn btn--sm btn--primary" onClick={() => saveIp(t.id)}>save</button>
                         <button className="btn btn--sm btn--ghost" onClick={() => setEditingId(null)}>×</button>
                       </div>
-                    ) : (
+                    ) : t.owner_id === me?.id ? (
                       <button
                         className="btn btn--ghost btn--sm"
                         title="Edit IP restriction"
@@ -224,6 +262,8 @@ export function AccessTokensPage() {
                       >
                         {t.allowed_ip ?? "any"} ✎
                       </button>
+                    ) : (
+                      <span className="muted">{t.allowed_ip ?? "any"}</span>
                     )}
                   </td>
                   <td className="muted tiny">{fmtTime(t.created_at)}</td>
@@ -247,20 +287,22 @@ export function AccessTokensPage() {
                     )}
                   </td>
                   <td style={{ textAlign: "right" }}>
-                    <button
-                      className="btn btn--danger btn--sm"
-                      onClick={async () => {
-                        if (!confirm(`Revoke token "${t.name}"? Agents using it stop working.`)) return;
-                        try {
-                          await revoke.mutateAsync(t.id);
-                          toast("ok", "token revoked");
-                        } catch (err) {
-                          toast("err", err instanceof Error ? err.message : "failed");
-                        }
-                      }}
-                    >
-                      Revoke
-                    </button>
+                    {t.owner_id === me?.id && (
+                      <button
+                        className="btn btn--danger btn--sm"
+                        onClick={async () => {
+                          if (!confirm(`Revoke token "${t.name}"? Agents using it stop working.`)) return;
+                          try {
+                            await revoke.mutateAsync(t.id);
+                            toast("ok", "token revoked");
+                          } catch (err) {
+                            toast("err", err instanceof Error ? err.message : "failed");
+                          }
+                        }}
+                      >
+                        Revoke
+                      </button>
+                    )}
                   </td>
                 </tr>
               ))}

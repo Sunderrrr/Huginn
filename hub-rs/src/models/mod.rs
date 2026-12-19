@@ -824,6 +824,43 @@ mod live_tests {
     }
 
     #[tokio::test]
+    async fn mcp_tokens_have_a_rate_profile_defaulting_to_agent() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let user = user::create(
+            &pool,
+            user::UserNew {
+                username: "profile-owner".into(),
+                password_hash: Some("test-hash".into()),
+                role: UserRole::Operator,
+                is_active: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let token = mcp_token::create(
+            &pool,
+            mcp_token::McpTokenNew {
+                user_id: user.id,
+                token_hash: "test-token-hash".into(),
+                name: "legacy".into(),
+                allowed_ip: None,
+                expires_in_days: 90,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(token.rate_profile, mcp_token::RateProfile::Agent);
+        let invalid = sqlx::query("UPDATE mcp_tokens SET rate_profile = 'nope' WHERE id = $1")
+            .bind(token.id)
+            .execute(&pool)
+            .await;
+        assert!(invalid.is_err(), "CHECK rejects unknown profiles");
+    }
+
+    #[tokio::test]
     async fn set_state_never_leaves_revoked() {
         let Some((pool, _guard)) = fresh_pool().await else {
             return;

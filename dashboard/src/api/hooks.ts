@@ -385,6 +385,17 @@ export function useUpdateMcpToken() {
   });
 }
 
+export function useSetMcpTokenProfile() {
+  const invalidate = useInvalidate(["mcp-tokens"]);
+  return useMutation({
+    mutationFn: (vars: { id: string; rate_profile: "human" | "agent" | "batch" }) =>
+      api.put<McpToken>(`/api/mcp/tokens/${enc(vars.id)}/rate-profile`, {
+        rate_profile: vars.rate_profile,
+      }),
+    onSuccess: invalidate,
+  });
+}
+
 export function useRevokeMcpToken() {
   const invalidate = useInvalidate(["mcp-tokens"]);
   return useMutation({

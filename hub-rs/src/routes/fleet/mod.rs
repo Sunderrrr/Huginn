@@ -159,6 +159,13 @@ impl RouteError {
         self
     }
 
+    pub fn with_retry_after(mut self, seconds: u64) -> Self {
+        if let Ok(value) = seconds.max(1).to_string().parse() {
+            self.headers.push((axum::http::header::RETRY_AFTER, value));
+        }
+        self
+    }
+
     pub fn status(&self) -> StatusCode {
         self.inner.status()
     }
@@ -232,8 +239,9 @@ pub struct FleetState {
     pub events: Arc<TaskEvents>,
     /// Dashboard SSE bus (`app/core/events.py`).
     pub bus: Arc<EventBus>,
-    /// Shared limiter for the execution endpoints (`rate_limit_exec`).
-    exec_limiter: crate::routes::worker::RateLimiter,
+    /// Shared execution rate limiter: actions, commands, updates, bulk and
+    /// browser runs all consume from this single object.
+    pub rate_limiter: crate::services::rate_limit::ExecutionRateLimiter,
 }
 
 impl FleetState {
@@ -260,15 +268,17 @@ impl FleetState {
             &config.jwt_secret,
             &config.secret_hash_key,
         );
-        let exec_limiter =
-            crate::routes::worker::RateLimiter::new(config.rate_limit_exec_per_minute);
+        let rate_limiter = crate::services::rate_limit::ExecutionRateLimiter::new(
+            config.rate_limit_vm_per_minute,
+            config.rate_limit_global_per_minute,
+        );
         Self {
             pool,
             config,
             security,
             events,
             bus,
-            exec_limiter,
+            rate_limiter,
         }
     }
 }
@@ -291,8 +301,8 @@ pub fn router(state: FleetState) -> Router {
 mod principal;
 
 pub use principal::{
-    accessible_vm_ids, authenticate, client_ip, enforce_body_size, peer_addr,
-    principal_can_access_vm, rate_limit_exec, require_admin, require_operator, Peer,
+    accessible_vm_ids, authenticate, client_ip, consume_exec_rate, enforce_body_size, peer_addr,
+    principal_can_access_vm, require_admin, require_operator, Peer,
 };
 
 // ---------------------------------------------------------------------------

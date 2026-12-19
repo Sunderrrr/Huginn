@@ -9,9 +9,18 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::db::DbError;
-use crate::models::mcp_token::McpTokenCandidate;
+use crate::models::mcp_token::{McpTokenCandidate, RateProfile};
 use crate::models::user::User;
 use crate::security::SecurityConfig;
+
+/// The resolved token identity plus its owner: the fleet principal keys its
+/// rate bucket on `token_id` and uses `rate_profile` without another DB read.
+#[derive(Debug, Clone)]
+pub struct ResolvedToken {
+    pub user: User,
+    pub token_id: Uuid,
+    pub rate_profile: RateProfile,
+}
 
 /// Default and maximum lifetime of an MCP token, in days.
 pub const DEFAULT_EXPIRES_IN_DAYS: i64 = 90;
@@ -52,17 +61,17 @@ impl McpTokenSource for sqlx::PgPool {
     }
 }
 
-/// `mcp_tokens.resolve` — map a presented token to its active owner, or
-/// `None`. One resolver for the fleet, auth and admin paths: hash lookup,
-/// revoked/expired check, IP allow-list, active owner, credential epoch, then
-/// `last_used_at`. Rejections are logged without the presented token; callers
-/// keep answering 401 `invalid MCP token`.
-pub async fn resolve<S: McpTokenSource + ?Sized>(
+/// `mcp_tokens.resolve` — map a presented token to its active owner, identity
+/// and rate profile, or `None`. One resolver for the fleet, auth and admin
+/// paths: hash lookup, revoked/expired check, IP allow-list, active owner,
+/// credential epoch, then `last_used_at`. Rejections are logged without the
+/// presented token; callers keep answering 401 `invalid MCP token`.
+pub async fn resolve_token<S: McpTokenSource + ?Sized>(
     source: &S,
     security: &SecurityConfig,
     presented: &str,
     client_ip: Option<&str>,
-) -> Result<Option<User>, DbError> {
+) -> Result<Option<ResolvedToken>, DbError> {
     if presented.is_empty() {
         tracing::warn!("MCP token rejected: empty token");
         return Ok(None);
@@ -103,7 +112,24 @@ pub async fn resolve<S: McpTokenSource + ?Sized>(
         return Ok(None);
     }
     source.touch(token.id, Utc::now()).await?;
-    Ok(Some(candidate.user))
+    Ok(Some(ResolvedToken {
+        user: candidate.user,
+        token_id: token.id,
+        rate_profile: token.rate_profile,
+    }))
+}
+
+/// Owner-only view of [`resolve_token`] for callers that do not need the
+/// token identity.
+pub async fn resolve<S: McpTokenSource + ?Sized>(
+    source: &S,
+    security: &SecurityConfig,
+    presented: &str,
+    client_ip: Option<&str>,
+) -> Result<Option<User>, DbError> {
+    Ok(resolve_token(source, security, presented, client_ip)
+        .await?
+        .map(|resolved| resolved.user))
 }
 
 /// `mcp_tokens.ip_allowed` — is `client_ip` permitted by the token's `allowed`

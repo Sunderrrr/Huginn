@@ -8,10 +8,12 @@ use uuid::Uuid;
 use crate::config::Config;
 use crate::db::DbError;
 use crate::error::ApiError;
+use crate::models::mcp_token::RateProfile;
 use crate::models::user::{self, User};
 use crate::models::{ActorType, UserRole};
 use crate::security::constant_time_equals;
 use crate::security::jwt::{decode_access_token, MFA_SCOPES};
+use crate::services::rate_limit::CounterKind;
 
 use super::{db_err, unauthorized_bearer, FleetState, RouteError};
 
@@ -26,6 +28,9 @@ pub struct Principal {
     pub actor_id: String,
     pub role: UserRole,
     pub user: Option<User>,
+    /// MCP token id when the caller authenticated with a per-user token.
+    pub token_id: Option<Uuid>,
+    pub rate_profile: RateProfile,
 }
 
 impl Principal {
@@ -35,6 +40,8 @@ impl Principal {
             actor_id: user.id.to_string(),
             role: user.role,
             user: Some(user),
+            token_id: None,
+            rate_profile: RateProfile::Human,
         }
     }
 
@@ -51,6 +58,24 @@ impl Principal {
             actor_id: user.id.to_string(),
             role,
             user: Some(user),
+            token_id: None,
+            rate_profile: RateProfile::Agent,
+        }
+    }
+
+    /// MCP principal carrying the resolved token identity and its profile.
+    pub fn agent_with_token(user: User, token_id: Uuid, rate_profile: RateProfile) -> Self {
+        let mut principal = Self::agent(user);
+        principal.token_id = Some(token_id);
+        principal.rate_profile = rate_profile;
+        principal
+    }
+
+    /// Rate bucket key: the MCP token when present, otherwise the user.
+    pub fn rate_key(&self) -> String {
+        match self.token_id {
+            Some(token_id) => format!("token:{token_id}"),
+            None => format!("user:{}", self.actor_id),
         }
     }
 
@@ -158,11 +183,16 @@ pub async fn authenticate(
         else {
             return Err(ApiError::unauthorized("a user MCP token is required").into());
         };
-        let user = crate::services::mcp_tokens::resolve(&state.pool, &state.security, obo, ip)
-            .await
-            .map_err(db_err)?;
-        return match user {
-            Some(user) => Ok(Principal::agent(user)),
+        let resolved =
+            crate::services::mcp_tokens::resolve_token(&state.pool, &state.security, obo, ip)
+                .await
+                .map_err(db_err)?;
+        return match resolved {
+            Some(resolved) => Ok(Principal::agent_with_token(
+                resolved.user,
+                resolved.token_id,
+                resolved.rate_profile,
+            )),
             None => Err(ApiError::unauthorized("invalid MCP token").into()),
         };
     }
@@ -233,25 +263,30 @@ pub async fn require_operator(
     Ok(principal)
 }
 
-/// `deps.rate_limit_exec` — authorize as operator, then throttle the execution
-/// endpoints per principal.
-pub async fn rate_limit_exec(
+/// Spend the execution budget for one principal on the given VMs: the profile
+/// counter, the per-VM cap and the global cap are checked atomically, and a
+/// refusal carries `Retry-After`.
+pub fn consume_exec_rate(
     state: &FleetState,
-    headers: &HeaderMap,
-    ip: Option<&str>,
-) -> Result<Principal, RouteError> {
-    let principal = require_operator(state, headers, ip).await?;
-    throttle_exec(state, &principal)?;
-    Ok(principal)
-}
-
-/// `rate_limit_exec`'s throttle: one fixed window per `{actor_type}:{actor_id}`.
-pub fn throttle_exec(state: &FleetState, principal: &Principal) -> Result<(), RouteError> {
-    let key = format!("{}:{}", principal.actor_type.as_str(), principal.actor_id);
-    if state.exec_limiter.allow(&key) {
-        Ok(())
-    } else {
-        Err(ApiError::too_many_requests("rate limit exceeded; slow down").into())
+    principal: &Principal,
+    kind: CounterKind,
+    vm_ids: &[Uuid],
+    profile_cost: u32,
+    global_cost: u32,
+) -> Result<(), RouteError> {
+    match state.rate_limiter.consume(
+        &principal.rate_key(),
+        principal.rate_profile,
+        kind,
+        vm_ids,
+        profile_cost,
+        global_cost,
+    ) {
+        Ok(()) => Ok(()),
+        Err(seconds) => Err(RouteError::new(ApiError::too_many_requests(
+            "rate limit exceeded; slow down",
+        ))
+        .with_retry_after(seconds)),
     }
 }
 
@@ -355,26 +390,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn execution_rate_limit_is_per_principal() {
+    async fn execution_rate_limit_reports_retry_after() {
+        use axum::response::IntoResponse;
         let pool = crate::db::pool_options(1)
             .connect_lazy("postgres://huginn@localhost/huginn_test")
             .unwrap();
         let state = FleetState::new(
             pool,
             Config {
-                rate_limit_exec_per_minute: 2,
+                rate_limit_global_per_minute: 2,
                 ..Config::default()
             },
         );
         let principal = Principal::from_user(sample_user(UserRole::Operator));
-        assert!(throttle_exec(&state, &principal).is_ok());
-        assert!(throttle_exec(&state, &principal).is_ok());
-        let error = throttle_exec(&state, &principal).unwrap_err();
+        assert!(consume_exec_rate(&state, &principal, CounterKind::Action, &[], 1, 1).is_ok());
+        assert!(consume_exec_rate(&state, &principal, CounterKind::Action, &[], 1, 1).is_ok());
+        let error =
+            consume_exec_rate(&state, &principal, CounterKind::Action, &[], 1, 1).unwrap_err();
         assert_eq!(error.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(error.detail(), "rate limit exceeded; slow down");
-
-        // Each principal gets its own window.
-        assert!(throttle_exec(&state, &Principal::agent(sample_user(UserRole::Operator))).is_ok());
+        let response = error.into_response();
+        assert_eq!(response.headers().get("retry-after").unwrap(), "30");
     }
 
     #[tokio::test]

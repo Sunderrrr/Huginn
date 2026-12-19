@@ -47,7 +47,19 @@ async fn main() {
         )
         .init();
 
-    let config = Config::from_env();
+    let config = match Config::from_env() {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("huginn-hub: {e}");
+            std::process::exit(1);
+        }
+    };
+    if std::env::var_os("HUGINN_RATE_LIMIT_EXEC_PER_MINUTE").is_some() {
+        tracing::warn!(
+            "HUGINN_RATE_LIMIT_EXEC_PER_MINUTE is no longer used; \
+             set HUGINN_RATE_LIMIT_GLOBAL_PER_MINUTE and use MCP token rate profiles"
+        );
+    }
     if let Err(e) = config.validate_for_prod() {
         eprintln!("huginn-hub: {e}");
         std::process::exit(1);

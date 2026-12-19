@@ -55,7 +55,16 @@ fn normalize(v: &Value) -> Value {
                     // neither masks other `backup_*` fields.
                     .filter(|(k, _)| {
                         let key = k.as_str();
-                        if mcp_token && (key == "expires_at" || key == "status") {
+                        if mcp_token
+                            && matches!(
+                                key,
+                                "expires_at"
+                                    | "status"
+                                    | "rate_profile"
+                                    | "owner_id"
+                                    | "owner_username"
+                            )
+                        {
                             return false;
                         }
                         !key.starts_with("backup_s3_")

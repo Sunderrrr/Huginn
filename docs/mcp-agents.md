@@ -264,7 +264,11 @@ Two token layers, kept distinct:
   the originating client IP.
 - `execute_command` requires the VM to be in **unrestricted mode** (set by an
   admin in the dashboard, audited on every toggle).
-- Rate limits apply: `HUGINN_RATE_LIMIT_EXEC_PER_MINUTE` (default: 30).
+- Rate limits follow each MCP token's profile (`human`, `agent` or `batch`),
+  set in the dashboard. Requests also count against the per-VM cap
+  (`HUGINN_RATE_LIMIT_VM_PER_MINUTE`, default 60) and the global cap
+  (`HUGINN_RATE_LIMIT_GLOBAL_PER_MINUTE`, default 600), and a refusal returns
+  `429` with a `Retry-After` header in seconds.
 - The MCP server never contacts workers directly — everything goes through the
   hub's auth and authorization layer.
 

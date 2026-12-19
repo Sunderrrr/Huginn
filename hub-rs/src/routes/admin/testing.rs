@@ -14,7 +14,7 @@ use crate::db::DbError;
 use crate::models::audit::AuditNew;
 use crate::models::custom_action::{CustomAction, CustomActionNew, CustomActionPatch};
 use crate::models::enrollment::{EnrollmentToken, EnrollmentTokenNew};
-use crate::models::mcp_token::{McpToken, McpTokenCandidate, McpTokenNew};
+use crate::models::mcp_token::{McpToken, McpTokenCandidate, McpTokenNew, RateProfile};
 use crate::models::scheduled_command::{ScheduledCommand, ScheduledCommandNew};
 use crate::models::setting::{Setting, SettingValues};
 use crate::models::tag::{Tag, TagPatch};
@@ -107,6 +107,28 @@ impl AdminStore for MockStore {
         Box::pin(async move { Ok(self.db.lock().unwrap().mcp_tokens_of(user_id)) })
     }
 
+    fn list_all_mcp_tokens(&self) -> StoreFuture<'_, Result<Vec<(McpToken, User)>, DbError>> {
+        Box::pin(async move {
+            let db = self.db.lock().unwrap();
+            let mut tokens: Vec<McpToken> = db
+                .mcp_tokens
+                .values()
+                .filter(|t| t.revoked_at.is_none())
+                .cloned()
+                .collect();
+            tokens.sort_by_key(|t| t.created_at);
+            Ok(tokens
+                .into_iter()
+                .filter_map(|token| {
+                    db.users
+                        .get(&token.user_id)
+                        .cloned()
+                        .map(|owner| (token, owner))
+                })
+                .collect())
+        })
+    }
+
     fn create_mcp_token(&self, new: McpTokenNew) -> StoreFuture<'_, Result<McpToken, DbError>> {
         Box::pin(async move {
             let mut db = self.db.lock().unwrap();
@@ -128,6 +150,7 @@ impl AdminStore for MockStore {
                 updated_at: now,
                 credential_epoch,
                 expires_at: now + chrono::Duration::days(new.expires_in_days),
+                rate_profile: RateProfile::Agent,
             };
             db.mcp_tokens.insert(token.id, token.clone());
             Ok(token)
@@ -150,6 +173,26 @@ impl AdminStore for MockStore {
                 return Ok(None);
             }
             token.allowed_ip = allowed_ip;
+            token.updated_at = now;
+            Ok(Some(token.clone()))
+        })
+    }
+
+    fn set_mcp_rate_profile(
+        &self,
+        token_id: Uuid,
+        rate_profile: RateProfile,
+    ) -> StoreFuture<'_, Result<Option<McpToken>, DbError>> {
+        Box::pin(async move {
+            let mut db = self.db.lock().unwrap();
+            let now = Utc::now();
+            let Some(token) = db.mcp_tokens.get_mut(&token_id) else {
+                return Ok(None);
+            };
+            if token.revoked_at.is_some() {
+                return Ok(None);
+            }
+            token.rate_profile = rate_profile;
             token.updated_at = now;
             Ok(Some(token.clone()))
         })

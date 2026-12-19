@@ -18,6 +18,25 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `execute_action`, and refuses free-form commands and `tag_ids`; it returns
   the hub's per-VM results as-is without waiting, and the agent follows the
   returned task ids with `wait_for_task`.
+- **Execution rate limits are now token buckets split by MCP token profile.**
+  One fixed 30/minute window used to cap actions, commands, updates, bulk runs
+  and browser runs alike, without telling the client when to retry. Each MCP
+  token now carries a `rate_profile` (`human`, `agent` or `batch`, migration
+  0012; existing tokens default to `agent`, human sessions use `human`), with
+  separate `action`, `browser` and `command` budgets, an atomic per-VM cap
+  (`HUGINN_RATE_LIMIT_VM_PER_MINUTE`, default 60) and a global cap
+  (`HUGINN_RATE_LIMIT_GLOBAL_PER_MINUTE`, default 600) that always wins. A
+  refusal consumes nothing and every 429 carries `Retry-After`; bulk actions
+  spend one profile token in a human session (one per VM for MCP tokens) and
+  one global and per-VM token per accessible VM atomically, answering 422
+  above the smaller of the profile burst (500 for a human session) and the
+  global cap; VM access is checked before spending the VM bucket.
+  Enrollments get their own `HUGINN_RATE_LIMIT_ENROLL_PER_MINUTE` (default 30);
+  `HUGINN_RATE_LIMIT_EXEC_PER_MINUTE` is ignored with a startup warning, and
+  invalid or zero values stop startup. Admins can list every user's tokens
+  (without secrets) and change any token's profile via
+  `PUT /api/mcp/tokens/{id}/rate-profile` (audited `mcp_token_profile`), with a
+  profile selector in the dashboard token page.
 - **MCP tokens are capped at operator and can no longer administer the fleet
   or their own account.** An admin's MCP token used to pass admin checks, so a
   prompt-injected agent could change exec modes, settings or users, mint or

@@ -73,7 +73,9 @@ pub struct Config {
     pub max_output_bytes: usize,
     pub default_task_timeout_seconds: u64,
     pub task_dead_letter_retries: i32,
-    pub rate_limit_exec_per_minute: u32,
+    pub rate_limit_enroll_per_minute: u32,
+    pub rate_limit_vm_per_minute: u32,
+    pub rate_limit_global_per_minute: u32,
     pub heartbeat_offline_seconds: u64,
 
     // Worker update / release source
@@ -122,7 +124,9 @@ impl Default for Config {
             max_output_bytes: 1_048_576,
             default_task_timeout_seconds: 60,
             task_dead_letter_retries: 3,
-            rate_limit_exec_per_minute: 30,
+            rate_limit_enroll_per_minute: 30,
+            rate_limit_vm_per_minute: 60,
+            rate_limit_global_per_minute: 600,
             heartbeat_offline_seconds: 120,
             target_worker_version: "v1.0.0".into(),
             // Upstream repository — the default release source for worker
@@ -152,7 +156,7 @@ impl Config {
     /// Load from the process environment (`HUGINN_*`), starting from defaults.
     /// Boolean and numeric parsing mirrors pydantic's coercion loosely but
     /// strictly enough for deployment env files.
-    pub fn from_env() -> Self {
+    pub fn from_env() -> Result<Self, String> {
         let mut c = Config::default();
         let envs: HashMap<String, String> = std::env::vars()
             .filter(|(k, _)| k.starts_with("HUGINN_"))
@@ -261,9 +265,18 @@ impl Config {
         if let Some(v) = get("HUGINN_TASK_DEAD_LETTER_RETRIES") {
             c.task_dead_letter_retries = v.parse().unwrap_or(c.task_dead_letter_retries);
         }
-        if let Some(v) = get("HUGINN_RATE_LIMIT_EXEC_PER_MINUTE") {
-            c.rate_limit_exec_per_minute = v.parse().unwrap_or(c.rate_limit_exec_per_minute);
+        if let Some(v) = get("HUGINN_RATE_LIMIT_ENROLL_PER_MINUTE") {
+            c.rate_limit_enroll_per_minute =
+                parse_rate_limit("HUGINN_RATE_LIMIT_ENROLL_PER_MINUTE", &v)?;
         }
+        if let Some(v) = get("HUGINN_RATE_LIMIT_VM_PER_MINUTE") {
+            c.rate_limit_vm_per_minute = parse_rate_limit("HUGINN_RATE_LIMIT_VM_PER_MINUTE", &v)?;
+        }
+        if let Some(v) = get("HUGINN_RATE_LIMIT_GLOBAL_PER_MINUTE") {
+            c.rate_limit_global_per_minute =
+                parse_rate_limit("HUGINN_RATE_LIMIT_GLOBAL_PER_MINUTE", &v)?;
+        }
+        // HUGINN_RATE_LIMIT_EXEC_PER_MINUTE is deprecated and ignored.
         if let Some(v) = get("HUGINN_HEARTBEAT_OFFLINE_SECONDS") {
             c.heartbeat_offline_seconds = v.parse().unwrap_or(c.heartbeat_offline_seconds);
         }
@@ -276,7 +289,7 @@ impl Config {
         if let Some(v) = get("HUGINN_ALLOWED_RELEASE_DOMAINS") {
             c.allowed_release_domains_csv = v;
         }
-        c
+        Ok(c)
     }
 
     pub fn is_prod(&self) -> bool {
@@ -349,6 +362,17 @@ impl Config {
         }
         Ok(())
     }
+}
+
+fn parse_rate_limit(name: &str, raw: &str) -> Result<u32, String> {
+    let value = raw
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| format!("{name} must be a positive integer"))?;
+    if value == 0 {
+        return Err(format!("{name} must be a positive integer"));
+    }
+    Ok(value)
 }
 
 fn parse_bool(raw: &str, fallback: bool) -> bool {
@@ -504,5 +528,25 @@ mod tests {
     fn csv_parsing_matches_python() {
         assert_eq!(csv(" a, b ,,c "), vec!["a", "b", "c"]);
         assert!(csv("").is_empty());
+    }
+
+    #[test]
+    fn rate_limit_values_are_positive_integers() {
+        assert_eq!(
+            parse_rate_limit("HUGINN_RATE_LIMIT_VM_PER_MINUTE", " 60 "),
+            Ok(60)
+        );
+        for bad in ["0", "-1", "abc", ""] {
+            let err = parse_rate_limit("HUGINN_RATE_LIMIT_VM_PER_MINUTE", bad).unwrap_err();
+            assert!(err.contains("HUGINN_RATE_LIMIT_VM_PER_MINUTE"), "{err}");
+        }
+    }
+
+    #[test]
+    fn default_rate_limits_are_valid() {
+        let config = Config::default();
+        assert_eq!(config.rate_limit_enroll_per_minute, 30);
+        assert_eq!(config.rate_limit_vm_per_minute, 60);
+        assert_eq!(config.rate_limit_global_per_minute, 600);
     }
 }
