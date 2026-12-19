@@ -144,11 +144,11 @@ async fn create_custom_action_task(
             py_repr(action_name)
         )));
     }
-    let payload = serde_json::json!({
-        "action": action_name,
-        "commands": action.commands,
-        "timeout": state.config.default_task_timeout_seconds,
-    });
+    let payload = task::custom_action_payload(
+        &action.name,
+        &action.commands,
+        state.config.default_task_timeout_seconds as i64,
+    );
     let task = task::insert_idempotent(
         &state.pool,
         TaskNew {

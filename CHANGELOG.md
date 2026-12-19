@@ -190,6 +190,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   passkey account must run the passkey ceremony.
 
 ### Fixed
+- **Custom-action schedules run again:** the scheduler now queues them with their fixed commands payload, so the worker can claim and execute them instead of being refused.
 - **A Windows worker could keep running with a stale identity.** After a
   re-enrollment, the running service still held the previous (revoked)
   credentials in memory: the hub refused every heartbeat and poll, so the

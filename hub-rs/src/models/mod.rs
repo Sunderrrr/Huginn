@@ -764,7 +764,8 @@ mod live_tests {
             .unwrap()
             .0;
         assert!(tasks_before > 0);
-        let v = vm::revoke(&pool, v.id).await.unwrap().unwrap();
+        let revoked = vm::revoke(&pool, v.id).await.unwrap().unwrap();
+        let v = revoked.vm;
         assert_eq!(v.state, VMState::Revoked);
         assert!(v.worker_secret_hash.is_none());
         assert!(vm::set_exec_mode(&pool, v.id, ExecMode::Whitelist)
@@ -811,7 +812,7 @@ mod live_tests {
         new.state = VMState::Offline;
         let created = vm::create(&pool, new).await.unwrap();
         let revoked = vm::revoke(&pool, created.id).await.unwrap().unwrap();
-        assert_eq!(revoked.state, VMState::Revoked);
+        assert_eq!(revoked.vm.state, VMState::Revoked);
 
         vm::set_state(&pool, created.id, VMState::Active)
             .await
@@ -2025,5 +2026,208 @@ mod claim_reauthorize_tests {
         let huge = task::get_by_id(&pool, ids[3]).await.unwrap().unwrap();
         assert_eq!(huge.status, TaskStatus::Dispatched);
         assert_eq!(huge.retries, 0);
+    }
+
+    #[tokio::test]
+    async fn revoke_and_sweep_race_never_leaves_a_pending_task() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        for i in 0..20 {
+            let vm = active_vm(&pool, &format!("vm-sweep-revoke-{i}")).await;
+            let t = action_task(&pool, vm.id, "status", "system").await;
+            let claimed = task::claim_next_task(&pool, vm.id)
+                .await
+                .unwrap()
+                .task
+                .unwrap();
+            assert_eq!(claimed.id, t.id);
+            dispatch_ago(&pool, t.id, 3600).await;
+
+            let (revoked, swept) =
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    tokio::join!(
+                        vm::revoke(&pool, vm.id),
+                        task::sweep_timeouts(&pool, sweep_cfg(60, 3))
+                    )
+                })
+                .await
+                .expect("revoke and sweep must not deadlock");
+            let _revoked = revoked.expect("revoke must not fail").expect("vm exists");
+            let swept = swept.expect("sweep must not fail");
+            assert_eq!(swept.swept, 1, "iteration {i}: late task swept once");
+            let row = task::get_by_id(&pool, t.id).await.unwrap().unwrap();
+            assert_ne!(
+                row.status,
+                TaskStatus::Pending,
+                "iteration {i}: a revoked VM must never keep a pending task"
+            );
+            assert!(
+                matches!(row.status, TaskStatus::Cancelled | TaskStatus::Failed),
+                "iteration {i}: unexpected status {:?}",
+                row.status
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sweep_does_not_modify_a_task_finished_before_its_lock() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let vm = active_vm(&pool, "vm-sweep-finished").await;
+        let t = action_task(&pool, vm.id, "status", "system").await;
+        let claimed = task::claim_next_task(&pool, vm.id)
+            .await
+            .unwrap()
+            .task
+            .unwrap();
+        assert_eq!(claimed.id, t.id);
+        dispatch_ago(&pool, t.id, 3600).await;
+
+        // Block the sweep on the VM row after its unlocked read.
+        let mut lock_tx = pool.begin().await.unwrap();
+        let _: (Uuid,) = sqlx::query_as("SELECT id FROM vms WHERE id = $1 FOR UPDATE")
+            .bind(vm.id)
+            .fetch_one(&mut *lock_tx)
+            .await
+            .unwrap();
+        let sweep_pool = pool.clone();
+        let handle =
+            tokio::spawn(async move { task::sweep_timeouts(&sweep_pool, sweep_cfg(60, 3)).await });
+        for _ in 0..200 {
+            if handle.is_finished() {
+                break;
+            }
+            let (waiting,): (i64,) =
+                sqlx::query_as("SELECT count(*) FROM pg_locks WHERE NOT granted")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            if waiting > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        let submitted = task::submit_result(
+            &pool,
+            task::SubmitResult {
+                task_id: t.id,
+                vm_id: vm.id,
+                status: TaskStatus::Succeeded,
+                exit_code: Some(0),
+                stdout: Some("done".into()),
+                stderr: None,
+                error: None,
+                output_cap_bytes: 1024,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(submitted.changed);
+        lock_tx.rollback().await.unwrap();
+
+        let sweep = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("sweep finishes after the lock is released")
+            .unwrap()
+            .expect("sweep must not fail");
+        assert_eq!(sweep.swept, 0, "a finished task must not be swept");
+        assert!(sweep.failed.is_empty());
+        assert!(sweep.dead_lettered.is_empty());
+        let row = task::get_by_id(&pool, t.id).await.unwrap().unwrap();
+        assert_eq!(row.status, TaskStatus::Succeeded);
+        assert_eq!(row.stdout.as_deref(), Some("done"));
+        assert!(row.error.is_none());
+        assert_eq!(row.retries, 0);
+    }
+
+    #[tokio::test]
+    async fn submit_result_is_not_blocked_while_sweep_waits_for_a_vm_lock() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let late_vm = active_vm(&pool, "vm-sweep-lock-late").await;
+        let recent_vm = active_vm(&pool, "vm-sweep-lock-recent").await;
+
+        let late = action_task(&pool, late_vm.id, "status", "system").await;
+        let late_claimed = task::claim_next_task(&pool, late_vm.id)
+            .await
+            .unwrap()
+            .task
+            .unwrap();
+        assert_eq!(late_claimed.id, late.id);
+        dispatch_ago(&pool, late.id, 3600).await;
+
+        let recent = action_task(&pool, recent_vm.id, "status", "system").await;
+        let recent_claimed = task::claim_next_task(&pool, recent_vm.id)
+            .await
+            .unwrap()
+            .task
+            .unwrap();
+        assert_eq!(recent_claimed.id, recent.id);
+
+        // Hold the late task's VM row: the sweep must wait there before it
+        // touches any task row.
+        let mut lock_tx = pool.begin().await.unwrap();
+        let _: (Uuid,) = sqlx::query_as("SELECT id FROM vms WHERE id = $1 FOR UPDATE")
+            .bind(late_vm.id)
+            .fetch_one(&mut *lock_tx)
+            .await
+            .unwrap();
+        let sweep_pool = pool.clone();
+        let sweep =
+            tokio::spawn(async move { task::sweep_timeouts(&sweep_pool, sweep_cfg(60, 3)).await });
+        for _ in 0..200 {
+            if sweep.is_finished() {
+                break;
+            }
+            let (waiting,): (i64,) =
+                sqlx::query_as("SELECT count(*) FROM pg_locks WHERE NOT granted")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            if waiting > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            !sweep.is_finished(),
+            "the sweep must wait on the late task's VM lock"
+        );
+
+        let recent_outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            task::submit_result(
+                &pool,
+                task::SubmitResult {
+                    task_id: recent.id,
+                    vm_id: recent_vm.id,
+                    status: TaskStatus::Succeeded,
+                    exit_code: Some(0),
+                    stdout: None,
+                    stderr: None,
+                    error: None,
+                    output_cap_bytes: 1024,
+                },
+            ),
+        )
+        .await
+        .expect("submit_result on a recent task must not be blocked by the sweep")
+        .unwrap()
+        .unwrap();
+        assert!(recent_outcome.changed);
+        assert_eq!(recent_outcome.task.status, TaskStatus::Succeeded);
+
+        lock_tx.rollback().await.unwrap();
+        let swept = tokio::time::timeout(std::time::Duration::from_secs(5), sweep)
+            .await
+            .expect("sweep finishes after the lock is released")
+            .unwrap()
+            .expect("sweep must not fail");
+        assert_eq!(swept.swept, 1);
     }
 }
