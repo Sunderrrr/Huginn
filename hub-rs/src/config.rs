@@ -4,6 +4,9 @@
 use serde::Deserialize;
 use std::collections::HashMap;
 
+/// Minimum length for the human-typed bootstrap admin password.
+const BOOTSTRAP_ADMIN_PASSWORD_MIN_LEN: usize = 12;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     // Core
@@ -325,6 +328,16 @@ impl Config {
                 weak.push("HUGINN_DATABASE_URL (password)");
             }
         }
+        if let Some(pw) = &self.bootstrap_admin_password {
+            // An empty value disables the bootstrap in main.rs, so it stays
+            // valid. Otherwise refuse shipped placeholders and short passwords.
+            if !pw.is_empty()
+                && (Self::is_placeholder_secret(pw)
+                    || pw.trim().chars().count() < BOOTSTRAP_ADMIN_PASSWORD_MIN_LEN)
+            {
+                weak.push("HUGINN_BOOTSTRAP_ADMIN_PASSWORD");
+            }
+        }
         if !weak.is_empty() {
             let mut names: Vec<&str> = weak.clone();
             names.sort_unstable();
@@ -423,6 +436,67 @@ mod tests {
     #[test]
     fn validate_for_prod_is_noop_in_dev() {
         assert!(Config::default().validate_for_prod().is_ok());
+        let mut c = Config {
+            env: "dev".into(),
+            bootstrap_admin_password: Some("CHANGE_ME_on_first_login".into()),
+            ..Default::default()
+        };
+        assert!(c.validate_for_prod().is_ok());
+        c.bootstrap_admin_password = Some("short".into());
+        assert!(c.validate_for_prod().is_ok());
+    }
+
+    fn prod_with_strong_secrets() -> Config {
+        Config {
+            env: "prod".into(),
+            jwt_secret: "a".repeat(40),
+            secret_hash_key: "b".repeat(40),
+            mcp_service_token: "c".repeat(40),
+            mfa_encryption_key: "d".repeat(40),
+            database_url: "postgresql://huginn:strong_db_password@db/huginn".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn validate_for_prod_rejects_placeholder_or_short_bootstrap_admin_password() {
+        for bad in [
+            "CHANGE_ME_on_first_login",
+            "change-me-on-first-login",
+            "short",
+        ] {
+            let mut c = prod_with_strong_secrets();
+            c.bootstrap_admin_password = Some(bad.into());
+            let err = c
+                .validate_for_prod()
+                .expect_err("must refuse bootstrap password");
+            assert!(
+                err.contains("HUGINN_BOOTSTRAP_ADMIN_PASSWORD"),
+                "error should name the variable, got: {err}"
+            );
+            assert!(
+                !err.contains(bad),
+                "error must never leak the password value, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_for_prod_accepts_strong_or_absent_bootstrap_admin_password() {
+        let mut c = prod_with_strong_secrets();
+        assert!(c.validate_for_prod().is_ok(), "None is accepted");
+
+        c.bootstrap_admin_password = Some("".into());
+        assert!(c.validate_for_prod().is_ok(), "empty means no bootstrap");
+
+        c.bootstrap_admin_password = Some("A1b2C3d4E5f6".into());
+        assert!(
+            c.validate_for_prod().is_ok(),
+            "12+ char password is accepted"
+        );
+
+        c.bootstrap_admin_password = Some("correct-horse-battery".into());
+        assert!(c.validate_for_prod().is_ok());
     }
 
     #[test]
