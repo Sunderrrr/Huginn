@@ -22,6 +22,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   without validating TLS and added it to the machine trust store. The CA is
   now fetched only for a real certificate trust failure; any other error stops
   the installation.
+- **One caller behind the reverse proxy can no longer lock out every MCP
+  client.** The failed-authentication limiter was keyed by the direct peer,
+  which is always the proxy, so 30 failures from a single client blocked all
+  clients for a minute. It now keys on the resolved client IP when the request
+  comes from an explicitly trusted proxy (proxy trust enabled, proxy list
+  configured and matching the peer), and keeps the direct peer otherwise, so a
+  forged `X-Forwarded-For` still cannot buy extra attempts.
 - **A password alone no longer opens an account that has a passkey.** The
   password login (local or LDAP) used to return an access token even when a
   passkey was registered, so the passkey protected nothing. It now answers

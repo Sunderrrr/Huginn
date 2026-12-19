@@ -185,13 +185,38 @@ fn ip_in_network(ip: &IpAddr, base: &IpAddr, prefix: u32) -> bool {
     }
 }
 
+/// Limiter key for a request: the resolved client IP only when the forwarded
+/// headers come from an explicitly trusted proxy (`trust_proxy` on, a non-empty
+/// proxy list, and the direct peer inside it); otherwise the direct peer.
+pub fn limiter_key(
+    trust_proxy: bool,
+    trusted_proxies: &[(IpAddr, u32)],
+    real_ip: Option<&str>,
+    xff: Option<&str>,
+    peer: Option<&str>,
+) -> Option<String> {
+    let peer_ip = peer.and_then(parse_ip);
+    let trusted_peer = trust_proxy
+        && !trusted_proxies.is_empty()
+        && peer_ip
+            .as_deref()
+            .and_then(|p| p.parse::<IpAddr>().ok())
+            .is_some_and(|ip| ip_in_networks(&ip, trusted_proxies));
+    if trusted_peer {
+        client_ip(real_ip, xff, peer_ip.as_deref())
+    } else {
+        peer_ip
+    }
+}
+
 /// Fixed-window limiter over *failed* authentication attempts.
 ///
 /// Without it, an unauthenticated caller can make the MCP issue one hub
 /// `whoami` round-trip per bogus bearer (the cache only covers repeats),
 /// which is an amplification vector against the hub and the MCP's connection
-/// pool. The window is keyed by an unforgeable address (the direct peer), so
-/// forging a forwarded IP cannot buy more attempts.
+/// pool. The window is keyed by the client address: the resolved IP only when
+/// the request comes from an explicitly trusted proxy, otherwise the direct
+/// peer, so forging a forwarded IP cannot buy more attempts.
 pub struct AuthLimiter {
     windows: Mutex<HashMap<String, (Instant, u32)>>,
     max_failures: u32,
@@ -334,6 +359,51 @@ mod tests {
         assert!(!ip_in_networks(&"11.0.0.1".parse().unwrap(), &nets));
         assert!(ip_in_networks(&"2001:db8::1".parse().unwrap(), &nets));
         assert!(!ip_in_networks(&"2001:db9::1".parse().unwrap(), &nets));
+    }
+
+    #[test]
+    fn limiter_key_uses_client_ip_only_behind_an_explicit_trusted_proxy() {
+        let proxies = vec![parse_network("172.16.0.0/12").unwrap()];
+        let peer = Some("172.18.0.5");
+
+        let key_a = limiter_key(true, &proxies, Some("203.0.113.1"), None, peer);
+        let key_b = limiter_key(true, &proxies, Some("203.0.113.2"), None, peer);
+        assert_eq!(key_a, Some("203.0.113.1".into()));
+        assert_eq!(key_b, Some("203.0.113.2".into()));
+        assert_ne!(key_a, key_b);
+    }
+
+    #[test]
+    fn limiter_key_falls_back_to_the_peer_without_explicit_trust() {
+        let proxies = vec![parse_network("172.16.0.0/12").unwrap()];
+        let peer = Some("172.18.0.5");
+
+        // Empty proxy list: headers are never trusted for the limiter.
+        assert_eq!(
+            limiter_key(true, &[], Some("203.0.113.1"), Some("203.0.113.2"), peer),
+            Some("172.18.0.5".into())
+        );
+        // Peer outside the trusted networks.
+        assert_eq!(
+            limiter_key(
+                true,
+                &proxies,
+                Some("203.0.113.1"),
+                None,
+                Some("198.51.100.9")
+            ),
+            Some("198.51.100.9".into())
+        );
+        // Proxy trust disabled.
+        assert_eq!(
+            limiter_key(false, &proxies, Some("203.0.113.1"), None, peer),
+            Some("172.18.0.5".into())
+        );
+        // Trusted peer without forwarded headers.
+        assert_eq!(
+            limiter_key(true, &proxies, None, None, peer),
+            Some("172.18.0.5".into())
+        );
     }
 
     #[tokio::test]
