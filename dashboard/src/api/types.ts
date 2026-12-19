@@ -270,12 +270,16 @@ export interface WebAuthnCredentialOut {
   transports: string[] | null;
 }
 
+export type McpTokenStatus = "active" | "expired" | "invalidated";
+
 export interface McpToken {
   id: string;
   name: string;
   allowed_ip: string | null;
   created_at: string;
   last_used_at: string | null;
+  expires_at: string;
+  status: McpTokenStatus;
 }
 
 export interface McpTokenCreated {
@@ -283,6 +287,7 @@ export interface McpTokenCreated {
   name: string;
   allowed_ip: string | null;
   token: string; // plaintext, shown once
+  expires_at: string;
 }
 
 export interface ActionSpec {

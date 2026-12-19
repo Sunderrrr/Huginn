@@ -14,7 +14,7 @@ use crate::db::DbError;
 use crate::models::audit::AuditNew;
 use crate::models::custom_action::{CustomAction, CustomActionNew, CustomActionPatch};
 use crate::models::enrollment::{EnrollmentToken, EnrollmentTokenNew};
-use crate::models::mcp_token::{McpToken, McpTokenNew};
+use crate::models::mcp_token::{McpToken, McpTokenCandidate, McpTokenNew};
 use crate::models::scheduled_command::{ScheduledCommand, ScheduledCommandNew};
 use crate::models::setting::{Setting, SettingValues};
 use crate::models::tag::{Tag, TagPatch};
@@ -49,7 +49,9 @@ impl MockDb {
         tags
     }
 
-    /// MCP tokens of one user, oldest first (parity with `list_for_user`).
+    /// MCP tokens of one user, oldest first (parity with `list_for_user`;
+    /// hides revoked rows but keeps expired and invalidated ones so the list
+    /// can show their status).
     pub fn mcp_tokens_of(&self, user_id: Uuid) -> Vec<McpToken> {
         let mut tokens: Vec<McpToken> = self
             .mcp_tokens
@@ -109,6 +111,11 @@ impl AdminStore for MockStore {
         Box::pin(async move {
             let mut db = self.db.lock().unwrap();
             let now = Utc::now();
+            let credential_epoch = db
+                .users
+                .get(&new.user_id)
+                .map(|u| u.credential_epoch)
+                .unwrap_or(0);
             let token = McpToken {
                 id: Uuid::new_v4(),
                 user_id: new.user_id,
@@ -119,6 +126,8 @@ impl AdminStore for MockStore {
                 revoked_at: None,
                 created_at: now,
                 updated_at: now,
+                credential_epoch,
+                expires_at: now + chrono::Duration::days(new.expires_in_days),
             };
             db.mcp_tokens.insert(token.id, token.clone());
             Ok(token)
@@ -166,21 +175,34 @@ impl AdminStore for MockStore {
         })
     }
 
-    fn active_mcp_token_by_hash(
+    fn mcp_token_candidate(
         &self,
         token_hash: &str,
-    ) -> StoreFuture<'_, Result<Option<McpToken>, DbError>> {
+        now: DateTime<Utc>,
+    ) -> StoreFuture<'_, Result<Option<McpTokenCandidate>, DbError>> {
         // Owned copy so the future only borrows `self` (the trait's `'_`).
         let token_hash = token_hash.to_owned();
         Box::pin(async move {
-            Ok(self
-                .db
-                .lock()
-                .unwrap()
+            let db = self.db.lock().unwrap();
+            let Some(token) = db
                 .mcp_tokens
                 .values()
-                .find(|t| t.token_hash == token_hash && t.revoked_at.is_none())
-                .cloned())
+                .find(|t| t.token_hash == token_hash)
+                .cloned()
+            else {
+                return Ok(None);
+            };
+            let Some(user) = db.users.get(&token.user_id).cloned() else {
+                return Ok(None);
+            };
+            let not_expired = token.expires_at > now;
+            let epoch_matches = token.credential_epoch == user.credential_epoch;
+            Ok(Some(McpTokenCandidate {
+                token,
+                user,
+                not_expired,
+                epoch_matches,
+            }))
         })
     }
 
@@ -554,6 +576,7 @@ pub fn make_user(username: &str, role: UserRole) -> User {
         role,
         is_active: true,
         session_epoch: 0,
+        credential_epoch: 0,
         last_login_at: None,
         created_at: now,
         updated_at: now,
@@ -592,6 +615,7 @@ pub async fn seed_mcp_token(
             token_hash: state.security.hash_secret(&plaintext),
             name: name.to_owned(),
             allowed_ip: allowed_ip.map(str::to_owned),
+            expires_in_days: crate::services::mcp_tokens::DEFAULT_EXPIRES_IN_DAYS,
         })
         .await
         .unwrap();

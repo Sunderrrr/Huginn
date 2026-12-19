@@ -13,7 +13,7 @@ use crate::db::DbError;
 use crate::models::audit::AuditNew;
 use crate::models::custom_action::{CustomAction, CustomActionNew, CustomActionPatch};
 use crate::models::enrollment::{EnrollmentToken, EnrollmentTokenNew};
-use crate::models::mcp_token::{McpToken, McpTokenNew};
+use crate::models::mcp_token::{McpToken, McpTokenCandidate, McpTokenNew};
 use crate::models::scheduled_command::{ScheduledCommand, ScheduledCommandNew};
 use crate::models::setting::{Setting, SettingValues};
 use crate::models::tag::{Tag, TagPatch};
@@ -87,10 +87,11 @@ pub trait AdminStore: Send + Sync {
         token_id: Uuid,
         user_id: Uuid,
     ) -> StoreFuture<'_, Result<bool, DbError>>;
-    fn active_mcp_token_by_hash(
+    fn mcp_token_candidate(
         &self,
         token_hash: &str,
-    ) -> StoreFuture<'_, Result<Option<McpToken>, DbError>>;
+        now: DateTime<Utc>,
+    ) -> StoreFuture<'_, Result<Option<McpTokenCandidate>, DbError>>;
     fn touch_mcp_token(
         &self,
         token_id: Uuid,
@@ -209,14 +210,16 @@ impl AdminStore for PgStore {
         )
     }
 
-    fn active_mcp_token_by_hash(
+    fn mcp_token_candidate(
         &self,
         token_hash: &str,
-    ) -> StoreFuture<'_, Result<Option<McpToken>, DbError>> {
+        now: DateTime<Utc>,
+    ) -> StoreFuture<'_, Result<Option<McpTokenCandidate>, DbError>> {
         // Owned copy so the future only borrows `self` (the trait's `'_`).
         let token_hash = token_hash.to_owned();
         Box::pin(async move {
-            crate::models::mcp_token::get_active_by_token_hash(&self.pool, &token_hash).await
+            crate::models::mcp_token::get_candidate_by_token_hash(&self.pool, &token_hash, now)
+                .await
         })
     }
 
@@ -403,5 +406,25 @@ impl AdminStore for PgStore {
             .await
             .map(|_| ())
         })
+    }
+}
+
+impl crate::services::mcp_tokens::McpTokenSource for dyn AdminStore {
+    fn candidate(
+        &self,
+        token_hash: &str,
+        now: DateTime<Utc>,
+    ) -> crate::services::mcp_tokens::McpTokenFuture<'_, Result<Option<McpTokenCandidate>, DbError>>
+    {
+        let token_hash = token_hash.to_owned();
+        Box::pin(async move { AdminStore::mcp_token_candidate(self, &token_hash, now).await })
+    }
+
+    fn touch(
+        &self,
+        token_id: Uuid,
+        at: DateTime<Utc>,
+    ) -> crate::services::mcp_tokens::McpTokenFuture<'_, Result<(), DbError>> {
+        Box::pin(async move { AdminStore::touch_mcp_token(self, token_id, at).await })
     }
 }

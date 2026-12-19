@@ -568,12 +568,13 @@ mod live_tests {
                 token_hash: format!("mth-{k}"),
                 name: "ci".into(),
                 allowed_ip: Some("10.0.0.0/8".into()),
+                expires_in_days: 90,
             },
         )
         .await
         .unwrap();
         assert!(
-            mcp_token::get_active_by_token_hash(&pool, &format!("mth-{k}"))
+            mcp_token::get_candidate_by_token_hash(&pool, &format!("mth-{k}"), now)
                 .await
                 .unwrap()
                 .is_some()
@@ -801,6 +802,25 @@ mod live_tests {
         // --- cleanup --------------------------------------------------------
         tag::delete_tag(&pool, t1.id).await.unwrap();
         custom_action::remove(&pool, action.id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mcp_tokens_have_credential_epoch_and_expiry_columns() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let (columns,): (i64,) = sqlx::query_as(
+            "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' \
+             AND ((table_name = 'users' AND column_name = 'credential_epoch') \
+               OR (table_name = 'mcp_tokens' AND column_name IN ('credential_epoch', 'expires_at')))",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            columns, 3,
+            "migration 0011 adds users.credential_epoch, mcp_tokens.credential_epoch and expires_at"
+        );
     }
 
     #[tokio::test]

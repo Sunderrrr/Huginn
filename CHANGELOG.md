@@ -7,6 +7,22 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Security
+- **Manually revoked MCP tokens stay hidden from the token list.** Revoked
+  tokens were still returned by `GET /api/mcp/tokens` as `invalidated`, so a
+  token revoked from the dashboard remained visible forever and its Revoke
+  button did nothing. The listing now omits revoked tokens again while expired
+  and credential-invalidated tokens remain visible with their status.
+- **MCP tokens now expire and are revoked when credentials change.** Tokens
+  used to stay valid forever, so a leaked token survived a password change, an
+  MFA reset, a passkey removal or a deactivated account. New tokens now last
+  1–90 days (30, 60 or 90 days in the dashboard, default 90) and carry the
+  account's credential epoch; a password change or reset, MFA reset, passkey
+  removal or account deactivation invalidates previously issued tokens in the
+  same statement, while a logout leaves them usable. Existing tokens expire 90
+  days after the migration. The token list now shows expired and invalidated
+  tokens with their expiry date and status, and recommends recreating the
+  token when it can no longer be used. Every refusal still answers 401
+  `invalid MCP token`, with the reason logged without the token.
 - **Lost tasks are no longer silently re-run.** The timeout sweeper used to
   return every dispatched or running task to the queue after a single
   fleet-wide grace period, so a command whose worker died — or that simply ran

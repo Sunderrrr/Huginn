@@ -54,6 +54,7 @@ export function AccessTokensPage() {
 
   const [name, setName] = useState("");
   const [allowedIp, setAllowedIp] = useState("");
+  const [expiresDays, setExpiresDays] = useState(90);
   const [created, setCreated] = useState<McpTokenCreated | null>(null);
   const [client, setClient] = useState<ClientId>("claude-code");
   const [reveal, setReveal] = useState(false);
@@ -86,6 +87,7 @@ export function AccessTokensPage() {
       const t = await create.mutateAsync({
         name: name.trim(),
         allowed_ip: allowedIp.trim() || null,
+        expires_in_days: expiresDays,
       });
       setCreated(t);
       setReveal(false);
@@ -148,13 +150,29 @@ export function AccessTokensPage() {
                 onKeyDown={(e) => e.key === "Enter" && onCreate()}
               />
             </div>
+            <div style={{ width: 120 }}>
+              <label className="lbl" htmlFor="mcp-token-lifetime">
+                Valid for
+              </label>
+              <select
+                id="mcp-token-lifetime"
+                className="field"
+                value={expiresDays}
+                onChange={(e) => setExpiresDays(Number(e.target.value))}
+              >
+                <option value={30}>30 days</option>
+                <option value={60}>60 days</option>
+                <option value={90}>90 days</option>
+              </select>
+            </div>
             <button className="btn btn--primary" onClick={onCreate} disabled={create.isPending || !name.trim()}>
               {create.isPending ? <span className="spin" /> : "Create ›"}
             </button>
           </div>
           <div className="muted tiny" style={{ marginTop: 10 }}>
             Bind a token to one machine: if set, it only works from that IP (or CIDR
-            range). Leave blank to allow any source. Editable later.
+            range). Leave blank to allow any source. Editable later. Tokens expire
+            after the chosen lifetime and stop working if your credentials change.
           </div>
         </motion.div>
 
@@ -167,6 +185,8 @@ export function AccessTokensPage() {
                 <th>Allowed IP</th>
                 <th>Created</th>
                 <th>Last used</th>
+                <th>Expires</th>
+                <th>Status</th>
                 <th style={{ textAlign: "right" }}>—</th>
               </tr>
             </thead>
@@ -208,6 +228,24 @@ export function AccessTokensPage() {
                   </td>
                   <td className="muted tiny">{fmtTime(t.created_at)}</td>
                   <td className="muted tiny">{t.last_used_at ? fmtTime(t.last_used_at) : "never"}</td>
+                  <td className="muted tiny">{fmtTime(t.expires_at)}</td>
+                  <td className="tiny">
+                    <span
+                      style={{
+                        color:
+                          t.status === "active"
+                            ? "var(--signal)"
+                            : t.status === "expired"
+                              ? "var(--dim)"
+                              : "var(--danger, #e5484d)",
+                      }}
+                    >
+                      {t.status}
+                    </span>
+                    {t.status !== "active" && (
+                      <div className="muted tiny">recreate the token</div>
+                    )}
+                  </td>
                   <td style={{ textAlign: "right" }}>
                     <button
                       className="btn btn--danger btn--sm"
@@ -237,7 +275,8 @@ export function AccessTokensPage() {
         {created && (
           <div>
             <p className="muted tiny" style={{ marginBottom: 12 }}>
-              Copy this now — the token is shown only once.
+              Copy this now — the token is shown only once and expires{" "}
+              {fmtTime(created.expires_at)}.
               {created.allowed_ip
                 ? ` It only works from ${created.allowed_ip}.`
                 : " It works from any IP (set a restriction in the list to pin it)."}

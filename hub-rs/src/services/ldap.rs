@@ -419,6 +419,7 @@ mod tests {
             role: UserRole::Readonly,
             is_active: true,
             session_epoch: 0,
+            credential_epoch: 0,
             last_login_at: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),

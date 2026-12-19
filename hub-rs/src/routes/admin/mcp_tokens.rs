@@ -2,11 +2,11 @@
 //!
 //! Every user manages their own named MCP tokens; the plaintext secret is
 //! returned **once**, at creation, and only its HMAC is stored
-//! (`security::hash_secret`). The listing never exposes secrets. `whoami` is
-//! the endpoint the MCP server calls to validate an `X-MCP-Service-Token` +
-//! `X-MCP-On-Behalf-Of` pair: the presented token is resolved to its active
-//! owner (IP allow-list enforced, `last_used_at` bumped), exactly like
-//! `deps.get_principal` + `services/mcp_tokens.resolve`.
+//! (`security::hash_secret`). Tokens expire (1–90 days, default 90) and are
+//! invalidated when the owner's credential epoch moves. The listing never
+//! exposes secrets. `whoami` is the endpoint the MCP server calls to validate
+//! an `X-MCP-Service-Token` + `X-MCP-On-Behalf-Of` pair: the presented token
+//! is resolved by the single shared `services::mcp_tokens::resolve`.
 
 use axum::extract::{ConnectInfo, Extension, Path, State};
 use axum::http::HeaderMap;
@@ -36,6 +36,8 @@ pub struct McpTokenCreate {
     pub name: String,
     #[serde(default)]
     pub allowed_ip: Option<String>,
+    #[serde(default)]
+    pub expires_in_days: Option<i64>,
 }
 
 /// `McpTokenUpdate` — `None`/blank clears the restriction (usable from
@@ -54,16 +56,20 @@ pub struct McpTokenOut {
     pub allowed_ip: Option<String>,
     pub created_at: chrono::DateTime<Utc>,
     pub last_used_at: Option<chrono::DateTime<Utc>>,
+    pub expires_at: chrono::DateTime<Utc>,
+    pub status: String,
 }
 
-impl From<&McpToken> for McpTokenOut {
-    fn from(token: &McpToken) -> Self {
+impl McpTokenOut {
+    fn from_token(token: &McpToken, owner: &User, now: chrono::DateTime<Utc>) -> Self {
         Self {
             id: token.id,
             name: token.name.clone(),
             allowed_ip: token.allowed_ip.clone(),
             created_at: token.created_at,
             last_used_at: token.last_used_at,
+            expires_at: token.expires_at,
+            status: token.status(owner, now).to_owned(),
         }
     }
 }
@@ -75,6 +81,7 @@ pub struct McpTokenCreated {
     pub name: String,
     pub allowed_ip: Option<String>,
     pub token: String,
+    pub expires_at: chrono::DateTime<Utc>,
 }
 
 /// `WhoAmI`.
@@ -151,57 +158,21 @@ pub fn normalize_allowed_ip(value: Option<&str>) -> Result<Option<String>, Route
     Ok(Some(format!("{}/{}", mask_addr(addr, prefix), prefix)))
 }
 
-/// `mcp_tokens.ip_allowed` — is `client_ip` permitted by the token's `allowed`
-/// rule? No rule (`None`) → always allowed. A rule with no/invalid client IP →
-/// denied.
-pub fn ip_allowed(client_ip: Option<&str>, allowed: Option<&str>) -> bool {
-    let Some(allowed) = allowed else {
-        return true;
-    };
-    let Some(client_ip) = client_ip else {
-        return false;
-    };
-    let (Ok(ip), Ok((net, prefix))) = (
-        client_ip.parse::<std::net::IpAddr>(),
-        parse_network(allowed),
-    ) else {
-        return false;
-    };
-    mask_addr(ip, prefix) == net
-}
-
-/// `mcp_tokens.resolve` — map a presented MCP token to its active owner, or
-/// `None`. Enforces the token's optional IP allow-list against `client_ip` and
-/// bumps `last_used_at`.
+/// `mcp_tokens.resolve` — delegating to the single shared resolver in
+/// `services::mcp_tokens` (kept as the admin routes' entry point).
 pub async fn resolve(
     state: &AdminState,
     presented: &str,
     client_ip: Option<&str>,
 ) -> Result<Option<User>, RouteError> {
-    if presented.is_empty() {
-        return Ok(None);
-    }
-    let token_hash = state.security.hash_secret(presented);
-    let Some(token) = state.store.active_mcp_token_by_hash(&token_hash).await? else {
-        return Ok(None);
-    };
-    if !ip_allowed(client_ip, token.allowed_ip.as_deref()) {
-        tracing::warn!(
-            "MCP token {} rejected: client ip {:?} not in allow-list {:?}",
-            token.id,
-            client_ip,
-            token.allowed_ip
-        );
-        return Ok(None);
-    }
-    let Some(user) = state.store.get_user(token.user_id).await? else {
-        return Ok(None);
-    };
-    if !user.is_active {
-        return Ok(None);
-    }
-    state.store.touch_mcp_token(token.id, Utc::now()).await?;
-    Ok(Some(user))
+    crate::services::mcp_tokens::resolve(
+        state.store.as_ref(),
+        &state.security,
+        presented,
+        client_ip,
+    )
+    .await
+    .map_err(RouteError::from)
 }
 
 /// Validate the `allowed_ip` field of a create/update payload.
@@ -223,7 +194,8 @@ pub fn routes() -> Router<AdminState> {
         .route("/api/mcp/whoami", get(whoami))
 }
 
-/// `GET /api/mcp/tokens` — the caller's active tokens (no secrets).
+/// `GET /api/mcp/tokens` — the caller's non-revoked tokens (no secrets),
+/// including expired and invalidated ones with their status.
 async fn list_tokens(
     State(state): State<AdminState>,
     headers: HeaderMap,
@@ -233,8 +205,12 @@ async fn list_tokens(
     let caller = authenticate(&state, &headers, peer_addr(peer)).await?;
     let user = caller.require_user()?;
     let tokens = state.store.list_mcp_tokens(user.id).await?;
+    let now = Utc::now();
     Ok(Json(
-        tokens.iter().map(McpTokenOut::from).collect::<Vec<_>>(),
+        tokens
+            .iter()
+            .map(|token| McpTokenOut::from_token(token, user, now))
+            .collect::<Vec<_>>(),
     ))
 }
 
@@ -260,6 +236,17 @@ async fn create_token(
         ));
     }
     let allowed_ip = checked_allowed_ip(&body.allowed_ip)?;
+    let expires_in_days = match body.expires_in_days {
+        Some(days) if (1..=crate::services::mcp_tokens::MAX_EXPIRES_IN_DAYS).contains(&days) => {
+            days
+        }
+        Some(_) => {
+            return Err(RouteError::unprocessable_entity(
+                "expires_in_days must be between 1 and 90",
+            ))
+        }
+        None => crate::services::mcp_tokens::DEFAULT_EXPIRES_IN_DAYS,
+    };
 
     let plaintext = crate::security::generate_secret();
     let token = state
@@ -271,6 +258,7 @@ async fn create_token(
             // name; the schema (min_length=1) makes that unreachable.
             name: body.name.clone(),
             allowed_ip: allowed_ip.clone(),
+            expires_in_days,
         })
         .await?;
     audit_record(
@@ -280,6 +268,7 @@ async fn create_token(
         serde_json::json!({"name": token.name, "allowed_ip": token.allowed_ip}),
     )
     .await?;
+    let expires_at = token.expires_at;
     Ok((
         axum::http::StatusCode::CREATED,
         Json(McpTokenCreated {
@@ -287,6 +276,7 @@ async fn create_token(
             name: token.name,
             allowed_ip,
             token: plaintext,
+            expires_at,
         }),
     ))
 }
@@ -320,7 +310,7 @@ async fn update_token(
         serde_json::json!({"name": token.name, "allowed_ip": token.allowed_ip}),
     )
     .await?;
-    Ok(Json(McpTokenOut::from(&token)))
+    Ok(Json(McpTokenOut::from_token(&token, user, Utc::now())))
 }
 
 /// `DELETE /api/mcp/tokens/{token_id}` — revoke a token the caller owns (204).
@@ -382,6 +372,7 @@ mod tests {
     use super::super::testing::*;
     use super::*;
     use crate::models::UserRole;
+    use crate::services::mcp_tokens::ip_allowed;
 
     fn setup() -> (Arc<MockStore>, AdminState, User) {
         let store = Arc::new(MockStore::default());
@@ -541,6 +532,116 @@ mod tests {
                 "mcp_token_revoked"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn create_rejects_out_of_range_expires_in_days() {
+        let (_store, state, user) = setup();
+        let auth = ("authorization", format!("Bearer {}", bearer(&state, &user)));
+        for days in [0, 91] {
+            let app = router(state.clone());
+            let request = json_request_with(
+                "POST",
+                "/api/mcp/tokens",
+                json!({"name": "ci", "expires_in_days": days}),
+                std::slice::from_ref(&auth),
+            );
+            let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "expires_in_days={days} must be refused"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn create_returns_expiry_for_default_and_allowed_durations() {
+        let (_store, state, user) = setup();
+        let auth = ("authorization", format!("Bearer {}", bearer(&state, &user)));
+        let cases: [(Option<i64>, i64); 4] =
+            [(None, 90), (Some(30), 30), (Some(60), 60), (Some(90), 90)];
+        for (requested, expected_days) in cases {
+            let mut payload = json!({"name": "ci"});
+            if let Some(days) = requested {
+                payload["expires_in_days"] = json!(days);
+            }
+            let app = router(state.clone());
+            let request = json_request_with(
+                "POST",
+                "/api/mcp/tokens",
+                payload,
+                std::slice::from_ref(&auth),
+            );
+            let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::CREATED);
+            let body = body_json(response).await;
+            let expires_at = chrono::DateTime::parse_from_rfc3339(
+                body["expires_at"].as_str().expect("expires_at is present"),
+            )
+            .unwrap()
+            .with_timezone(&Utc);
+            let remaining = expires_at - Utc::now();
+            assert!(
+                remaining > chrono::Duration::days(expected_days - 1)
+                    && remaining <= chrono::Duration::days(expected_days),
+                "requested {requested:?}: expected about {expected_days} days, got {remaining}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn list_shows_active_expired_and_invalidated_tokens_with_expiry() {
+        let (store, state, user) = setup();
+        let auth = ("authorization", format!("Bearer {}", bearer(&state, &user)));
+        for name in ["active", "expired", "invalidated"] {
+            let app = router(state.clone());
+            let request = json_request_with(
+                "POST",
+                "/api/mcp/tokens",
+                json!({"name": name, "expires_in_days": 30}),
+                std::slice::from_ref(&auth),
+            );
+            let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::CREATED);
+        }
+        {
+            let mut db = store.db.lock().unwrap();
+            let mut ids = std::collections::HashMap::new();
+            for token in db.mcp_tokens.values() {
+                ids.insert(token.name.clone(), token.id);
+            }
+            let expired = ids["expired"];
+            db.mcp_tokens.get_mut(&expired).unwrap().expires_at =
+                Utc::now() - chrono::Duration::days(1);
+            let invalidated = ids["invalidated"];
+            db.mcp_tokens
+                .get_mut(&invalidated)
+                .unwrap()
+                .credential_epoch += 1;
+        }
+        let app = router(state.clone());
+        let request = json_request_with(
+            "GET",
+            "/api/mcp/tokens",
+            serde_json::Value::Null,
+            std::slice::from_ref(&auth),
+        );
+        let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let listed = body_json(response).await;
+        let rows = listed.as_array().unwrap();
+        assert_eq!(rows.len(), 3, "expired and invalidated tokens stay listed");
+        for row in rows {
+            assert!(row["expires_at"].is_string(), "expires_at is listed");
+            let expected = match row["name"].as_str().unwrap() {
+                "active" => "active",
+                "expired" => "expired",
+                "invalidated" => "invalidated",
+                other => panic!("unexpected token {other}"),
+            };
+            assert_eq!(row["status"], json!(expected), "row={row}");
+        }
     }
 
     #[tokio::test]

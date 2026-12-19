@@ -3,13 +3,11 @@
 //! request-enforcement helpers and the execution throttle.
 
 use axum::http::HeaderMap;
-use chrono::Utc;
 use uuid::Uuid;
 
 use crate::config::Config;
 use crate::db::DbError;
 use crate::error::ApiError;
-use crate::models::mcp_token;
 use crate::models::user::{self, User};
 use crate::models::{ActorType, UserRole};
 use crate::security::constant_time_equals;
@@ -161,7 +159,9 @@ pub async fn authenticate(
             return Err(ApiError::unauthorized("invalid service token").into());
         }
         if let Some(obo) = header_str(headers, "x-mcp-on-behalf-of") {
-            let user = resolve_mcp_token(state, obo, ip).await?;
+            let user = crate::services::mcp_tokens::resolve(&state.pool, &state.security, obo, ip)
+                .await
+                .map_err(db_err)?;
             return match user {
                 Some(user) => Ok(Principal::agent(Some(user))),
                 None => Err(ApiError::unauthorized("invalid MCP token").into()),
@@ -289,106 +289,11 @@ pub async fn accessible_vm_ids(
     Ok(Some(user::vm_ids_for_user(pool, user.id).await?))
 }
 
-/// `services/mcp_tokens.resolve` — map a presented MCP token to its active
-/// owner: deterministic keyed HMAC lookup, optional IP allow-list, `last_used_at`
-/// bump.
-async fn resolve_mcp_token(
-    state: &FleetState,
-    presented: &str,
-    client_ip: Option<&str>,
-) -> Result<Option<User>, RouteError> {
-    if presented.is_empty() {
-        return Ok(None);
-    }
-    let token_hash = state.security.hash_secret(presented);
-    let token = mcp_token::get_active_by_token_hash(&state.pool, &token_hash)
-        .await
-        .map_err(db_err)?;
-    let Some(token) = token else {
-        return Ok(None);
-    };
-    if !ip_allowed(client_ip, token.allowed_ip.as_deref()) {
-        tracing::warn!(
-            "MCP token {} rejected: client ip {:?} not in allow-list {:?}",
-            token.id,
-            client_ip,
-            token.allowed_ip
-        );
-        return Ok(None);
-    }
-    let user = user::get_by_id(&state.pool, token.user_id)
-        .await
-        .map_err(db_err)?;
-    let Some(user) = user else {
-        return Ok(None);
-    };
-    if !user.is_active {
-        return Ok(None);
-    }
-    mcp_token::touch_last_used(&state.pool, token.id, Utc::now())
-        .await
-        .map_err(db_err)?;
-    Ok(Some(user))
-}
-
-/// `mcp_tokens.ip_allowed` — no rule → always allowed; a rule with no/invalid
-/// client IP → denied.
-pub fn ip_allowed(client_ip: Option<&str>, allowed: Option<&str>) -> bool {
-    let Some(allowed) = allowed else {
-        return true;
-    };
-    let Some(client_ip) = client_ip else {
-        return false;
-    };
-    ip_in_network(client_ip, allowed)
-}
-
-/// True when `ip` falls inside `network` (an address or CIDR range).
-fn ip_in_network(ip: &str, network: &str) -> bool {
-    let Ok(ip) = ip.trim().parse::<std::net::IpAddr>() else {
-        return false;
-    };
-    let network = network.trim();
-    let (base, prefix) = match network.split_once('/') {
-        Some((base, prefix)) => {
-            let Ok(prefix) = prefix.parse::<u32>() else {
-                return false;
-            };
-            (base, prefix)
-        }
-        None => (network, u32::MAX),
-    };
-    let Ok(base) = base.parse::<std::net::IpAddr>() else {
-        return false;
-    };
-    match (ip, base) {
-        (std::net::IpAddr::V4(ip), std::net::IpAddr::V4(base)) => {
-            let prefix = prefix.min(32);
-            let mask = if prefix == 0 {
-                0u32
-            } else {
-                u32::MAX << (32 - prefix)
-            };
-            u32::from(ip) & mask == u32::from(base) & mask
-        }
-        (std::net::IpAddr::V6(ip), std::net::IpAddr::V6(base)) => {
-            let prefix = prefix.min(128);
-            let (ip, base) = (u128::from(ip), u128::from(base));
-            let mask = if prefix == 0 {
-                0u128
-            } else {
-                u128::MAX << (128 - prefix)
-            };
-            ip & mask == base & mask
-        }
-        _ => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::testing::*;
     use super::*;
+    use crate::services::mcp_tokens::ip_allowed;
     use axum::http::StatusCode;
 
     #[test]

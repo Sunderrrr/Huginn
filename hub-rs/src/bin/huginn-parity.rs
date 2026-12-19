@@ -38,27 +38,38 @@ fn normalize(v: &Value) -> Value {
     match v {
         Value::String(s) => Value::String(normalize_str(s)),
         Value::Array(items) => Value::Array(items.iter().map(normalize).collect()),
-        Value::Object(map) => Value::Object(
-            map.iter()
-                // `backup_s3_*`, `backup_age_recipient`,
-                // `backup_allow_unencrypted`, `enrollment_base_url`,
-                // `browser_engine_*` and `browser_enabled` were added after the
-                // reference goldens were captured; the parity suite predates
-                // them. Use exact names for the backup settings so neither
-                // masks other `backup_*` fields.
-                .filter(|(k, _)| {
-                    let key = k.as_str();
-                    !key.starts_with("backup_s3_")
-                        && key != "backup_age_recipient"
-                        && key != "backup_allow_unencrypted"
-                        && !key.starts_with("browser_engine_")
-                        && key != "browser_enabled"
-                        && key != "enrollment_base_url"
-                        && key != "install_browser"
-                })
-                .map(|(k, val)| (k.clone(), normalize(val)))
-                .collect(),
-        ),
+        Value::Object(map) => {
+            // MCP token rows gained `expires_at` and `status` after the
+            // reference goldens were captured; strip those exact names from
+            // token objects only, recognized by the `allowed_ip` key
+            // (top-level HTTP `status`, other `expires_at` fields and
+            // `{"status": "ok"}` stay compared).
+            let mcp_token = map.contains_key("allowed_ip");
+            Value::Object(
+                map.iter()
+                    // `backup_s3_*`, `backup_age_recipient`,
+                    // `backup_allow_unencrypted`, `enrollment_base_url`,
+                    // `browser_engine_*` and `browser_enabled` were added after
+                    // the reference goldens were captured; the parity suite
+                    // predates them. Use exact names for the backup settings so
+                    // neither masks other `backup_*` fields.
+                    .filter(|(k, _)| {
+                        let key = k.as_str();
+                        if mcp_token && (key == "expires_at" || key == "status") {
+                            return false;
+                        }
+                        !key.starts_with("backup_s3_")
+                            && key != "backup_age_recipient"
+                            && key != "backup_allow_unencrypted"
+                            && !key.starts_with("browser_engine_")
+                            && key != "browser_enabled"
+                            && key != "enrollment_base_url"
+                            && key != "install_browser"
+                    })
+                    .map(|(k, val)| (k.clone(), normalize(val)))
+                    .collect(),
+            )
+        }
         other => other.clone(),
     }
 }
@@ -527,6 +538,47 @@ mod tests {
         assert!(!obj.contains_key("backup_age_recipient"));
         assert!(!obj.contains_key("backup_allow_unencrypted"));
         assert_eq!(obj.get("backup_other"), Some(&json!("kept")));
+    }
+
+    #[test]
+    fn normalize_strips_mcp_token_lifetime_fields_only_from_token_rows() {
+        let token = json!({
+            "id": "11111111-1111-1111-1111-111111111111",
+            "name": "ci",
+            "allowed_ip": null,
+            "created_at": "2026-01-01T00:00:00Z",
+            "expires_at": "2026-04-01T00:00:00Z",
+            "status": "active",
+        });
+        let out = normalize(&token);
+        let obj = out.as_object().unwrap();
+        assert!(!obj.contains_key("expires_at"));
+        assert!(!obj.contains_key("status"));
+        assert_eq!(obj.get("name"), Some(&json!("ci")));
+
+        let envelope = json!({
+            "method": "GET",
+            "path": "/api/mcp/tokens",
+            "status": 200,
+            "body": {"status": "ok"},
+        });
+        let out = normalize(&envelope);
+        assert_eq!(out["status"], json!(200), "top-level status is compared");
+        assert_eq!(out["body"]["status"], json!("ok"));
+
+        let enrollment = json!({"name": "ci", "expires_at": "2026-01-01T00:00:00Z"});
+        assert_eq!(
+            normalize(&enrollment)["expires_at"],
+            json!("<TS>"),
+            "other endpoints keep their expires_at"
+        );
+
+        let other = json!({"id": "11111111-1111-1111-1111-111111111111", "status": "active"});
+        assert_eq!(
+            normalize(&other)["status"],
+            json!("active"),
+            "an object without allowed_ip is not an MCP token"
+        );
     }
 
     #[test]

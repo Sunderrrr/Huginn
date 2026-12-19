@@ -546,6 +546,7 @@ mod tests {
                 token_hash: state.security.hash_secret(plaintext),
                 name: "audit-scope".into(),
                 allowed_ip: None,
+                expires_in_days: 90,
             },
         )
         .await

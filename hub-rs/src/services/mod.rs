@@ -16,6 +16,7 @@ pub use task_events::{PendingQueueWakes, QueueWaiter, TaskEvents, TaskWaiter};
 pub mod backup;
 pub mod browser_engine;
 pub mod ldap;
+pub mod mcp_tokens;
 pub mod metrics;
 pub mod notifications;
 pub mod oidc;
