@@ -440,6 +440,7 @@ mod tests {
         let settings = crate::config::Settings {
             hub_url: server.uri(),
             service_token: "svc".into(),
+            user_token: String::new(),
             transport: "stdio".into(),
             host: "127.0.0.1".into(),
             port: 0,

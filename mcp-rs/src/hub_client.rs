@@ -22,10 +22,19 @@ pub struct HubError {
 }
 
 /// Per-request identity forwarded to the hub.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct CallCtx {
     pub obo_token: Option<String>,
     pub client_ip: Option<String>,
+}
+
+impl std::fmt::Debug for CallCtx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CallCtx")
+            .field("obo_token", &self.obo_token.as_ref().map(|_| "<redacted>"))
+            .field("client_ip", &self.client_ip)
+            .finish()
+    }
 }
 
 impl HubClient {
@@ -129,51 +138,6 @@ impl HubClient {
             budget,
         )
         .await
-    }
-
-    /// Queue the Obscura engine install on a VM (admin-only hub route; the
-    /// hub pins the release coordinates — version + per-arch SHA-256 — from
-    /// the fleet settings). Returns the created task immediately (202); the
-    /// download runs on the worker, so no extended HTTP budget is needed.
-    pub async fn install_browser_engine(
-        &self,
-        ctx: &CallCtx,
-        vm_id: &str,
-    ) -> Result<Value, HubError> {
-        self.post(
-            ctx,
-            &format!("/api/vms/{vm_id}/browser-install"),
-            &Value::Null,
-        )
-        .await
-    }
-
-    /// Enable or disable the browser capability on a VM (admin). The hub
-    /// refuses browser tasks while it is off.
-    pub async fn set_browser_enabled(
-        &self,
-        ctx: &CallCtx,
-        vm_id: &str,
-        enabled: bool,
-    ) -> Result<Value, HubError> {
-        self.request_with_timeout(
-            Method::PUT,
-            &format!("/api/vms/{vm_id}/browser-enabled"),
-            Some(&serde_json::json!({ "enabled": enabled })),
-            &ctx_headers(ctx),
-            // The fleet routes authenticate with the service token; the
-            // on-behalf-of header carries the user's identity.
-            true,
-            Duration::from_secs(30),
-        )
-        .await
-    }
-
-    /// Trigger an immediate Obscura engine update check (admin). Returns
-    /// `{"result": "up to date: v0.2.4"}` or `{"result": "updated to v0.2.5"}`.
-    pub async fn check_browser_engine(&self, ctx: &CallCtx) -> Result<Value, HubError> {
-        self.post(ctx, "/api/browser-engine/check", &Value::Null)
-            .await
     }
 
     pub async fn trigger_update(&self, ctx: &CallCtx, vm_id: &str) -> Result<Value, HubError> {

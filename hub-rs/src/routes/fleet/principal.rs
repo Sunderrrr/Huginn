@@ -38,24 +38,19 @@ impl Principal {
         }
     }
 
-    /// The MCP façade. With a user (per-user MCP token) it acts AS that user:
-    /// `actor_type` stays `agent` so the audit shows "mcp", `actor_id` is the
-    /// user's id, and authorization uses the user's real role. Without a user
-    /// (service-token-only calls) it is an operator capability, not an admin.
-    pub fn agent(user: Option<User>) -> Self {
-        match user {
-            Some(user) => Self {
-                actor_type: ActorType::Agent,
-                actor_id: user.id.to_string(),
-                role: user.role,
-                user: Some(user),
-            },
-            None => Self {
-                actor_type: ActorType::Agent,
-                actor_id: "hermes".to_owned(),
-                role: UserRole::Readonly,
-                user: None,
-            },
+    /// The MCP façade for a per-user MCP token. It acts AS the owner: `actor_type`
+    /// stays `agent` so the audit shows "mcp", `actor_id` is the user's id, and
+    /// authorization uses the owner's role capped at `operator`.
+    pub fn agent(user: User) -> Self {
+        let role = match user.role {
+            UserRole::Admin => UserRole::Operator,
+            role => role,
+        };
+        Self {
+            actor_type: ActorType::Agent,
+            actor_id: user.id.to_string(),
+            role,
+            user: Some(user),
         }
     }
 
@@ -65,26 +60,27 @@ impl Principal {
         self.actor_type == ActorType::User || self.user.is_some()
     }
 
-    /// Admin user, including via an on-behalf-of MCP token. The anonymous
-    /// service-token agent is NOT admin (control-plane operations require a
-    /// real admin identity).
+    /// Human admin only: an MCP principal is never admin, whatever its owner.
     pub fn is_admin(&self) -> bool {
-        self.has_identity() && self.role == UserRole::Admin
+        self.actor_type == ActorType::User && self.role == UserRole::Admin
     }
 
-    /// Admin/operator users (including via an on-behalf-of MCP token).
+    /// Admin/operator users (an MCP principal is capped at operator).
     pub fn is_operator(&self) -> bool {
         self.has_identity() && matches!(self.role, UserRole::Admin | UserRole::Operator)
     }
 
     /// Operator capability: run actions/commands, trigger updates, read audit.
-    /// Granted to operators/admins (human or on-behalf-of MCP) and to the
-    /// anonymous service-token agent — never to read-only users, even via MCP.
+    /// Granted to operators/admins (human or MCP within the cap), never to
+    /// read-only users, even via MCP.
     pub fn can_execute(&self) -> bool {
-        if self.actor_type == ActorType::Agent && self.user.is_none() {
-            return true;
-        }
         self.is_operator()
+    }
+
+    /// Full fleet visibility follows the real owner's role: an admin's MCP
+    /// token still sees every VM even though it cannot administer.
+    pub fn can_view_all_vms(&self) -> bool {
+        self.user.as_ref().is_some_and(|user| user.role.is_admin())
     }
 }
 
@@ -158,16 +154,17 @@ pub async fn authenticate(
         if !constant_time_equals(presented, configured) {
             return Err(ApiError::unauthorized("invalid service token").into());
         }
-        if let Some(obo) = header_str(headers, "x-mcp-on-behalf-of") {
-            let user = crate::services::mcp_tokens::resolve(&state.pool, &state.security, obo, ip)
-                .await
-                .map_err(db_err)?;
-            return match user {
-                Some(user) => Ok(Principal::agent(Some(user))),
-                None => Err(ApiError::unauthorized("invalid MCP token").into()),
-            };
-        }
-        return Ok(Principal::agent(None));
+        let Some(obo) = header_str(headers, "x-mcp-on-behalf-of").filter(|s| !s.trim().is_empty())
+        else {
+            return Err(ApiError::unauthorized("a user MCP token is required").into());
+        };
+        let user = crate::services::mcp_tokens::resolve(&state.pool, &state.security, obo, ip)
+            .await
+            .map_err(db_err)?;
+        return match user {
+            Some(user) => Ok(Principal::agent(user)),
+            None => Err(ApiError::unauthorized("invalid MCP token").into()),
+        };
     }
 
     let Some(token) = bearer_token(headers) else {
@@ -204,7 +201,7 @@ pub async fn authenticate(
     Ok(Principal::from_user(user))
 }
 
-/// `deps.require_admin` — human admin only (excludes the automation agent).
+/// `deps.require_admin` — human admin only (excludes MCP principals).
 pub async fn require_admin(
     state: &FleetState,
     headers: &HeaderMap,
@@ -212,7 +209,12 @@ pub async fn require_admin(
 ) -> Result<Principal, RouteError> {
     let principal = authenticate(state, headers, ip).await?;
     if !principal.is_admin() {
-        return Err(ApiError::forbidden("admin role required").into());
+        let detail = if principal.actor_type == ActorType::User {
+            "admin role required"
+        } else {
+            "this operation requires a human session"
+        };
+        return Err(ApiError::forbidden(detail).into());
     }
     Ok(principal)
 }
@@ -253,16 +255,14 @@ pub fn throttle_exec(state: &FleetState, principal: &Principal) -> Result<(), Ro
     }
 }
 
-/// `deps.principal_can_access_vm` — admins and the anonymous service-token
-/// agent always can; everyone else needs an entry in `user_vm_access`.
+/// `deps.principal_can_access_vm` — an admin owner's principal and human
+/// admins always can; everyone else needs an entry in `user_vm_access`.
 pub async fn principal_can_access_vm(
     pool: &sqlx::PgPool,
     principal: &Principal,
     vm_id: Uuid,
 ) -> Result<bool, DbError> {
-    if principal.is_admin()
-        || (principal.actor_type == ActorType::Agent && principal.user.is_none())
-    {
+    if principal.can_view_all_vms() {
         return Ok(true);
     }
     let Some(user) = &principal.user else {
@@ -273,14 +273,12 @@ pub async fn principal_can_access_vm(
 }
 
 /// `deps.accessible_vm_ids` — VM ids the principal may see, or `None` when
-/// unrestricted (admin / anonymous agent).
+/// unrestricted (an admin owner's principal).
 pub async fn accessible_vm_ids(
     pool: &sqlx::PgPool,
     principal: &Principal,
 ) -> Result<Option<Vec<Uuid>>, DbError> {
-    if principal.is_admin()
-        || (principal.actor_type == ActorType::Agent && principal.user.is_none())
-    {
+    if principal.can_view_all_vms() {
         return Ok(None);
     }
     let Some(user) = &principal.user else {
@@ -336,18 +334,24 @@ mod tests {
         let admin = Principal::from_user(user);
         assert!(admin.is_admin());
 
-        let agent = Principal::agent(None);
-        assert!(!agent.is_admin(), "anonymous agent is never admin");
-        assert!(!agent.is_operator());
-        assert!(agent.can_execute(), "but it may execute");
-        assert_eq!(agent.actor_id, "hermes");
+        let agent_ro = Principal::agent(sample_user(UserRole::Readonly));
+        assert!(!agent_ro.is_admin() && !agent_ro.is_operator() && !agent_ro.can_execute());
 
-        let agent_obo = Principal::agent(Some(sample_user(UserRole::Readonly)));
+        let admin_owner = sample_user(UserRole::Admin);
+        let admin_owner_id = admin_owner.id;
+        let agent_admin = Principal::agent(admin_owner);
+        assert!(!agent_admin.is_admin(), "MCP is never admin");
+        assert!(agent_admin.is_operator() && agent_admin.can_execute());
+        assert!(agent_admin.can_view_all_vms());
+        assert!(!agent_ro.can_view_all_vms());
+        assert_eq!(agent_admin.role, UserRole::Operator);
+        assert_eq!(agent_admin.actor_type, ActorType::Agent);
+        assert_eq!(agent_admin.actor_id, admin_owner_id.to_string());
+
         assert!(
-            !agent_obo.can_execute(),
+            !agent_ro.can_execute(),
             "MCP never exceeds the owner's role"
         );
-        assert_eq!(agent_obo.actor_type, ActorType::Agent);
     }
 
     #[tokio::test]
@@ -370,7 +374,33 @@ mod tests {
         assert_eq!(error.detail(), "rate limit exceeded; slow down");
 
         // Each principal gets its own window.
-        assert!(throttle_exec(&state, &Principal::agent(None)).is_ok());
+        assert!(throttle_exec(&state, &Principal::agent(sample_user(UserRole::Operator))).is_ok());
+    }
+
+    #[tokio::test]
+    async fn service_token_alone_requires_a_user_mcp_token() {
+        let pool = crate::db::pool_options(1)
+            .connect_lazy("postgres://huginn@localhost/huginn_test")
+            .unwrap();
+        let state = FleetState::new(
+            pool,
+            Config {
+                mcp_service_token: "s3rvice-token".into(),
+                ..Config::default()
+            },
+        );
+        for obo in [None, Some("")] {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-mcp-service-token", "s3rvice-token".parse().unwrap());
+            if let Some(value) = obo {
+                headers.insert("x-mcp-on-behalf-of", value.parse().unwrap());
+            }
+            let error = authenticate(&state, &headers, None)
+                .await
+                .expect_err("service token alone must be refused");
+            assert_eq!(error.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(error.detail(), "a user MCP token is required");
+        }
     }
 
     /// An unset (empty) service token must never authenticate a request: the

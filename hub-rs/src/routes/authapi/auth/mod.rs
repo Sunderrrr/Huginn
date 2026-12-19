@@ -20,7 +20,7 @@ use crate::services::ldap::{self, LdapClient, LdapConfig};
 
 use super::{
     authenticate, client_ip, db_err, get_principal, map_json_rejection, peer_addr, record_audit,
-    set_user_email, token_response, user_out, AuthState, TokenResponse, UserOut,
+    require_human, set_user_email, token_response, user_out, AuthState, TokenResponse, UserOut,
 };
 
 // ---------------------------------------------------------------------------
@@ -391,6 +391,7 @@ async fn update_me(
 ) -> Result<Json<UserOut>, ApiError> {
     // FastAPI solves `get_principal` before validating the body.
     let principal = get_principal(&state, &headers, peer_addr(peer)).await?;
+    require_human(&principal)?;
     let body = body.map_err(map_json_rejection)?.0;
     body.validate()?;
     let Some(mut user) = principal.user else {
@@ -429,6 +430,7 @@ async fn logout(
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Result<StatusCode, ApiError> {
     let principal = get_principal(&state, &headers, peer_addr(peer)).await?;
+    require_human(&principal)?;
     // Logging out ends the session for real: the user's session epoch is
     // bumped, so every access token issued before this call stops being
     // accepted (audit finding F-08). The trade-off is explicit: all the

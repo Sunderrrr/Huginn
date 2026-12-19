@@ -136,8 +136,8 @@ mod session_live_tests;
 
 pub(crate) use middleware::map_json_rejection;
 pub use middleware::{client_ip, peer_addr, RateLimiter};
-pub(crate) use principal::{challenge_user, enrolling_actor};
-pub use principal::{get_principal, require_admin};
+pub(crate) use principal::{challenge_user, enrolling_actor, reject_mcp_principal};
+pub use principal::{get_principal, require_admin, require_human};
 pub use schemas::{TokenResponse, UserOut};
 pub(crate) use service::{
     authenticate, backup_code_hash, db_err, decrypt_totp_secret, encrypt_totp_secret,
@@ -837,5 +837,172 @@ mod live_tests {
         let (status, resp) = send(&state, login("eve", "new-new-new-new")).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert_eq!(resp, json!({"detail": "invalid credentials"}));
+    }
+
+    #[tokio::test]
+    async fn mcp_principals_need_a_human_session_for_account_and_mfa_changes() {
+        let Some((state, _guard)) = fresh_state().await else {
+            return;
+        };
+        let admin_id = make_user(&state, "admin", "correct horse battery", UserRole::Admin).await;
+        let admin_before = crate::models::user::get_by_id(&state.pool, admin_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let plaintext = "test-secret";
+        crate::models::mcp_token::create(
+            &state.pool,
+            crate::models::mcp_token::McpTokenNew {
+                user_id: admin_id,
+                token_hash: state.security.hash_secret(plaintext),
+                name: "cli".into(),
+                allowed_ip: None,
+                expires_in_days: 90,
+            },
+        )
+        .await
+        .unwrap();
+
+        let service_headers = (
+            "x-mcp-service-token",
+            state.config.mcp_service_token.clone(),
+        );
+        let mcp_request = |method: &str, uri: &str, body: serde_json::Value, obo: Option<&str>| {
+            let mut builder = axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(service_headers.0, service_headers.1.clone());
+            if let Some(obo) = obo {
+                builder = builder.header("x-mcp-on-behalf-of", obo);
+            }
+            if !body.is_null() {
+                builder = builder.header("content-type", "application/json");
+            }
+            builder
+                .body(Body::from(if body.is_null() {
+                    String::new()
+                } else {
+                    body.to_string()
+                }))
+                .unwrap()
+        };
+
+        // Service token alone (no or empty on-behalf-of) is refused everywhere.
+        for obo in [None, Some("")] {
+            let (status, resp) =
+                send(&state, mcp_request("GET", "/api/auth/me", json!(null), obo)).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "obo={obo:?}");
+            assert_eq!(resp, json!({"detail": "a user MCP token is required"}));
+        }
+
+        let cred_id = Uuid::new_v4();
+        let cases: Vec<(&str, String, serde_json::Value)> = vec![
+            ("POST", "/api/auth/logout".into(), json!(null)),
+            (
+                "PUT",
+                "/api/auth/me".into(),
+                json!({"email": "changed@example.com"}),
+            ),
+            (
+                "PUT",
+                format!("/api/users/{admin_id}/password"),
+                json!({
+                    "old_password": "correct horse battery",
+                    "new_password": "new-new-new-new"
+                }),
+            ),
+            (
+                "PUT",
+                format!("/api/users/{admin_id}"),
+                json!({"email": "changed@example.com"}),
+            ),
+            (
+                "POST",
+                format!("/api/users/{admin_id}/mfa/reset"),
+                json!(null),
+            ),
+            (
+                "POST",
+                "/api/auth/mfa/verify".into(),
+                json!({"code": "123456"}),
+            ),
+            ("POST", "/api/auth/mfa/totp/enroll/begin".into(), json!({})),
+            (
+                "POST",
+                "/api/auth/mfa/totp/enroll/finish".into(),
+                json!({"code": "123456"}),
+            ),
+            (
+                "POST",
+                "/api/auth/mfa/totp/disable".into(),
+                json!({"code": "123456"}),
+            ),
+            (
+                "POST",
+                "/api/auth/mfa/totp/backup-codes/regenerate".into(),
+                json!({"code": "123456"}),
+            ),
+            (
+                "POST",
+                "/api/auth/mfa/webauthn/register/begin".into(),
+                json!({}),
+            ),
+            (
+                "POST",
+                "/api/auth/mfa/webauthn/register/finish".into(),
+                json!({"credential": {}}),
+            ),
+            (
+                "POST",
+                "/api/auth/mfa/webauthn/login/begin".into(),
+                json!({}),
+            ),
+            (
+                "POST",
+                "/api/auth/mfa/webauthn/login/finish".into(),
+                json!({"credential": {}}),
+            ),
+            (
+                "GET",
+                "/api/auth/mfa/webauthn/credentials".into(),
+                json!(null),
+            ),
+            (
+                "PUT",
+                format!("/api/auth/mfa/webauthn/credentials/{cred_id}"),
+                json!({"name": "renamed"}),
+            ),
+            (
+                "DELETE",
+                format!("/api/auth/mfa/webauthn/credentials/{cred_id}"),
+                json!(null),
+            ),
+        ];
+        for (method, uri, body) in &cases {
+            let (status, resp) = send(
+                &state,
+                mcp_request(method, uri, body.clone(), Some(plaintext)),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "{method} {uri} must refuse an MCP principal"
+            );
+            assert_eq!(
+                resp,
+                json!({"detail": "this operation requires a human session"}),
+                "{method} {uri}"
+            );
+        }
+
+        let admin_after = crate::models::user::get_by_id(&state.pool, admin_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(admin_after.session_epoch, admin_before.session_epoch);
+        assert_eq!(admin_after.password_hash, admin_before.password_hash);
+        assert_eq!(admin_after.email, admin_before.email);
+        assert!(!admin_after.totp_enabled);
     }
 }

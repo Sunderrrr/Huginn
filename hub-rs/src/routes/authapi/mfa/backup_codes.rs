@@ -35,7 +35,7 @@ pub(super) async fn regenerate_backup_codes(
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     body: Result<Json<TotpEnrollFinishRequest>, JsonRejection>,
 ) -> Result<Json<BackupCodesResponse>, ApiError> {
-    let (user, _is_setup) = enrolling_actor(&state, &headers, false).await?;
+    let (user, _is_setup) = enrolling_actor(&state, &headers, peer_addr(peer), false).await?;
     // M-2: the code check is brute-forceable too — same double window as
     // /verify (per IP + per user).
     let ip =

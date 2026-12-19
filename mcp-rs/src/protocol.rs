@@ -145,6 +145,7 @@ mod tests {
         let settings = crate::config::Settings {
             hub_url: "http://127.0.0.1:1".into(),
             service_token: "svc".into(),
+            user_token: String::new(),
             transport: "stdio".into(),
             host: "127.0.0.1".into(),
             port: 0,
@@ -178,7 +179,7 @@ mod tests {
                 .unwrap();
         let resp = handle_message(&s, &ctx, &list).await.unwrap();
         let tools_arr = resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools_arr.len(), 17, "17 tools expected");
+        assert_eq!(tools_arr.len(), 14, "14 tools expected");
         let names: Vec<&str> = tools_arr
             .iter()
             .filter_map(|t| t["name"].as_str())
@@ -199,6 +200,9 @@ mod tests {
             "browser_eval",
         ] {
             assert!(names.contains(&expected), "missing tool {expected}");
+        }
+        for removed in ["browser_enable", "browser_install", "browser_engine_check"] {
+            assert!(!names.contains(&removed), "{removed} must not be exposed");
         }
     }
 

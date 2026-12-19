@@ -30,18 +30,20 @@ mcp-rs/
     ├── auth.rs          # per-user token validation, cache, client-IP extraction
     ├── hub_client.rs    # REST client to the hub (service token + on-behalf-of)
     ├── protocol.rs      # MCP handshake: initialize, tools/list
-    └── tools.rs         # tool definitions + call_tool dispatch (17 tools)
+    └── tools.rs         # tool definitions + call_tool dispatch (14 tools)
 ```
 
 ## Tools
 
 `list_vms`, `get_vm_status`, `list_actions`, `execute_action`, `execute_command`,
 `trigger_update`, `get_task`, `wait_for_task`, `get_audit_log`. Browser
-automation: `browser_enable`, `browser_engine_check`, `browser_install`,
-`browser_start`, `browser_navigate`, `browser_screenshot`, `browser_pdf`,
-`browser_eval`. Signatures and
-docstrings live in `tools.rs::tool_definitions()`. Usage rules ship as connection
-`instructions` so compliant clients surface them to the model.
+automation: `browser_start`, `browser_navigate`, `browser_screenshot`,
+`browser_pdf`, `browser_eval`. Signatures and docstrings live in
+`tools.rs::tool_definitions()`. Usage rules ship as connection `instructions`
+so compliant clients surface them to the model. Enabling the browser capability
+and installing the engine stay in the dashboard/admin API (the former
+`browser_enable`, `browser_install` and `browser_engine_check` MCP tools were
+removed).
 
 **Every tool that creates a task waits for it and returns the result** — the
 task's stdout/stderr come back inline, so the agent does not have to poll.
@@ -55,13 +57,14 @@ response under the 100 s limit a CDN in front of the MCP imposes.
 
 | Transport | Env | Notes |
 |---|---|---|
-| `stdio` (default) | `HUGINN_MCP_TRANSPORT=stdio` | Agent spawns the process. Calls act as the anonymous automation agent (operator). |
-| `streamable-http` | `HUGINN_MCP_TRANSPORT=streamable-http` | Remote. Each agent authenticates with a per-user MCP token → real role + per-user audit attribution. |
+| `stdio` (default) | `HUGINN_MCP_TRANSPORT=stdio` | Agent spawns the process. `HUGINN_MCP_USER_TOKEN` is mandatory and is forwarded as `X-MCP-On-Behalf-Of`; calls act as that user (role capped at operator) with per-user audit attribution. |
+| `streamable-http` | `HUGINN_MCP_TRANSPORT=streamable-http` | Remote. Each agent authenticates with a per-user MCP token → real role + per-user audit attribution. `HUGINN_MCP_USER_TOKEN` is ignored in this mode. |
 
 Config env vars: `HUGINN_MCP_HUB_URL`, `HUGINN_MCP_SERVICE_TOKEN`,
-`HUGINN_MCP_TRANSPORT`, `HUGINN_MCP_HOST`, `HUGINN_MCP_PORT`. The HTTP endpoint
-is gated by per-user tokens validated against the hub — there is no shared client
-token.
+`HUGINN_MCP_USER_TOKEN` (stdio only), `HUGINN_MCP_TRANSPORT`, `HUGINN_MCP_HOST`,
+`HUGINN_MCP_PORT`. The HTTP endpoint is gated by per-user tokens validated
+against the hub — there is no shared client token. Tokens are never logged or
+rendered by `Debug`.
 
 ## Entry points
 

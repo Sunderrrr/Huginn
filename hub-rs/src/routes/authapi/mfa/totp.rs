@@ -75,7 +75,7 @@ pub(super) async fn totp_enroll_begin(
     headers: HeaderMap,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Result<Json<TotpEnrollBeginResponse>, ApiError> {
-    let (user, _is_setup) = enrolling_actor(&state, &headers, true).await?;
+    let (user, _is_setup) = enrolling_actor(&state, &headers, peer_addr(peer), true).await?;
     if user.totp_enabled {
         return Err(ApiError::conflict("TOTP already enabled"));
     }
@@ -106,7 +106,7 @@ pub(super) async fn totp_enroll_finish(
     body: Result<Json<TotpEnrollFinishRequest>, JsonRejection>,
 ) -> Result<Json<TotpEnrollFinishResponse>, ApiError> {
     // FastAPI solves the `enrolling_actor` dependency before validating the body.
-    let (user, is_setup) = enrolling_actor(&state, &headers, true).await?;
+    let (user, is_setup) = enrolling_actor(&state, &headers, peer_addr(peer), true).await?;
     // M-2: the code check is brute-forceable too — same double window as
     // /verify (per IP + per user).
     let ip =
@@ -164,7 +164,7 @@ pub(super) async fn totp_disable(
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     body: Result<Json<TotpDisableRequest>, JsonRejection>,
 ) -> Result<StatusCode, ApiError> {
-    let (user, _is_setup) = enrolling_actor(&state, &headers, false).await?;
+    let (user, _is_setup) = enrolling_actor(&state, &headers, peer_addr(peer), false).await?;
     // M-2: the code check is brute-forceable too — same double window as
     // /verify (per IP + per user).
     let ip =

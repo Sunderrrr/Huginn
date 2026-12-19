@@ -7,11 +7,23 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Security
-- **Manually revoked MCP tokens stay hidden from the token list.** Revoked
-  tokens were still returned by `GET /api/mcp/tokens` as `invalidated`, so a
-  token revoked from the dashboard remained visible forever and its Revoke
-  button did nothing. The listing now omits revoked tokens again while expired
-  and credential-invalidated tokens remain visible with their status.
+- **MCP tokens are capped at operator and can no longer administer the fleet
+  or their own account.** An admin's MCP token used to pass admin checks, so a
+  prompt-injected agent could change exec modes, settings or users, mint or
+  alter tokens, or remove its own IP pin. MCP principals are now capped at
+  `operator` in all three route modules, and admin-only endpoints answer 403
+  `this operation requires a human session` (a human operator still gets
+  `admin role required`). Admin-owned tokens keep full VM and audit visibility;
+  read-only owners stay read-only. MCP token create/edit/revoke, password
+  changes, logout, profile updates, MFA and passkey management now require a
+  human session, while listing your own tokens and `whoami` remain available. A
+  service token without a per-user token now answers 401 `a user MCP token is
+  required`; existing audit rows and queued tasks attributed to `hermes` remain
+  readable and valid. The stdio MCP server now requires
+  `HUGINN_MCP_USER_TOKEN` at startup and sends it as `X-MCP-On-Behalf-Of`
+  (ignored in streamable-http, never logged), and the admin browser provisioning
+  tools (`browser_enable`, `browser_install`, `browser_engine_check`) were
+  removed from the MCP tool list while their hub routes stay for the dashboard.
 - **MCP tokens now expire and are revoked when credentials change.** Tokens
   used to stay valid forever, so a leaked token survived a password change, an
   MFA reset, a passkey removal or a deactivated account. New tokens now last

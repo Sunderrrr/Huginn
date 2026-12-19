@@ -11,26 +11,28 @@ MCP-capable agents can connect as well.
 2. The **service token** (`HUGINN_MCP_SERVICE_TOKEN`) — used by the MCP server to
    call the hub API. Set in `.env`; it must match the hub's value. Generate with
    `openssl rand -hex 32`. This is server-side only; agents never see it.
-3. A **per-user MCP token** for streamable-http: open the dashboard →
-   **MCP Tokens**, click *Create*, give it a name (e.g. `my-laptop`), and copy
-   the token — it is shown only once. Each token belongs to you: actions run with
-   *your* role and appear as `mcp · <your-username>` in the audit log. Optionally
+3. A **per-user MCP token**: open the dashboard → **MCP Tokens**, click
+   *Create*, give it a name (e.g. `my-laptop`), and copy the token — it is shown
+   only once. Each token belongs to you: actions run with *your* role capped at
+   operator and appear as `mcp · <your-username>` in the audit log. Optionally
    pin it to an IP/CIDR so it only works from one machine.
 4. Choose a transport:
    - **stdio** — agent and MCP server run on the same machine (the agent spawns
-     the process). No per-user token; calls run as the anonymous automation agent
-     (operator, no per-user attribution).
+     the process). Set `HUGINN_MCP_USER_TOKEN` to your per-user token; the MCP
+     server forwards it as `X-MCP-On-Behalf-Of` and refuses to start without it.
+     Calls still get per-user attribution and the operator role cap.
    - **streamable-http** — MCP server runs remotely (recommended). Each agent
-     authenticates with its own per-user token, giving real-role enforcement and
-     per-user audit attribution.
+     authenticates with its own per-user token, giving real-role enforcement
+     (capped at operator) and per-user audit attribution.
 
 ## Transport setup
 
 ### stdio (local)
 
-No extra setup — the agent launches the `huginn-mcp` binary (built from
-`mcp-rs/`, stdio by default) as a subprocess. The hub URL and service token are
-passed via environment variables in the agent config.
+The agent launches the `huginn-mcp` binary (built from `mcp-rs/`, stdio by
+default) as a subprocess. Pass the hub URL, service token and per-user MCP token
+via environment variables in the agent config. Missing or empty
+`HUGINN_MCP_USER_TOKEN` is a startup error.
 
 ### streamable-http (remote)
 
@@ -72,7 +74,8 @@ Most agents share the same two shapes:
       "command": "/path/to/mcp-rs/target/release/huginn-mcp",
       "env": {
         "HUGINN_MCP_HUB_URL": "https://hub.example.com",
-        "HUGINN_MCP_SERVICE_TOKEN": "<service-token>"
+        "HUGINN_MCP_SERVICE_TOKEN": "<service-token>",
+        "HUGINN_MCP_USER_TOKEN": "<your-mcp-token>"
       }
     }
   }
@@ -188,9 +191,6 @@ Once connected, the agent has access to these tools:
 | `get_task(task_id)` | Read a task's status and result once |
 | `wait_for_task(task_id, timeout?)` | Block until the task finishes (or timeout) — avoids a poll loop |
 | `get_audit_log(vm_id?, event_type?, limit?)` | Read audit entries |
-| `browser_enable(vm_id, enabled)` | Arm (or disarm) the browser capability of a VM (admin) |
-| `browser_engine_check()` | Check the pinned Obscura release now (admin) |
-| `browser_install(vm_id, wait?)` | Install the pinned Obscura engine on a VM (admin) |
 | `browser_start(vm_id, steps, timeout?, wait?)` | Run a step sequence on a headless browser |
 | `browser_navigate(vm_id, url, timeout?, wait?)` | Load a URL and return the page text |
 | `browser_screenshot(vm_id, url, quality?, timeout?, wait?)` | Load a URL and return a capture |
@@ -209,9 +209,9 @@ Once connected, the agent has access to these tools:
 > `list_vms(brief=true)` for a compact roster (id, name, state, mode).
 >
 > **Browser tasks need an admin first.** The capability must be enabled on the
-> VM (`browser_enable`) and the Obscura engine installed on it
-> (`browser_install`). The hub answers 403 with the missing step when the
-> capability is off.
+> VM and the Obscura engine installed on it from the dashboard/admin API — those
+> provisioning actions are not MCP tools. The hub answers 403 with the missing
+> step when the capability is off.
 >
 > The MCP server ships these usage rules as connection `instructions`, so a
 > compliant client surfaces them to the model automatically.
@@ -250,10 +250,16 @@ Two token layers, kept distinct:
 | **Per-user MCP token** | Dashboard → MCP Tokens | Agent → MCP server | Identifies the end user. Sent as `Authorization: Bearer <token>`; the action runs with that user's role and is attributed to them. |
 
 - A per-user token is only honoured **together with** the server-held service
-  token, so a leaked user token cannot hit the hub directly.
-- Per-user tokens carry the owner's **real role**: a read-only user's token cannot
-  execute; an admin's can. The anonymous service-token agent (stdio, or HTTP with
-  no per-user token) is **operator, not admin**.
+  token, so a leaked user token cannot hit the hub directly. The service token
+  alone is refused (`401 a user MCP token is required`).
+- Per-user tokens carry the owner's **real role**, capped at operator for MCP
+  calls: a read-only user's token cannot execute; an admin's token can act as an
+  operator but never perform admin-only actions (settings, users, VM lifecycle,
+  token management, account/MFA changes). In stdio the token comes from
+  `HUGINN_MCP_USER_TOKEN`; in streamable-http it is each request's Bearer token.
+- Admin-only MCP token creation/modification/revocation and account changes
+  (password, logout, MFA, passkeys) require a human session and answer 403 to
+  an MCP principal. Listing your own tokens and `whoami` remain available.
 - All agent actions are **logged in the audit trail** as `mcp · <username>`, with
   the originating client IP.
 - `execute_command` requires the VM to be in **unrestricted mode** (set by an
@@ -329,7 +335,8 @@ cd deploy && docker compose up -d hub mcp
 | `401 Unauthorized` from MCP | Missing / wrong / revoked per-user token | Create a fresh token in the dashboard and send it as `Authorization: Bearer <token>` |
 | `401` only from one machine | Token pinned to a different IP | Update the token's *Allowed IP* (or clear it); check the proxy sets `X-Real-IP` |
 | Actions attributed to the wrong user | Sharing one token across people | Give each user/agent its own token |
-| `401 Unauthorized` from hub | Service token mismatch | Ensure `HUGINN_MCP_SERVICE_TOKEN` matches the hub's |
+| `401 Unauthorized` from hub | Service token mismatch or missing per-user token | Ensure `HUGINN_MCP_SERVICE_TOKEN` matches the hub's, and set `HUGINN_MCP_USER_TOKEN` for stdio |
+| Startup error naming `HUGINN_MCP_USER_TOKEN` | stdio started without a per-user token | Create a token in the dashboard → MCP Tokens and set it in the agent env |
 | `execute_command` fails | VM not in unrestricted mode | Enable unrestricted mode in the dashboard |
 | `Connection refused` | MCP server not running | `docker compose up mcp` or check logs |
 | Tools not appearing in agent | Config not loaded | Restart the agent after editing config |

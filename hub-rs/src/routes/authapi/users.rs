@@ -18,7 +18,7 @@ use crate::security;
 
 use super::{
     client_ip, db_err, get_principal, map_json_rejection, peer_addr, record_audit, require_admin,
-    user_out, user_out_vms_only, AuthState, UserOut,
+    require_human, user_out, user_out_vms_only, AuthState, UserOut,
 };
 
 pub fn router() -> Router<AuthState> {
@@ -355,6 +355,7 @@ async fn change_password(
     body: Result<Json<PasswordChange>, JsonRejection>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let principal = get_principal(&state, &headers, peer_addr(peer)).await?;
+    require_human(&principal)?;
     let user_id = parse_user_id(&user_id)?;
     let body = body.map_err(map_json_rejection)?.0;
     body.validate()?;

@@ -505,4 +505,269 @@ mod tests {
             json!({"detail": "admin role required"})
         );
     }
+
+    #[tokio::test]
+    async fn admin_mcp_token_commands_but_cannot_administer_and_keeps_full_visibility() {
+        use crate::models::enums::{ExecMode, VMState, WorkerArch};
+        use crate::models::task;
+        use crate::models::user::{self, UserNew};
+        use crate::models::vm::{self, VmNew};
+        use crate::models::ActorType;
+        use crate::models::UserRole;
+        use tower::ServiceExt;
+
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = crate::db::connect(&url, 4).await.expect("connect");
+        sqlx::query("DROP SCHEMA public CASCADE")
+            .execute(&pool)
+            .await
+            .expect("drop schema");
+        sqlx::query("CREATE SCHEMA public")
+            .execute(&pool)
+            .await
+            .expect("create schema");
+        crate::db::run_migrations(&pool).await.expect("migrations");
+
+        let state = FleetState::new(
+            pool.clone(),
+            Config {
+                mcp_service_token: "test-service-token".into(),
+                ..Config::default()
+            },
+        );
+        let app = router(state.clone());
+        let make_user = |name: &str, role: UserRole| UserNew {
+            username: name.into(),
+            password_hash: Some("test-hash".into()),
+            role,
+            is_active: true,
+            ..UserNew::default()
+        };
+        let admin = user::create(&pool, make_user("admin", UserRole::Admin))
+            .await
+            .unwrap();
+        let readonly = user::create(&pool, make_user("ro", UserRole::Readonly))
+            .await
+            .unwrap();
+        for (user_id, plaintext) in [(admin.id, "test-secret"), (readonly.id, "test-readonly")] {
+            crate::models::mcp_token::create(
+                &pool,
+                crate::models::mcp_token::McpTokenNew {
+                    user_id,
+                    token_hash: state.security.hash_secret(plaintext),
+                    name: format!("token-{plaintext}"),
+                    allowed_ip: None,
+                    expires_in_days: 90,
+                },
+            )
+            .await
+            .unwrap();
+        }
+
+        let vm_a = vm::create(&pool, VmNew::new("vm-a", WorkerArch::Amd64))
+            .await
+            .unwrap();
+        vm::approve(&pool, vm_a.id, None).await.unwrap().unwrap();
+        let vm_b = vm::create(&pool, VmNew::new("vm-b", WorkerArch::Amd64))
+            .await
+            .unwrap();
+        vm::approve(&pool, vm_b.id, None).await.unwrap().unwrap();
+
+        let mk =
+            |method: &str, uri: String, body: serde_json::Value, headers: &[(&str, String)]| {
+                let mut builder = axum::http::Request::builder().method(method).uri(uri);
+                for (name, value) in headers {
+                    builder = builder.header(*name, value);
+                }
+                let body_text = if body.is_null() {
+                    String::new()
+                } else {
+                    builder = builder.header("content-type", "application/json");
+                    body.to_string()
+                };
+                builder.body(Body::from(body_text)).unwrap()
+            };
+        let mcp_headers = |plaintext: &str| {
+            vec![
+                ("x-mcp-service-token", "test-service-token".to_owned()),
+                ("x-mcp-on-behalf-of", plaintext.to_owned()),
+            ]
+        };
+
+        // Service token alone (no or empty on-behalf-of) is refused.
+        for obo in [None, Some(String::new())] {
+            let mut headers = vec![("x-mcp-service-token", "test-service-token".to_owned())];
+            if let Some(obo) = obo {
+                headers.push(("x-mcp-on-behalf-of", obo));
+            }
+            let response = app
+                .clone()
+                .oneshot(mk("GET", "/api/vms".into(), json!(null), &headers))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                body_json(response).await,
+                json!({"detail": "a user MCP token is required"})
+            );
+        }
+
+        // A read-only owner's MCP token stays read-only.
+        let response = app
+            .clone()
+            .oneshot(mk(
+                "POST",
+                format!("/api/vms/{}/actions", vm_a.id),
+                json!({"action": "status"}),
+                &mcp_headers("test-readonly"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            body_json(response).await,
+            json!({"detail": "operator privileges required"})
+        );
+
+        // An admin owner's MCP token keeps full VM visibility.
+        let response = app
+            .clone()
+            .oneshot(mk(
+                "GET",
+                "/api/vms".into(),
+                json!(null),
+                &mcp_headers("test-secret"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_json(response).await.as_array().unwrap().len(), 2);
+
+        // Command via the same token: 202, attributed to the owning user.
+        let response = app
+            .clone()
+            .oneshot(mk(
+                "POST",
+                format!("/api/vms/{}/actions", vm_b.id),
+                json!({"action": "status"}),
+                &mcp_headers("test-secret"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let task_id: uuid::Uuid = body_json(response).await["id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let stored = task::get_by_id(&pool, task_id).await.unwrap().unwrap();
+        assert_eq!(stored.created_by, admin.id.to_string());
+        let (actor_type, actor_id): (ActorType, String) = sqlx::query_as(
+            "SELECT actor_type, actor_id FROM audit_log \
+             WHERE event_type = 'execute_action' ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(actor_type, ActorType::Agent);
+        assert_eq!(actor_id, admin.id.to_string());
+
+        // Audit listing keeps the admin owner's full VM visibility.
+        let mut audit =
+            crate::models::audit::AuditNew::new(ActorType::System, "test", "vm_b_event");
+        audit.vm_id = Some(vm_b.id);
+        crate::routes::fleet::audit::record(&pool, audit)
+            .await
+            .unwrap();
+        let response = app
+            .clone()
+            .oneshot(mk(
+                "GET",
+                "/api/audit".into(),
+                json!(null),
+                &mcp_headers("test-secret"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let events: Vec<String> = body_json(response)
+            .await
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["event_type"].as_str().map(str::to_owned))
+            .collect();
+        assert!(events.contains(&"vm_b_event".to_owned()));
+
+        // Every admin-only fleet mutation refuses the MCP token and changes
+        // nothing.
+        let cases: Vec<(&str, String, serde_json::Value)> = vec![
+            (
+                "PUT",
+                format!("/api/vms/{}/tags", vm_a.id),
+                json!({"tag_ids": []}),
+            ),
+            ("POST", format!("/api/vms/{}/approve", vm_a.id), json!(null)),
+            (
+                "PUT",
+                format!("/api/vms/{}/exec-mode", vm_a.id),
+                json!({"exec_mode": "unrestricted"}),
+            ),
+            (
+                "PUT",
+                format!("/api/vms/{}/browser-enabled", vm_a.id),
+                json!({"enabled": true}),
+            ),
+            ("POST", format!("/api/vms/{}/revoke", vm_a.id), json!(null)),
+            ("DELETE", format!("/api/vms/{}", vm_a.id), json!(null)),
+            (
+                "POST",
+                format!("/api/vms/{}/browser-install", vm_a.id),
+                json!(null),
+            ),
+            ("POST", "/api/browser-engine/check".into(), json!(null)),
+            ("GET", "/api/audit/verify".into(), json!(null)),
+        ];
+        for (method, uri, body) in &cases {
+            let response = app
+                .clone()
+                .oneshot(mk(
+                    method,
+                    uri.clone(),
+                    body.clone(),
+                    &mcp_headers("test-secret"),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::FORBIDDEN,
+                "{method} {uri} must refuse an MCP principal"
+            );
+            assert_eq!(
+                body_json(response).await,
+                json!({"detail": "this operation requires a human session"}),
+                "{method} {uri}"
+            );
+        }
+        let unchanged = vm::get_by_id(&pool, vm_a.id)
+            .await
+            .unwrap()
+            .expect("VM must still exist");
+        assert_eq!(unchanged.state, VMState::Active);
+        assert_eq!(unchanged.exec_mode, ExecMode::Whitelist);
+        assert!(!unchanged.browser_enabled);
+        let (task_count,): (i64,) = sqlx::query_as("SELECT count(*) FROM tasks WHERE vm_id = $1")
+            .bind(vm_a.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(task_count, 0, "refused mutations must not queue tasks");
+
+        drop(guard);
+    }
 }

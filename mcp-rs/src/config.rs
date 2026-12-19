@@ -25,6 +25,10 @@ const PLACEHOLDER_MARKERS: [&str; 6] = [
 pub struct Settings {
     pub hub_url: String,
     pub service_token: String,
+    /// Per-user MCP token forwarded as `X-MCP-On-Behalf-Of` in stdio mode.
+    /// Ignored (and never validated) in streamable-http mode, where each
+    /// client presents its own Bearer token.
+    pub user_token: String,
     /// "stdio" (default) or "streamable-http".
     pub transport: String,
     pub host: String,
@@ -49,6 +53,7 @@ impl Settings {
             hub_url: std::env::var("HUGINN_MCP_HUB_URL")
                 .unwrap_or_else(|_| "http://hub:8000".into()),
             service_token: std::env::var("HUGINN_MCP_SERVICE_TOKEN").unwrap_or_default(),
+            user_token: std::env::var("HUGINN_MCP_USER_TOKEN").unwrap_or_default(),
             transport: std::env::var("HUGINN_MCP_TRANSPORT").unwrap_or_else(|_| "stdio".into()),
             host: std::env::var("HUGINN_MCP_HOST").unwrap_or_else(|_| "127.0.0.1".into()),
             port: std::env::var("HUGINN_MCP_PORT")
@@ -72,10 +77,9 @@ impl Settings {
     /// Startup gate: refuse to run with a missing/short service token.
     ///
     /// The MCP is a *credentialed* façade: the hub authenticates it with the
-    /// service token on every call. An unset token would be sent as an empty
-    /// header, which a misconfigured hub (empty `HUGINN_MCP_SERVICE_TOKEN`)
-    /// accepts — the MCP would then drive the fleet as the anonymous
-    /// service-token agent (full execution, no user attribution). Failing
+    /// service token on every call, and a service token alone is refused — each
+    /// call also needs a per-user MCP token, whose role is capped at `operator`.
+    /// An unset service token would be sent as an empty header, so failing
     /// loudly at startup is the only safe behaviour.
     pub fn validate(&self) -> Result<(), String> {
         let token = self.service_token.trim();
@@ -92,6 +96,13 @@ impl Settings {
                  — generate one with `openssl rand -hex 32`",
                 token.len()
             ));
+        }
+        if self.transport != "streamable-http" && self.user_token.trim().is_empty() {
+            return Err(
+                "HUGINN_MCP_USER_TOKEN is required in stdio mode — create a per-user MCP token \
+                 in the dashboard (MCP Tokens) so hub calls are attributed to a user"
+                    .to_string(),
+            );
         }
         for entry in &self.trusted_proxy_cidrs {
             if parse_network(entry).is_none() {
@@ -127,6 +138,21 @@ impl Settings {
     }
 }
 
+impl std::fmt::Debug for Settings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Settings")
+            .field("hub_url", &self.hub_url)
+            .field("service_token", &"<redacted>")
+            .field("user_token", &"<redacted>")
+            .field("transport", &self.transport)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("trust_proxy", &self.trust_proxy)
+            .field("trusted_proxy_cidrs", &self.trusted_proxy_cidrs)
+            .finish()
+    }
+}
+
 /// Parse `"1.2.3.4"`, `"1.2.3.4/24"` or `"2001:db8::/32"` into an address and
 /// a prefix length. A bare address behaves as a host route (/32, /128).
 pub fn parse_network(value: &str) -> Option<(IpAddr, u32)> {
@@ -158,12 +184,42 @@ mod tests {
         Settings {
             hub_url: "http://hub:8000".into(),
             service_token: token.into(),
+            user_token: String::new(),
             transport: "streamable-http".into(),
             host: "127.0.0.1".into(),
             port: 9000,
             trust_proxy: true,
             trusted_proxy_cidrs: vec![],
         }
+    }
+
+    #[test]
+    fn validate_requires_a_user_token_for_stdio_but_ignores_it_for_http() {
+        let mut stdio = settings(&"a".repeat(32));
+        stdio.transport = "stdio".into();
+        let err = stdio.validate().unwrap_err();
+        assert!(err.contains("HUGINN_MCP_USER_TOKEN"), "{err}");
+        stdio.user_token = "   ".into();
+        assert!(stdio.validate().is_err());
+        stdio.user_token = "test-user-token".into();
+        assert!(stdio.validate().is_ok());
+
+        let mut http = settings(&"a".repeat(32));
+        http.transport = "streamable-http".into();
+        http.user_token = String::new();
+        assert!(http.validate().is_ok());
+        http.user_token = "ignored-by-http".into();
+        assert!(http.validate().is_ok());
+    }
+
+    #[test]
+    fn debug_redacts_both_tokens() {
+        let mut s = settings(&"a".repeat(32));
+        s.user_token = "test-user-token".into();
+        let rendered = format!("{s:?}");
+        assert!(!rendered.contains(&"a".repeat(32)));
+        assert!(!rendered.contains("test-user-token"));
+        assert!(rendered.contains("redacted"));
     }
 
     #[test]

@@ -42,8 +42,8 @@ use self::webauthn::{
 use super::{
     backup_code_hash, challenge_user, client_ip, db_err, decrypt_totp_secret, encrypt_totp_secret,
     enrolling_actor, generate_backup_codes, get_principal, map_json_rejection, peer_addr,
-    purge_expired_webauthn_challenges, record_audit, set_pending_totp_secret, token_response,
-    AuthState, TokenResponse,
+    purge_expired_webauthn_challenges, record_audit, reject_mcp_principal, require_human,
+    set_pending_totp_secret, token_response, AuthState, TokenResponse,
 };
 
 // ---------------------------------------------------------------------------
@@ -195,7 +195,7 @@ async fn verify_mfa(
 
     let ip =
         client_ip(&headers, &state.config, peer_addr(peer)).unwrap_or_else(|| "unknown".into());
-    let user = challenge_user(&state, &headers, MFA_SCOPE).await?;
+    let user = challenge_user(&state, &headers, peer_addr(peer), MFA_SCOPE).await?;
     mfa_throttle(&state, &ip, user.id)?;
     if !user.totp_enabled || user.totp_secret_enc.is_none() {
         return Err(ApiError::bad_request("TOTP not enabled"));

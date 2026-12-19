@@ -65,22 +65,25 @@ async fn main() {
     if settings.transport == "streamable-http" {
         run_http(state, &settings).await;
     } else {
-        // stdio has no per-user auth: whoever can write to this process's
-        // stdin acts as the anonymous agent on the hub (full execution, no
-        // attribution). Treat the host's access to the process as the trust
-        // boundary — see mcp-rs/PARITY_HUB.md.
-        eprintln!("huginn-mcp: stdio transport — unauthenticated local mode (no per-user attribution on the hub)");
-        run_stdio(state).await;
+        // In stdio mode the configured per-user token identifies the caller on
+        // every hub call; it is sent as X-MCP-On-Behalf-Of and never logged.
+        eprintln!(
+            "huginn-mcp: stdio transport — acting on behalf of the user from HUGINN_MCP_USER_TOKEN"
+        );
+        let ctx = CallCtx {
+            obo_token: Some(settings.user_token.clone()),
+            client_ip: None,
+        };
+        run_stdio(state, ctx).await;
     }
 }
 
 /// MCP over stdio: one JSON-RPC message per line, response per line.
-async fn run_stdio(state: Arc<AppState>) {
+async fn run_stdio(state: Arc<AppState>, ctx: CallCtx) {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
     let mut lines = BufReader::new(stdin).lines();
-    let ctx = CallCtx::default();
     while let Ok(Some(line)) = lines.next_line().await {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -241,6 +244,7 @@ mod e2e_tests {
         let settings = config::Settings {
             hub_url,
             service_token: "svc-token".into(),
+            user_token: String::new(),
             transport: "streamable-http".into(),
             host: "127.0.0.1".into(),
             port: 0,
@@ -310,7 +314,16 @@ mod e2e_tests {
             .await
             .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(json["result"]["tools"].as_array().unwrap().len(), 17);
+        assert_eq!(json["result"]["tools"].as_array().unwrap().len(), 14);
+        let names: Vec<&str> = json["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        for removed in ["browser_enable", "browser_install", "browser_engine_check"] {
+            assert!(!names.contains(&removed), "{removed} must not be exposed");
+        }
     }
 
     #[tokio::test]

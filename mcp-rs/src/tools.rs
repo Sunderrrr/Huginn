@@ -1,4 +1,4 @@
-//! The 13 MCP tools and their hub delegation. Mirrors mcp/app/server.py tool
+//! The 14 MCP tools and their hub delegation. Mirrors mcp/app/server.py tool
 //! by tool (signatures, docstrings, result shaping). No business logic is
 //! duplicated here; `_resolve_vm` accepts an id or a name.
 
@@ -29,7 +29,7 @@ pub const INSTRUCTIONS: &str = r#"Huginn — fleet control. How to use these too
    get_html, title, wait_for, wait_for_text, get_cookies, set_cookies.
    Shortcuts: browser_navigate (page text), browser_screenshot (image),
    browser_eval (JS result), browser_pdf (PDF export). The Obscura engine
-   must first be installed with browser_install (admin) and the VM's
+   must first be installed from the dashboard (admin) and the VM's
    browser capability enabled by an admin (dashboard) — a 403
    "browser automation is disabled" means that step is missing.
 "#;
@@ -663,55 +663,6 @@ pub async fn call_tool(
                 },
             }
         }
-        "browser_engine_check" => {
-            // Admin-only hub route (RBAC enforced hub-side); triggers an
-            // immediate Obscura release check and re-pins the settings when
-            // a newer release ships.
-            match hub.check_browser_engine(ctx).await {
-                Ok(v) => v,
-                Err(e) => from_hub_error(e),
-            }
-        }
-        "browser_install" => {
-            let Some(vm) = args.get("vm_id").and_then(Value::as_str) else {
-                return tool_error(400, "vm_id is required");
-            };
-            // The hub route is admin-only (RBAC enforced hub-side, audited);
-            // the engine coordinates (version + SHA-256) are hub-pinned.
-            match resolve_vm(&hub, ctx, vm).await {
-                Err(e) => e,
-                Ok(id) => match hub.install_browser_engine(ctx, &id).await {
-                    Ok(v) => {
-                        // The install downloads ~70 MB: it usually finishes
-                        // inside the wait budget, and when it does not the
-                        // handle is returned and the agent polls.
-                        if wants_wait(args) {
-                            finish_task(&hub, ctx, v, TASK_WAIT_BUDGET_SECONDS).await
-                        } else {
-                            v
-                        }
-                    }
-                    Err(e) => from_hub_error(e),
-                },
-            }
-        }
-        "browser_enable" => {
-            let Some(vm) = args.get("vm_id").and_then(Value::as_str) else {
-                return tool_error(400, "vm_id is required");
-            };
-            let enabled = match args.get("enabled") {
-                Some(Value::Bool(b)) => *b,
-                _ => return tool_error(400, "enabled (boolean) is required"),
-            };
-            // Admin-only hub route (RBAC enforced hub-side, audited).
-            match resolve_vm(&hub, ctx, vm).await {
-                Err(e) => e,
-                Ok(id) => match hub.set_browser_enabled(ctx, &id, enabled).await {
-                    Ok(v) => v,
-                    Err(e) => from_hub_error(e),
-                },
-            }
-        }
         "browser_start" => {
             let Some(vm) = args.get("vm_id").and_then(Value::as_str) else {
                 return tool_error(400, "vm_id is required");
@@ -1005,40 +956,8 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "browser_install",
-            "description": "Install the pinned Obscura headless-browser engine on a VM's worker\n(admin only; Linux VMs only). Downloads the hub-pinned release\n(~70 MB) from GitHub, verifies its SHA-256, installs it under the\nHuginn-managed directory with its Apache-2.0 license, and smoke-tests\n``obscura --version``. Run this once before browser_start and friends —\nand make sure the VM's browser capability is enabled by an admin\n(dashboard), else browser tasks answer 403 \"browser automation is\ndisabled\".\n\nThe call waits for the install to finish (default) and returns the result;\nwith ``wait=false`` it returns the task handle right away (poll it with\nwait_for_task).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "vm_id": {"type": "string", "description": "VM id or name"},
-                    "wait": {"type": "boolean", "default": true, "description": "wait for the install to finish (default)"}
-                },
-                "required": ["vm_id"]
-            }
-        },
-        {
-            "name": "browser_enable",
-            "description": "Enable or disable the browser automation capability on a VM (admin only).\nWhile it is off, the hub refuses every browser task on that VM (403\n\"browser automation is disabled\"); the Obscura engine must also be installed\nwith browser_install. Linux VMs only.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "vm_id": {"type": "string", "description": "VM id or name"},
-                    "enabled": {"type": "boolean", "description": "true to enable, false to disable"}
-                },
-                "required": ["vm_id", "enabled"]
-            }
-        },
-        {
-            "name": "browser_engine_check",
-            "description": "Trigger an immediate Obscura engine update check (admin only): fetches the\nlatest Obscura release from GitHub, verifies both arch tarballs by\nSHA-256, and re-pins the fleet settings when a newer release ships.\nReturns {\"result\": \"up to date: v…\"} or {\"result\": \"updated to v…\"}.\n\nThe daily check (settings browser_engine_auto_update + browser_engine_check_time)\nruns this automatically.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {}
-            }
-        },
-        {
             "name": "browser_start",
-            "description": "Open a headless browser on a VM and execute a sequence of steps in one tab\n(``vm_id`` may be a VM id or its name; Linux VMs only — the browser capability\nmust be enabled on the VM by an admin, and the engine installed with\nbrowser_install).\n\nSteps run in order: navigate{url}, click{selector}, type{selector,text},\npress_key{key}, hover{selector}, scroll{selector|to}, eval{js},\nset_viewport{width,height}, screenshot{format,quality,full_page},\npdf{landscape,print_background,paper_width,paper_height}, get_text, get_html,\ntitle, wait_for{selector,timeout_ms}, wait_for_text{text,timeout_ms},\nget_cookies, set_cookies{cookies:[{name,value,url}]}. Example:\n\n    steps=[{\"action\":\"navigate\",\"url\":\"https://example.com\"},\n           {\"action\":\"type\",\"selector\":\"#q\",\"text\":\"rust\"},\n           {\"action\":\"click\",\"selector\":\"#go\"},\n           {\"action\":\"get_text\"}]\n\nReturns the task with the step results inline — page text/HTML, eval results,\nand captures (screenshots, PDF) as base64 data: tags in stdout.\nNote: set_cookies fills Obscura's request cookie jar (carried by subsequent\nnavigations), not the page's document.cookie.\n\nThe call WAITS for the steps to finish (default) and returns the finished\nresult. With ``wait=false`` it returns the task handle immediately — use it\nfor a long sequence, then call wait_for_task(task_id) once.",
+            "description": "Open a headless browser on a VM and execute a sequence of steps in one tab\n(``vm_id`` may be a VM id or its name; Linux VMs only — the browser capability\nmust be enabled on the VM by an admin, and the engine installed from the\ndashboard).\n\nSteps run in order: navigate{url}, click{selector}, type{selector,text},\npress_key{key}, hover{selector}, scroll{selector|to}, eval{js},\nset_viewport{width,height}, screenshot{format,quality,full_page},\npdf{landscape,print_background,paper_width,paper_height}, get_text, get_html,\ntitle, wait_for{selector,timeout_ms}, wait_for_text{text,timeout_ms},\nget_cookies, set_cookies{cookies:[{name,value,url}]}. Example:\n\n    steps=[{\"action\":\"navigate\",\"url\":\"https://example.com\"},\n           {\"action\":\"type\",\"selector\":\"#q\",\"text\":\"rust\"},\n           {\"action\":\"click\",\"selector\":\"#go\"},\n           {\"action\":\"get_text\"}]\n\nReturns the task with the step results inline — page text/HTML, eval results,\nand captures (screenshots, PDF) as base64 data: tags in stdout.\nNote: set_cookies fills Obscura's request cookie jar (carried by subsequent\nnavigations), not the page's document.cookie.\n\nThe call WAITS for the steps to finish (default) and returns the finished\nresult. With ``wait=false`` it returns the task handle immediately — use it\nfor a long sequence, then call wait_for_task(task_id) once.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1097,7 +1016,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "browser_pdf",
-            "description": "Export a web page as a PDF on a VM: navigate to the URL, render the page\n(Obscura's Page.printToPDF), and return the base64 PDF as a\ndata:application/pdf tag in stdout (``vm_id`` may be a VM id or its name;\nLinux VMs only — the browser capability must be enabled on the VM by an\nadmin, and the engine installed with browser_install).\n\nShortcut for browser_start with a navigate + pdf step sequence.",
+            "description": "Export a web page as a PDF on a VM: navigate to the URL, render the page\n(Obscura's Page.printToPDF), and return the base64 PDF as a\ndata:application/pdf tag in stdout (``vm_id`` may be a VM id or its name;\nLinux VMs only — the browser capability must be enabled on the VM by an\nadmin, and the engine installed from the dashboard).\n\nShortcut for browser_start with a navigate + pdf step sequence.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1156,6 +1075,7 @@ mod tests {
         let settings = crate::config::Settings {
             hub_url: server.uri(),
             service_token: "svc".into(),
+            user_token: String::new(),
             transport: "stdio".into(),
             host: "127.0.0.1".into(),
             port: 0,
@@ -1206,6 +1126,7 @@ mod tests {
         let settings2 = crate::config::Settings {
             hub_url: server2.uri(),
             service_token: "svc".into(),
+            user_token: String::new(),
             transport: "stdio".into(),
             host: "127.0.0.1".into(),
             port: 0,
@@ -1221,6 +1142,7 @@ mod tests {
         crate::config::Settings {
             hub_url,
             service_token: "svc".into(),
+            user_token: String::new(),
             transport: "stdio".into(),
             host: "127.0.0.1".into(),
             port: 0,
@@ -1664,8 +1586,6 @@ mod tests {
         assert_eq!(out["result"]["stdout"], "Example Domain");
     }
 
-    /// `browser_install` resolves the VM by name and POSTs the (bodyless)
-    /// install route — the coordinates stay hub-pinned.
     /// The full Obscura step vocabulary passes validation and reaches the
     /// hub untouched.
     #[tokio::test]
@@ -1808,59 +1728,6 @@ mod tests {
         assert_eq!(out["status"], "pending");
     }
 
-    #[tokio::test]
-    async fn browser_install_posts_the_install_route() {
-        let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/api/vms"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([vm(
-                    "11111111-1111-1111-1111-111111111111",
-                    "web-01",
-                    "active"
-                )])),
-            )
-            .mount(&server)
-            .await;
-        wiremock::Mock::given(wiremock::matchers::method("POST"))
-            .and(wiremock::matchers::path(
-                "/api/vms/11111111-1111-1111-1111-111111111111/browser-install",
-            ))
-            .respond_with(
-                wiremock::ResponseTemplate::new(202).set_body_json(serde_json::json!({
-                    "id": "t9",
-                    "type": "browser_install",
-                    "status": "pending"
-                })),
-            )
-            .mount(&server)
-            .await;
-
-        let hub = Arc::new(HubClient::new(&test_settings(server.uri())));
-        let ctx = CallCtx::default();
-        // wait=false: the handle is returned straight away.
-        let out = call_tool(
-            hub,
-            &ctx,
-            "browser_install",
-            &tool_args(&[("vm_id", json!("web-01")), ("wait", json!(false))]),
-        )
-        .await;
-        assert_eq!(out["type"], "browser_install");
-        assert_eq!(out["status"], "pending");
-        // The wait endpoint was NOT called.
-        let requests = server.received_requests().await.unwrap_or_default();
-        assert!(
-            !requests.iter().any(|r| r.url.path().contains("/wait")),
-            "wait=false must not wait"
-        );
-
-        // No vm_id → 400 before any hub call.
-        let hub = Arc::new(HubClient::new(&test_settings(server.uri())));
-        let out = call_tool(hub, &ctx, "browser_install", &HashMap::new()).await;
-        assert_eq!(out["error"]["status"], 400);
-    }
-
     /// The point of the change: a tool that creates a task waits for it and
     /// hands back the RESULT, instead of a handle the agent has to poll.
     #[tokio::test]
@@ -1991,70 +1858,6 @@ mod tests {
             !body.contains("\"wait\""),
             "the create call must not ask for the hub-side wait"
         );
-    }
-
-    #[tokio::test]
-    async fn browser_enable_puts_the_browser_enabled_route() {
-        let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/api/vms"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([vm(
-                    "11111111-1111-1111-1111-111111111111",
-                    "web-01",
-                    "active"
-                )])),
-            )
-            .mount(&server)
-            .await;
-        wiremock::Mock::given(wiremock::matchers::method("PUT"))
-            .and(wiremock::matchers::path(
-                "/api/vms/11111111-1111-1111-1111-111111111111/browser-enabled",
-            ))
-            .and(wiremock::matchers::body_json(json!({"enabled": true})))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "id": "11111111-1111-1111-1111-111111111111",
-                    "name": "web-01",
-                    "state": "active",
-                    "browser_enabled": true
-                })),
-            )
-            .mount(&server)
-            .await;
-
-        let hub = Arc::new(HubClient::new(&test_settings(server.uri())));
-        let ctx = CallCtx::default();
-        let out = call_tool(
-            hub,
-            &ctx,
-            "browser_enable",
-            &tool_args(&[("vm_id", json!("web-01")), ("enabled", json!(true))]),
-        )
-        .await;
-        assert_eq!(out["browser_enabled"], true);
-
-        // Missing `enabled` → 400 before any hub call.
-        let hub = Arc::new(HubClient::new(&test_settings(server.uri())));
-        let out = call_tool(
-            hub,
-            &ctx,
-            "browser_enable",
-            &tool_args(&[("vm_id", json!("web-01"))]),
-        )
-        .await;
-        assert_eq!(out["error"]["status"], 400);
-
-        // Missing `vm_id` → 400 before any hub call.
-        let hub = Arc::new(HubClient::new(&test_settings(server.uri())));
-        let out = call_tool(
-            hub,
-            &ctx,
-            "browser_enable",
-            &tool_args(&[("enabled", json!(true))]),
-        )
-        .await;
-        assert_eq!(out["error"]["status"], 400);
     }
 
     #[tokio::test]

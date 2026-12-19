@@ -223,6 +223,7 @@ async fn create_token(
 ) -> Result<impl IntoResponse, RouteError> {
     enforce_body_size(&headers, state.global_body_cap())?;
     let caller = authenticate(&state, &headers, peer_addr(peer)).await?;
+    caller.require_human()?;
     let user = caller.require_user()?;
     let body = json_body(body)?;
     if body.name.is_empty() {
@@ -291,6 +292,7 @@ async fn update_token(
 ) -> Result<impl IntoResponse, RouteError> {
     enforce_body_size(&headers, state.global_body_cap())?;
     let caller = authenticate(&state, &headers, peer_addr(peer)).await?;
+    caller.require_human()?;
     let user = caller.require_user()?;
     let token_id = path_uuid(&token_id, "token id")?;
     let body = json_body(body)?;
@@ -322,6 +324,7 @@ async fn revoke_token(
 ) -> Result<impl IntoResponse, RouteError> {
     enforce_body_size(&headers, state.global_body_cap())?;
     let caller = authenticate(&state, &headers, peer_addr(peer)).await?;
+    caller.require_human()?;
     let user = caller.require_user()?;
     let token_id = path_uuid(&token_id, "token id")?;
 
@@ -350,7 +353,7 @@ async fn whoami(
     let who = match &caller.principal.user {
         Some(user) => WhoAmI {
             username: user.username.clone(),
-            role: user.role,
+            role: caller.principal.role,
         },
         None => WhoAmI {
             username: caller.principal.actor_id.clone(),
@@ -687,7 +690,7 @@ mod tests {
             json!({"detail": "invalid service token"})
         );
 
-        // Service token alone → the anonymous agent ("hermes", read-only).
+        // Service token alone → 401: a per-user MCP token is required.
         let app = router(state.clone());
         let request = json_request_with(
             "GET",
@@ -699,10 +702,10 @@ mod tests {
             )],
         );
         let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(
             body_json(response).await,
-            json!({"username": "hermes", "role": "readonly"})
+            json!({"detail": "a user MCP token is required"})
         );
 
         // On-behalf-of with an unknown MCP token → 401 "invalid MCP token".
@@ -829,7 +832,7 @@ mod tests {
     #[tokio::test]
     async fn mcp_token_crud_requires_a_user_session() {
         let (_store, state, _user) = setup();
-        // The anonymous service-token agent has no user behind it.
+        // The service token alone carries no user identity.
         let app = router(state.clone());
         let request = json_request_with(
             "GET",
@@ -841,10 +844,109 @@ mod tests {
             )],
         );
         let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(
             body_json(response).await,
-            json!({"detail": "a user session is required"})
+            json!({"detail": "a user MCP token is required"})
         );
+    }
+
+    #[tokio::test]
+    async fn an_mcp_token_lists_and_whoami_but_cannot_manage_tokens() {
+        let store = Arc::new(MockStore::default());
+        let state = test_state(store.clone());
+        let admin = seed_user(&store, make_user("admin", UserRole::Admin));
+        let (existing, plaintext) = seed_mcp_token(&state, &store, admin.id, "cli", None).await;
+        let headers = [
+            (
+                "x-mcp-service-token",
+                state.config.mcp_service_token.clone(),
+            ),
+            ("x-mcp-on-behalf-of", plaintext),
+        ];
+
+        let app = router(state.clone());
+        let response = tower::ServiceExt::oneshot(
+            app,
+            json_request_with("GET", "/api/mcp/tokens", serde_json::Value::Null, &headers),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_json(response).await.as_array().unwrap().len(), 1);
+
+        let app = router(state.clone());
+        let response = tower::ServiceExt::oneshot(
+            app,
+            json_request_with("GET", "/api/mcp/whoami", serde_json::Value::Null, &headers),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let who = body_json(response).await;
+        assert_eq!(who["username"], json!("admin"));
+        assert_eq!(who["role"], json!("operator"));
+
+        let cases = [
+            (
+                "POST",
+                "/api/mcp/tokens".to_owned(),
+                json!({"name": "forged"}),
+            ),
+            (
+                "PATCH",
+                format!("/api/mcp/tokens/{}", existing.id),
+                json!({"allowed_ip": "10.0.0.0/8"}),
+            ),
+            (
+                "DELETE",
+                format!("/api/mcp/tokens/{}", existing.id),
+                serde_json::Value::Null,
+            ),
+        ];
+        for (method, uri, body) in &cases {
+            let app = router(state.clone());
+            let response = tower::ServiceExt::oneshot(
+                app,
+                json_request_with(method, uri, body.clone(), &headers),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {uri}");
+            assert_eq!(
+                body_json(response).await,
+                json!({"detail": "this operation requires a human session"})
+            );
+        }
+
+        let db = store.db.lock().unwrap();
+        assert_eq!(db.mcp_tokens.len(), 1);
+        let stored = db.mcp_tokens.get(&existing.id).unwrap();
+        assert_eq!(stored.allowed_ip, None);
+        assert!(stored.revoked_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn service_token_alone_needs_a_user_mcp_token() {
+        let (_store, state, _user) = setup();
+        let headers = [(
+            "x-mcp-service-token",
+            state.config.mcp_service_token.clone(),
+        )];
+        for uri in ["/api/mcp/tokens", "/api/mcp/whoami"] {
+            let app = router(state.clone());
+            let response = tower::ServiceExt::oneshot(
+                app,
+                json_request_with("GET", uri, serde_json::Value::Null, &headers),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{uri}");
+            assert_eq!(
+                body_json(response).await,
+                json!({"detail": "a user MCP token is required"}),
+                "{uri}"
+            );
+        }
     }
 }
