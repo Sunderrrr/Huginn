@@ -93,6 +93,13 @@ impl Settings {
                 token.len()
             ));
         }
+        for entry in &self.trusted_proxy_cidrs {
+            if parse_network(entry).is_none() {
+                return Err(format!(
+                    "HUGINN_MCP_TRUSTED_PROXY_CIDRS contains an invalid network: {entry}"
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -109,8 +116,9 @@ impl Settings {
         Vec::new()
     }
 
-    /// The trusted-proxy networks, parsed. Unparseable entries are ignored
-    /// (they can never match a peer, so they fail closed).
+    /// The trusted-proxy networks, parsed. Invalid entries are rejected at
+    /// startup by `validate()`; any remaining unparseable entry is skipped as
+    /// a defensive fallback.
     pub fn trusted_proxy_networks(&self) -> Vec<(IpAddr, u32)> {
         self.trusted_proxy_cidrs
             .iter()
@@ -199,5 +207,36 @@ mod tests {
         assert_eq!(parse_network("10.0.0.0/33"), None);
         assert_eq!(parse_network("garbage"), None);
         assert_eq!(parse_network(""), None);
+    }
+
+    fn settings_with_cidrs(cidrs: &[&str]) -> Settings {
+        let mut s = settings(&"a".repeat(32));
+        s.trusted_proxy_cidrs = cidrs.iter().map(|c| (*c).to_string()).collect();
+        s
+    }
+
+    #[test]
+    fn validate_rejects_invalid_trusted_proxy_cidrs() {
+        for bad in ["10.0.0.0/33", "foo", "10.0.0.0/", "2001:db8::/129"] {
+            let err = settings_with_cidrs(&[bad]).validate().unwrap_err();
+            assert!(err.contains("HUGINN_MCP_TRUSTED_PROXY_CIDRS"), "{err}");
+            assert!(err.contains(bad), "{err}");
+        }
+        let err = settings_with_cidrs(&["10.88.0.0/16", "foo"])
+            .validate()
+            .unwrap_err();
+        assert!(err.contains("HUGINN_MCP_TRUSTED_PROXY_CIDRS"), "{err}");
+        assert!(err.contains("foo"), "{err}");
+    }
+
+    #[test]
+    fn validate_accepts_empty_or_valid_trusted_proxy_cidrs() {
+        assert!(settings_with_cidrs(&[]).validate().is_ok());
+        assert!(settings_with_cidrs(&["10.88.0.0/16"]).validate().is_ok());
+        assert!(settings_with_cidrs(&["127.0.0.1"]).validate().is_ok());
+        assert!(settings_with_cidrs(&["2001:db8::/32"]).validate().is_ok());
+        assert!(settings_with_cidrs(&["10.88.0.0/16", "127.0.0.1"])
+            .validate()
+            .is_ok());
     }
 }

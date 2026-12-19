@@ -7,6 +7,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Security
+- **An invalid trusted-proxy network now stops the MCP at startup.** Entries in
+  `HUGINN_MCP_TRUSTED_PROXY_CIDRS` that failed to parse were silently dropped,
+  so a typo could leave the list empty and make the MCP trust client-IP headers
+  from any peer, bypassing the MCP tokens' IP allow-lists. Startup validation
+  now rejects the configuration and names the offending entry.
 - **The dashboard now ships with a patched React Router.** `react-router-dom`
   moved from 6.30.6 to 7.18.8 to close a high-severity denial of service
   (ReDoS in route matching) and open redirect issues; routing behaviour is
