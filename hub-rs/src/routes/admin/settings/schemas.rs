@@ -346,9 +346,14 @@ impl SettingsUpdate {
             "oidc_client_secret",
             "backup_s3_secret_key",
         ];
+        // Webhook URLs embed a token, but an empty value means "cleared" and
+        // must stay visible in the audit trail.
+        let webhook_keys = ["discord_webhook_url", "generic_webhook_url"];
         let mut detail = serde_json::Map::new();
         let mut push = |key: &str, value: serde_json::Value| {
-            let value = if secret_keys.contains(&key) {
+            let value = if secret_keys.contains(&key)
+                || (webhook_keys.contains(&key) && value.as_str().is_some_and(|v| !v.is_empty()))
+            {
                 serde_json::json!("***")
             } else {
                 value

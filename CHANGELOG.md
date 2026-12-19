@@ -7,6 +7,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Security
+- **Webhook URLs are now masked in the settings audit log.** `PUT /api/settings`
+  recorded `discord_webhook_url` and `generic_webhook_url` in clear, exposing
+  their tokens to any operator who could read the audit. Both are now written
+  as `"***"`, while an empty value (a cleared setting) stays visible so the
+  removal can be audited. Audit entries written before this fix still contain
+  the old URLs: recreate any Discord or generic webhook already configured so
+  its token is revoked.
 - **Operators can no longer read audit entries for VMs outside their scope.**
   `GET /api/audit` returned the whole fleet's command history to any operator.
   It now filters in SQL to the caller's accessible VMs (plus their own non-VM
