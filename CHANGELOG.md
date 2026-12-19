@@ -7,6 +7,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Security
+- **An empty MCP service token can no longer authenticate admin or auth API
+  calls.** When `HUGINN_MCP_SERVICE_TOKEN` was unset, an empty
+  `x-mcp-service-token` header matched the empty configured value and
+  authenticated the caller as the automation agent. The admin and auth APIs
+  now reject an empty configured or presented token with 401 `invalid service
+  token`, matching the fleet API.
 - **Production now refuses the shipped bootstrap admin password.** Copying
   `deploy/.env.prod.example` kept `HUGINN_BOOTSTRAP_ADMIN_PASSWORD` set to the
   public `CHANGE_ME_on_first_login` placeholder, creating an admin account with

@@ -190,6 +190,11 @@ async fn principal_of(
 ) -> Result<Principal, RouteError> {
     // MCP façade: timing-safe service-token check, then optional on-behalf-of.
     if let Some(service_token) = header_str(headers, "x-mcp-service-token") {
+        // Fail closed on an empty credential: `constant_time_equals("", "")`
+        // is true, so an unset service token would authenticate an empty header.
+        if state.config.mcp_service_token.is_empty() || service_token.is_empty() {
+            return Err(RouteError::unauthorized("invalid service token"));
+        }
         if !crate::security::constant_time_equals(service_token, &state.config.mcp_service_token) {
             return Err(RouteError::unauthorized("invalid service token"));
         }
@@ -303,6 +308,44 @@ mod tests {
             "/api/mcp/whoami",
             serde_json::Value::Null,
             &[("x-mcp-service-token", "wrong".to_owned())],
+        );
+        let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            body_json(response).await,
+            serde_json::json!({"detail": "invalid service token"})
+        );
+    }
+
+    /// An empty configured or presented service token must never authenticate.
+    #[tokio::test]
+    async fn an_empty_service_token_never_authenticates() {
+        let store = Arc::new(MockStore::default());
+        let mut state = test_state(store);
+        state.config.mcp_service_token = String::new();
+
+        let app = router(state.clone());
+        let request = json_request_with(
+            "GET",
+            "/api/mcp/whoami",
+            serde_json::Value::Null,
+            &[("x-mcp-service-token", String::new())],
+        );
+        let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            body_json(response).await,
+            serde_json::json!({"detail": "invalid service token"})
+        );
+
+        // An empty header is refused even when the configured token is set.
+        state.config.mcp_service_token = "mcp-service-token".to_owned();
+        let app = router(state);
+        let request = json_request_with(
+            "GET",
+            "/api/mcp/whoami",
+            serde_json::Value::Null,
+            &[("x-mcp-service-token", String::new())],
         );
         let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);

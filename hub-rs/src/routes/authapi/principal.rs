@@ -107,6 +107,11 @@ pub async fn get_principal(
 ) -> Result<Principal, ApiError> {
     // MCP façade: timing-safe service-token check, then optional on-behalf-of user.
     if let Some(service_token) = header_str(headers, "x-mcp-service-token") {
+        // Fail closed on an empty credential: `constant_time_equals("", "")`
+        // is true, so an unset service token would authenticate an empty header.
+        if state.config.mcp_service_token.is_empty() || service_token.is_empty() {
+            return Err(ApiError::unauthorized("invalid service token"));
+        }
         if !crate::security::constant_time_equals(service_token, &state.config.mcp_service_token) {
             return Err(ApiError::unauthorized("invalid service token"));
         }
@@ -422,6 +427,34 @@ mod tests {
             UserRole::Operator
         )))
         .is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_empty_service_token_never_authenticates() {
+        let mut state = support::test_state();
+        state.config.mcp_service_token = String::new();
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-mcp-service-token", "".parse().unwrap());
+        let result = get_principal(&state, &headers, None).await;
+        assert!(
+            result.is_err(),
+            "empty header with empty configured token must be rejected"
+        );
+        let err = result.unwrap_err();
+        assert_eq!(err.status(), axum::http::StatusCode::UNAUTHORIZED);
+        assert_eq!(err.detail(), "invalid service token");
+
+        // An empty header is refused even when the configured token is set.
+        state.config.mcp_service_token = "s3rvice-token".to_owned();
+        let result = get_principal(&state, &headers, None).await;
+        assert!(
+            result.is_err(),
+            "empty presented service token must be rejected"
+        );
+        let err = result.unwrap_err();
+        assert_eq!(err.status(), axum::http::StatusCode::UNAUTHORIZED);
+        assert_eq!(err.detail(), "invalid service token");
     }
 
     // ---- token handling ---------------------------------------------------
