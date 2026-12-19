@@ -39,7 +39,13 @@ pub struct CancelledTask {
 pub struct ClaimResult {
     pub task: Option<Task>,
     pub cancelled: Vec<CancelledTask>,
+    /// True when the cancellation batch limit was reached and more pending
+    /// tasks may be cancelled by an immediate follow-up claim.
+    pub more: bool,
 }
+
+/// At most this many stale tasks are cancelled in one claim transaction.
+pub const MAX_CLAIM_CANCELLATIONS: usize = 50;
 
 const COLUMNS: &str = "id, vm_id, type, action_name, payload, status, stdout, stderr, exit_code, \
                       error, retries, created_by, idempotency_key, dispatched_at, started_at, \
@@ -735,6 +741,32 @@ pub async fn create_uninstall_task(
     .await
 }
 
+fn schedule_params_match(schedule: &serde_json::Value, task: Option<&serde_json::Value>) -> bool {
+    fn normalize(value: Option<&serde_json::Value>) -> serde_json::Value {
+        match value {
+            None | Some(serde_json::Value::Null) => {
+                serde_json::Value::Object(serde_json::Map::new())
+            }
+            Some(serde_json::Value::Object(map)) if map.is_empty() => {
+                serde_json::Value::Object(serde_json::Map::new())
+            }
+            Some(other) => other.clone(),
+        }
+    }
+    normalize(Some(schedule)) == normalize(task)
+}
+
+type ScheduleAuthorizationRow = (
+    bool,
+    String,
+    Option<String>,
+    Option<String>,
+    serde_json::Value,
+    String,
+    Option<Uuid>,
+    Option<Uuid>,
+);
+
 /// Re-check a queued task against the current VM, action, tag and author
 /// state. Returns `None` when it may run, or a short refusal reason.
 async fn task_still_authorized(
@@ -812,16 +844,81 @@ async fn task_still_authorized(
         let Ok(schedule_id) = Uuid::parse_str(schedule_id) else {
             return Ok(Some("invalid schedule author".into()));
         };
-        let row: Option<(bool,)> =
-            sqlx::query_as("SELECT enabled FROM scheduled_commands WHERE id = $1")
-                .bind(schedule_id)
-                .fetch_optional(&mut **tx)
-                .await?;
-        return match row {
-            Some((true,)) => Ok(None),
-            Some((false,)) => Ok(Some("schedule disabled".into())),
-            None => Ok(Some("schedule not found".into())),
+        let row: Option<ScheduleAuthorizationRow> = sqlx::query_as(
+            "SELECT enabled, task_kind, command, action_name, params, target_kind, \
+             target_vm_id, target_tag_id FROM scheduled_commands WHERE id = $1",
+        )
+        .bind(schedule_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let Some((
+            enabled,
+            task_kind,
+            command,
+            action_name,
+            params,
+            target_kind,
+            target_vm_id,
+            target_tag_id,
+        )) = row
+        else {
+            return Ok(Some("schedule not found".into()));
         };
+        if !enabled {
+            return Ok(Some("schedule disabled".into()));
+        }
+        let content_matches = match (task_kind.as_str(), task.task_type) {
+            ("command", TaskType::Command) => {
+                let expected = command.as_deref().unwrap_or("");
+                let actual = task
+                    .payload
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                expected == actual
+            }
+            ("action", TaskType::Action) => {
+                let expected_name = action_name.as_deref().unwrap_or("");
+                let actual_name = task
+                    .action_name
+                    .as_deref()
+                    .or_else(|| task.payload.get("action").and_then(|v| v.as_str()))
+                    .unwrap_or("");
+                if expected_name != actual_name {
+                    false
+                } else if crate::routes::fleet::tasks::action_spec(expected_name).is_some() {
+                    schedule_params_match(&params, task.payload.get("params"))
+                } else {
+                    true
+                }
+            }
+            _ => false,
+        };
+        if !content_matches {
+            return Ok(Some("schedule changed".into()));
+        }
+        let targets_vm = match target_kind.as_str() {
+            "vm" => target_vm_id == Some(vm_id),
+            "tag" => match target_tag_id {
+                Some(tag_id) => {
+                    let (has_tag,): (bool,) = sqlx::query_as(
+                        "SELECT EXISTS (SELECT 1 FROM vm_tags WHERE vm_id = $1 AND tag_id = $2)",
+                    )
+                    .bind(vm_id)
+                    .bind(tag_id)
+                    .fetch_one(&mut **tx)
+                    .await?;
+                    has_tag
+                }
+                None => false,
+            },
+            "all_active" => true,
+            _ => false,
+        };
+        if !targets_vm {
+            return Ok(Some("schedule no longer targets this VM".into()));
+        }
+        return Ok(None);
     }
     let Ok(user_id) = Uuid::parse_str(author) else {
         return Ok(Some("unknown task author".into()));
@@ -895,6 +992,7 @@ pub async fn claim_next_task(pool: &PgPool, vm_id: Uuid) -> Result<ClaimResult, 
             return Ok(ClaimResult {
                 task: None,
                 cancelled,
+                more: false,
             });
         };
         let now = Utc::now();
@@ -915,6 +1013,14 @@ pub async fn claim_next_task(pool: &PgPool, vm_id: Uuid) -> Result<ClaimResult, 
                 id: task.id,
                 reason,
             });
+            if cancelled.len() >= MAX_CLAIM_CANCELLATIONS {
+                tx.commit().await?;
+                return Ok(ClaimResult {
+                    task: None,
+                    cancelled,
+                    more: true,
+                });
+            }
             continue;
         }
         let task = sqlx::query_as::<_, Task>(&format!(
@@ -929,6 +1035,7 @@ pub async fn claim_next_task(pool: &PgPool, vm_id: Uuid) -> Result<ClaimResult, 
         return Ok(ClaimResult {
             task: Some(task),
             cancelled,
+            more: false,
         });
     }
 }

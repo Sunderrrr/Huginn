@@ -872,4 +872,128 @@ mod tests {
             "custom action with a removed tag must not create a task"
         );
     }
+
+    #[tokio::test]
+    async fn unmodified_scheduled_tasks_of_every_kind_are_claimed() {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let _guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = crate::db::connect(&url, 4).await.expect("connect");
+        sqlx::query("DROP SCHEMA public CASCADE")
+            .execute(&pool)
+            .await
+            .expect("drop schema");
+        sqlx::query("CREATE SCHEMA public")
+            .execute(&pool)
+            .await
+            .expect("create schema");
+        crate::db::run_migrations(&pool).await.expect("migrations");
+
+        let config = crate::config::Config::default();
+        let events = crate::services::task_events::TaskEvents::new();
+        let bus = crate::routes::fleet::events::EventBus::new_default();
+
+        let tag = models::tag::create_tag(&pool, "prod-all", "#46d39a")
+            .await
+            .unwrap();
+        let mut vm_new = models::vm::VmNew::new("worker-all-sched", WorkerArch::Amd64);
+        vm_new.state = VMState::Active;
+        vm_new.exec_mode = ExecMode::Unrestricted;
+        let vm = models::vm::create(&pool, vm_new).await.unwrap();
+        models::tag::set_vm_tags(&pool, vm.id, &[tag.id])
+            .await
+            .unwrap();
+        let action = models::custom_action::create(
+            &pool,
+            models::custom_action::CustomActionNew {
+                name: "restart-nginx".into(),
+                description: String::new(),
+                commands: vec![vec!["systemctl".into(), "restart".into(), "nginx".into()]],
+                created_by: Some("admin".into()),
+                tag_ids: vec![tag.id],
+            },
+        )
+        .await
+        .unwrap();
+
+        let definitions = [
+            ("sched-command", "command", None, json!({}), Some("echo hi")),
+            (
+                "sched-action-no-params",
+                "action",
+                Some("status"),
+                json!({}),
+                None,
+            ),
+            (
+                "sched-action-params",
+                "action",
+                Some("restart_service"),
+                json!({"service": "nginx"}),
+                None,
+            ),
+            (
+                "sched-custom-action",
+                "action",
+                Some(action.name.as_str()),
+                json!({}),
+                None,
+            ),
+        ];
+        let old = Utc::now() - chrono::Duration::days(2);
+        for (name, task_kind, action_name, params, command) in definitions {
+            let sched = models::scheduled_command::create(
+                &pool,
+                models::scheduled_command::ScheduledCommandNew {
+                    name: name.into(),
+                    enabled: true,
+                    target_kind: "vm".into(),
+                    target_vm_id: Some(vm.id),
+                    target_tag_id: None,
+                    task_kind: task_kind.into(),
+                    action_name: action_name.map(str::to_owned),
+                    params,
+                    command: command.map(str::to_owned),
+                    cron_expression: "0 3 * * *".into(),
+                    created_by: None,
+                },
+            )
+            .await
+            .unwrap();
+            models::scheduled_command::set_last_run_at(&pool, sched.id, old)
+                .await
+                .unwrap();
+        }
+
+        run_due_schedules(&pool, &config, &events, &bus).await;
+
+        let (created,): (i64,) = sqlx::query_as("SELECT count(*) FROM tasks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(created, 4, "one task per due schedule");
+
+        let mut claimed_ids = Vec::new();
+        for _ in 0..4 {
+            let outcome = models::task::claim_next_task(&pool, vm.id).await.unwrap();
+            assert!(
+                outcome.cancelled.is_empty(),
+                "unmodified scheduled tasks must not be cancelled: {:?}",
+                outcome.cancelled
+            );
+            claimed_ids.push(outcome.task.expect("scheduled task handed out").id);
+        }
+        let rows: Vec<(Uuid,)> = sqlx::query_as("SELECT id FROM tasks")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        for (id,) in rows {
+            assert!(
+                claimed_ids.contains(&id),
+                "scheduled task {id} was not handed out"
+            );
+        }
+    }
 }

@@ -22,7 +22,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   queued before a permission change could still run as root after the VM's
   `exec_mode` was lowered, browser automation was disabled, a custom action
   was disabled or edited, a tag was removed, its author was disabled or lost
-  access, a schedule was turned off, or the VM was revoked during a long-poll.
+  access, a schedule was turned off or its command, action, parameters or
+  target were edited, or the VM was revoked during a long-poll.
   The claim now re-checks all of those in the same transaction and marks stale
   tasks `cancelled` with a reason instead of handing them out; each cancellation
   is audited as `task_cancelled` and wakes any waiter on that task.
