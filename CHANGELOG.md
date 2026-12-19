@@ -7,6 +7,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Security
+- **Discord notifications can no longer be hijacked by a VM or worker field.**
+  VM names, IPs, action names and task errors were dropped into Discord
+  markdown verbatim, so a VM named `@everyone [x](http://e)` could mention the
+  whole channel or inject a link. Those fields are now escaped, newlines and
+  control characters are flattened, and the Discord payload disables mention
+  parsing; the generic webhook keeps its structured raw fields.
 - **Webhook URLs are now masked in the settings audit log.** `PUT /api/settings`
   recorded `discord_webhook_url` and `generic_webhook_url` in clear, exposing
   their tokens to any operator who could read the audit. Both are now written
