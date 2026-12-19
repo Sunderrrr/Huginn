@@ -248,51 +248,44 @@ impl Agent {
 
     /// Re-reads the state file just before adopting or writing the cap: an
     /// operator may have changed `max_exec_mode` since startup or since the
-    /// last failed write.
+    /// last failed write. If the state lock is busy, adopt and write nothing
+    /// this heartbeat; the next one retries.
     async fn sync_local_cap(&self, known_received: Option<ExecMode>) {
         let path = config::state_path(self.state_dir.as_str());
-        let mut state = match config::load(&path) {
-            Ok(state) => state,
-            Err(e) => {
-                eprintln!(
-                    "huginn-worker: warning: could not read max_exec_mode from state file: {e}"
-                );
-                return;
+        let mut cap = self.local_cap.lock().await;
+        let mut persisting = false;
+        let result = config::with_state_lock(&path, false, |state| {
+            if let Some(file_cap) = state.max_exec_mode {
+                cap.mode = Some(file_cap);
+                cap.needs_persist = false;
+                return Ok(((), false));
             }
-        };
-        if let Some(file_cap) = state.max_exec_mode {
-            let mut cap = self.local_cap.lock().await;
-            cap.mode = Some(file_cap);
-            cap.needs_persist = false;
-            return;
-        }
-        let cap_to_persist = {
-            let mut cap = self.local_cap.lock().await;
             if cap.mode.is_none() {
                 if let Some(mode) = known_received {
                     cap.mode = Some(mode);
                     cap.needs_persist = true;
                 }
             }
-            if cap.needs_persist {
-                cap.mode
-            } else {
-                None
+            if !cap.needs_persist {
+                return Ok(((), false));
             }
-        };
-        let Some(mode) = cap_to_persist else {
-            return;
-        };
-        state.max_exec_mode = Some(mode);
-        match config::save(&path, &state) {
-            Ok(()) => {
-                self.local_cap.lock().await.needs_persist = false;
+            let Some(mode) = cap.mode else {
+                return Ok(((), false));
+            };
+            state.max_exec_mode = Some(mode);
+            persisting = true;
+            Ok(((), true))
+        });
+        match result {
+            Ok(Some(())) => {
+                if persisting {
+                    cap.needs_persist = false;
+                }
             }
-            Err(e) => {
-                eprintln!(
-                    "huginn-worker: warning: could not save max_exec_mode to state file: {e}"
-                );
-            }
+            Ok(None) => {}
+            Err(e) => eprintln!(
+                "huginn-worker: warning: could not sync max_exec_mode with state file: {e}"
+            ),
         }
     }
 
@@ -1352,6 +1345,63 @@ mod tests {
             first_bytes,
             "state file must not change again"
         );
+    }
+
+    #[tokio::test]
+    async fn heartbeat_skips_cap_adoption_while_state_lock_is_held() {
+        let dir = config::testutil::temp_dir("cap-lock-busy");
+        let state_dir = dir.to_str().unwrap().to_string();
+        let path = config::state_path(&state_dir);
+        let initial = State {
+            hub_url: "http://hub.invalid".into(),
+            worker_id: "w1".into(),
+            worker_secret: "s1".into(),
+            ..Default::default()
+        };
+        config::save(&path, &initial).expect("save initial");
+        let before = std::fs::read(&path).unwrap();
+
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join("worker.json.lock"))
+            .expect("open lock file");
+        lock_file.lock().expect("hold the lock");
+
+        let server = wiremock::MockServer::start().await;
+        mount_heartbeat(&server, "unrestricted", &[]).await;
+        let client = Client::new(crate::hubclient::Options {
+            base_url: server.uri(),
+            worker_id: "w1".into(),
+            worker_secret: "s1".into(),
+            allow_insecure: true,
+            ca_cert_path: None,
+        })
+        .expect("client");
+        let (_tx, rx) = watch::channel(());
+        let a = Agent::new(Arc::new(client), initial, &state_dir, rx);
+
+        a.heartbeat().await;
+        assert_eq!(
+            a.get_exec_mode().await,
+            ExecMode::Whitelist,
+            "a busy lock must not adopt the hub mode"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "a busy lock must not rewrite the state file"
+        );
+
+        lock_file.unlock().expect("release the lock");
+        drop(lock_file);
+
+        a.heartbeat().await;
+        assert_eq!(a.get_exec_mode().await, ExecMode::Unrestricted);
+        let after: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(after["max_exec_mode"], serde_json::json!("unrestricted"));
     }
 
     #[tokio::test]

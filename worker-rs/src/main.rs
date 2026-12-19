@@ -259,10 +259,13 @@ fn set_max_exec_mode(state_dir: &str, args: &[String]) -> Result<ExecMode, Strin
     }
     let mode = parse_exec_mode(&args[0])?;
     let path = config::state_path(state_dir);
-    let mut state = config::load(&path).map_err(|e| e.to_string())?;
-    state.max_exec_mode = Some(mode);
-    config::save(&path, &state).map_err(|e| e.to_string())?;
-    Ok(mode)
+    match config::with_state_lock(&path, true, |state| {
+        state.max_exec_mode = Some(mode);
+        Ok(((), true))
+    }) {
+        Ok(_) => Ok(mode),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 fn cmd_set_max_exec_mode(state_dir: &str, args: &[String]) -> i32 {
@@ -606,6 +609,59 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(cmd_set_max_exec_mode(state_dir, &["bogus".to_string()]), 1);
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn set_max_exec_mode_waits_for_state_lock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = config::testutil::temp_dir("set-cap-lock");
+        let state_dir = dir.to_str().unwrap().to_string();
+        let path = config::state_path(&state_dir);
+        config::save(
+            &path,
+            &State {
+                hub_url: "https://hub.example.com".into(),
+                worker_id: "w1".into(),
+                worker_secret: "s1".into(),
+                max_exec_mode: Some(ExecMode::Whitelist),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join("worker.json.lock"))
+            .expect("open lock file");
+        lock_file.lock().expect("hold the lock");
+
+        let (tx, rx) = mpsc::channel();
+        let thread_dir = state_dir.clone();
+        let handle = std::thread::spawn(move || {
+            let res = set_max_exec_mode(&thread_dir, &["unrestricted".to_string()]);
+            let _ = tx.send(res);
+        });
+
+        let early = rx.recv_timeout(Duration::from_millis(300));
+        assert!(
+            matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+            "set-max-exec-mode must wait for the state lock, got {early:?}"
+        );
+
+        lock_file.unlock().expect("release the lock");
+        drop(lock_file);
+        let result = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("set-max-exec-mode must finish after the lock is released");
+        assert_eq!(result, Ok(ExecMode::Unrestricted));
+        handle.join().unwrap();
+        let loaded = config::load(&path).unwrap();
+        assert_eq!(loaded.max_exec_mode, Some(ExecMode::Unrestricted));
     }
 
     #[cfg(unix)]

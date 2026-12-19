@@ -52,6 +52,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$MaxExecMode = $MaxExecMode.ToLowerInvariant()
 $BinaryName = "huginn-worker.exe"
 $StateDir = "C:\ProgramData\Huginn"
 # The hub's CA root is kept there (not in a temporary file): the worker runs as
