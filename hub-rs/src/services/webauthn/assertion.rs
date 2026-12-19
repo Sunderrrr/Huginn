@@ -243,6 +243,22 @@ mod tests {
     }
 
     #[test]
+    fn login_rejects_tampered_ed25519_assertions() {
+        let challenge = b"a 32-byte challenge for login!!!";
+        let key = FabricatedKey::ed25519();
+        let (credential, _id) = assertion_payload(&key, challenge, 8);
+
+        let mut tampered = credential.clone();
+        let mut sig = b64u_decode(tampered["response"]["signature"].as_str().unwrap()).unwrap();
+        sig[0] ^= 0x01;
+        tampered["response"]["signature"] = json!(b64u_encode(&sig));
+        assert!(matches!(
+            verify_authentication(&tampered, challenge, RP_ID, ORIGIN, key.cose(), 7, true),
+            Err(WebAuthnError::AuthenticationFailed)
+        ));
+    }
+
+    #[test]
     fn login_enforces_the_configured_user_verification() {
         let challenge = b"a 32-byte challenge for login!!!";
         let key = FabricatedKey::es256();

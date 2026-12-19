@@ -16,4 +16,10 @@ ignore = [
     # Nothing else in the tree pulls `rsa` in (jsonwebtoken moved to the
     # `aws_lc_rs` backend, which does not use the `rsa` crate).
     "RUSTSEC-2023-0071",
+    # RUSTSEC-2026-0459 (`libsqlite3-sys` < 0.39.0) — lockfile only, never
+    # compiled: sqlx 0.8 lists it behind an optional feature that is never
+    # enabled. Proven with `cargo tree --manifest-path hub-rs/Cargo.toml -i
+    # libsqlite3-sys --target all` (prints nothing). Remove when moving to
+    # sqlx 0.9.
+    "RUSTSEC-2026-0459",
 ]

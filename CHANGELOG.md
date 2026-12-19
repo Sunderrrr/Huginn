@@ -12,6 +12,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `libc6`, `libzstd1` and `zlib1g` packages flagged as high severity by Trivy.
   The runtime build now runs `apt-get upgrade` before installing
   `ca-certificates`, still from the same pinned base digest.
+- **The Rust services now ship with patched dependencies.** `serde_json`
+  moved to 1.0.157 and `url` to 2.5.9 (with `form_urlencoded` 1.2.3) in the
+  hub, MCP and worker to close recent RustSec advisories; the hub also moved
+  `ed25519-dalek` to 3.0.0 (`curve25519-dalek` 5.1.0) and the worker `rustix`
+  to 1.1.6. WebAuthn Ed25519 verification is unchanged.
 - **An empty MCP service token can no longer authenticate admin or auth API
   calls.** When `HUGINN_MCP_SERVICE_TOKEN` was unset, an empty
   `x-mcp-service-token` header matched the empty configured value and
