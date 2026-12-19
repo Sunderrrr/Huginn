@@ -7,6 +7,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Security
+- **Queued tasks are now re-authorized before a worker receives them.** A task
+  queued before a permission change could still run as root after the VM's
+  `exec_mode` was lowered, browser automation was disabled, a custom action
+  was disabled or edited, a tag was removed, its author was disabled or lost
+  access, a schedule was turned off, or the VM was revoked during a long-poll.
+  The claim now re-checks all of those in the same transaction and marks stale
+  tasks `cancelled` with a reason instead of handing them out; each cancellation
+  is audited as `task_cancelled` and wakes any waiter on that task.
 - **Workers now enforce a local execution-mode ceiling.** A compromised hub or
   database could previously set `exec_mode` to `unrestricted` on every
   heartbeat and obtain a root shell on the whole fleet. Each worker now stores

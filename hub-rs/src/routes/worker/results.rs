@@ -207,7 +207,7 @@ mod tests {
             .await
             .expect("approve")
             .expect("vm exists");
-        let task = crate::models::task::create_uninstall_task(&pool, vm.id, "test")
+        let task = crate::models::task::create_uninstall_task(&pool, vm.id, "system")
             .await
             .expect("task");
 
