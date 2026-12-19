@@ -378,10 +378,28 @@ pub async fn set_browser_enabled(
     Ok(Some(vm))
 }
 
-/// Free-form state transition (used by sweeps and tests).
+/// Bring an OFFLINE VM back to ACTIVE on a fresh heartbeat and refresh its
+/// heartbeat timestamp in the same statement. Conditional so a concurrent
+/// revocation wins.
+pub async fn mark_recovered(pool: &PgPool, id: Uuid) -> Result<Option<VM>, DbError> {
+    let row = sqlx::query_as::<_, VM>(&format!(
+        "UPDATE vms SET state = 'active'::vm_state, last_heartbeat_at = $2, updated_at = $2 \
+         WHERE id = $1 AND state = 'offline'::vm_state RETURNING {COLUMNS}"
+    ))
+    .bind(id)
+    .bind(Utc::now())
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+/// Free-form state transition (used by sweeps and tests). Never leaves the
+/// revoked state.
 pub async fn set_state(pool: &PgPool, id: Uuid, state: VMState) -> Result<Option<VM>, DbError> {
     let row = sqlx::query_as::<_, VM>(&format!(
-        "UPDATE vms SET state = $2, updated_at = $3 WHERE id = $1 RETURNING {COLUMNS}"
+        "UPDATE vms SET state = $2, updated_at = $3 \
+         WHERE id = $1 AND (state <> 'revoked'::vm_state OR $2 = 'revoked'::vm_state) \
+         RETURNING {COLUMNS}"
     ))
     .bind(id)
     .bind(state)
@@ -392,17 +410,34 @@ pub async fn set_state(pool: &PgPool, id: Uuid, state: VMState) -> Result<Option
 }
 
 /// Revoke a VM: state → revoked and the worker credential is invalidated so it
-/// can no longer authenticate (parity with `vms_service.revoke`).
+/// can no longer authenticate (parity with `vms_service.revoke`). Queued
+/// pending tasks are cancelled in the same transaction (locks: vms then tasks).
 pub async fn revoke(pool: &PgPool, id: Uuid) -> Result<Option<VM>, DbError> {
+    let now = Utc::now();
+    let mut tx = pool.begin().await?;
     let row = sqlx::query_as::<_, VM>(&format!(
         "UPDATE vms SET state = 'revoked'::vm_state, worker_secret_hash = NULL, updated_at = $2 \
          WHERE id = $1 RETURNING {COLUMNS}"
     ))
     .bind(id)
-    .bind(Utc::now())
-    .fetch_optional(pool)
+    .bind(now)
+    .fetch_optional(&mut *tx)
     .await?;
-    Ok(row)
+    let Some(vm) = row else {
+        tx.commit().await?;
+        return Ok(None);
+    };
+    sqlx::query(
+        "UPDATE tasks SET status = 'cancelled'::task_status, finished_at = $2, updated_at = $2, \
+         error = 'VM revoked before the task started' \
+         WHERE vm_id = $1 AND status = 'pending'::task_status",
+    )
+    .bind(id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some(vm))
 }
 
 /// Permanently remove a *revoked* VM and everything that references it.

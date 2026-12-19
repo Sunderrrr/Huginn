@@ -15,6 +15,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   The claim now re-checks all of those in the same transaction and marks stale
   tasks `cancelled` with a reason instead of handing them out; each cancellation
   is audited as `task_cancelled` and wakes any waiter on that task.
+- **Revoked VMs stay revoked and their queued tasks are cancelled.** A
+  heartbeat racing with a revocation can no longer bring a revoked VM back
+  online, tag schedules skip pending and revoked VMs, and revoking a VM cancels
+  its pending tasks before they can be dispatched.
 - **Workers now enforce a local execution-mode ceiling.** A compromised hub or
   database could previously set `exec_mode` to `unrestricted` on every
   heartbeat and obtain a root shell on the whole fleet. Each worker now stores

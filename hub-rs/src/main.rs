@@ -452,7 +452,7 @@ async fn resolve_schedule_targets(
             let vm_ids = models::tag::vm_ids_for_tags(pool, &[tag_id])
                 .await
                 .unwrap_or_default();
-            models::vm::list_vms(
+            let mut targets = models::vm::list_vms(
                 pool,
                 VmListFilter {
                     state: None,
@@ -461,7 +461,9 @@ async fn resolve_schedule_targets(
                 },
             )
             .await
-            .unwrap_or_default()
+            .unwrap_or_default();
+            targets.retain(|vm| matches!(vm.state, VMState::Active | VMState::Offline));
+            targets
         }
         "all_active" => models::vm::list_vms(
             pool,
@@ -527,6 +529,78 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
+    }
+
+    #[tokio::test]
+    async fn tag_schedule_targets_only_active_and_offline_vms() {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let _guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = crate::db::connect(&url, 4).await.expect("connect");
+        sqlx::query("DROP SCHEMA public CASCADE")
+            .execute(&pool)
+            .await
+            .expect("drop schema");
+        sqlx::query("CREATE SCHEMA public")
+            .execute(&pool)
+            .await
+            .expect("create schema");
+        crate::db::run_migrations(&pool).await.expect("migrations");
+
+        let tag = models::tag::create_tag(&pool, "prod", "#46d39a")
+            .await
+            .unwrap();
+        let make_vm = |name: &str, state: VMState| {
+            let pool = pool.clone();
+            let name = name.to_owned();
+            let tag_id = tag.id;
+            async move {
+                let mut new = models::vm::VmNew::new(name, WorkerArch::Amd64);
+                new.state = state;
+                let vm = models::vm::create(&pool, new).await.unwrap();
+                if state == VMState::Revoked {
+                    models::vm::revoke(&pool, vm.id).await.unwrap();
+                }
+                models::tag::set_vm_tags(&pool, vm.id, &[tag_id])
+                    .await
+                    .unwrap();
+                vm.id
+            }
+        };
+        let pending = make_vm("pending", VMState::Pending).await;
+        let active = make_vm("active", VMState::Active).await;
+        let offline = make_vm("offline", VMState::Offline).await;
+        let revoked = make_vm("revoked", VMState::Revoked).await;
+
+        let sched = ScheduledCommand {
+            id: Uuid::new_v4(),
+            name: "by-tag".into(),
+            enabled: true,
+            target_kind: "tag".into(),
+            target_vm_id: None,
+            target_tag_id: Some(tag.id),
+            task_kind: "command".into(),
+            action_name: None,
+            params: json!({}),
+            command: Some("ls".into()),
+            cron_expression: "0 3 * * *".into(),
+            last_run_at: None,
+            created_by: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let targets: Vec<Uuid> = resolve_schedule_targets(&pool, &sched)
+            .await
+            .into_iter()
+            .map(|vm| vm.id)
+            .collect();
+        assert_eq!(targets.len(), 2);
+        assert!(targets.contains(&active), "active VM is targeted");
+        assert!(targets.contains(&offline), "offline VM is targeted");
+        assert!(!targets.contains(&pending), "pending VM is skipped");
+        assert!(!targets.contains(&revoked), "revoked VM is skipped");
     }
 
     /// M-4: the scheduler must not bypass the exec-mode gate the API

@@ -789,6 +789,168 @@ mod live_tests {
     }
 
     #[tokio::test]
+    async fn set_state_never_leaves_revoked() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let mut new = vm::VmNew::new("worker-revoked", WorkerArch::Amd64);
+        new.state = VMState::Offline;
+        let created = vm::create(&pool, new).await.unwrap();
+        let revoked = vm::revoke(&pool, created.id).await.unwrap().unwrap();
+        assert_eq!(revoked.state, VMState::Revoked);
+
+        vm::set_state(&pool, created.id, VMState::Active)
+            .await
+            .unwrap();
+        let after = vm::get_by_id(&pool, created.id).await.unwrap().unwrap();
+        assert_eq!(after.state, VMState::Revoked);
+    }
+
+    #[tokio::test]
+    async fn mark_recovered_does_not_override_a_revocation() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let mut new = vm::VmNew::new("worker-offline", WorkerArch::Amd64);
+        new.state = VMState::Offline;
+        let seen = vm::create(&pool, new).await.unwrap();
+        assert_eq!(seen.state, VMState::Offline);
+
+        vm::revoke(&pool, seen.id).await.unwrap().unwrap();
+        let recovered = vm::mark_recovered(&pool, seen.id).await.unwrap();
+        assert!(recovered.is_none());
+        let after = vm::get_by_id(&pool, seen.id).await.unwrap().unwrap();
+        assert_eq!(after.state, VMState::Revoked);
+    }
+
+    #[tokio::test]
+    async fn mark_recovered_refreshes_the_heartbeat_for_the_sweep() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let mut new = vm::VmNew::new("worker-stale-offline", WorkerArch::Amd64);
+        new.state = VMState::Offline;
+        let created = vm::create(&pool, new).await.unwrap();
+        sqlx::query("UPDATE vms SET last_heartbeat_at = now() - interval '1 hour' WHERE id = $1")
+            .bind(created.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let recovered = vm::mark_recovered(&pool, created.id)
+            .await
+            .unwrap()
+            .expect("offline VM recovers");
+        assert_eq!(recovered.state, VMState::Active);
+        assert!(recovered.last_heartbeat_at.is_some());
+
+        let swept = vm::sweep_offline_vms(&pool, 120).await.unwrap();
+        assert!(
+            swept.is_empty(),
+            "a VM that just recovered must not be swept offline again"
+        );
+        let after = vm::get_by_id(&pool, created.id).await.unwrap().unwrap();
+        assert_eq!(after.state, VMState::Active);
+    }
+
+    #[tokio::test]
+    async fn revoke_cancels_only_the_vm_pending_tasks() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let mut new1 = vm::VmNew::new("worker-1", WorkerArch::Amd64);
+        new1.state = VMState::Active;
+        let vm1 = vm::create(&pool, new1).await.unwrap();
+        let mut new2 = vm::VmNew::new("worker-2", WorkerArch::Amd64);
+        new2.state = VMState::Active;
+        let vm2 = vm::create(&pool, new2).await.unwrap();
+        vm::set_exec_mode(&pool, vm1.id, ExecMode::Unrestricted)
+            .await
+            .unwrap();
+        vm::set_exec_mode(&pool, vm2.id, ExecMode::Unrestricted)
+            .await
+            .unwrap();
+
+        async fn make_pending(pool: &PgPool, vm_id: Uuid) -> task::Task {
+            task::create_command_task(
+                pool,
+                task::CommandTaskNew {
+                    vm_id,
+                    command: "echo hi".into(),
+                    timeout_seconds: 30,
+                    created_by: "system".into(),
+                    idempotency_key: None,
+                },
+            )
+            .await
+            .unwrap()
+        }
+
+        // One task on vm1 that is already dispatched and one that finished
+        // before the revocation.
+        make_pending(&pool, vm1.id).await;
+        let dispatched = task::claim_next_task(&pool, vm1.id)
+            .await
+            .unwrap()
+            .task
+            .unwrap();
+        make_pending(&pool, vm1.id).await;
+        let finished = task::claim_next_task(&pool, vm1.id)
+            .await
+            .unwrap()
+            .task
+            .unwrap();
+        task::submit_result(
+            &pool,
+            task::SubmitResult {
+                task_id: finished.id,
+                vm_id: vm1.id,
+                status: TaskStatus::Succeeded,
+                exit_code: Some(0),
+                stdout: None,
+                stderr: None,
+                error: None,
+                output_cap_bytes: 1024,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let pending1 = make_pending(&pool, vm1.id).await;
+        let pending2 = make_pending(&pool, vm1.id).await;
+        let other_pending = make_pending(&pool, vm2.id).await;
+
+        vm::revoke(&pool, vm1.id).await.unwrap().unwrap();
+
+        for id in [pending1.id, pending2.id] {
+            let t = task::get_by_id(&pool, id).await.unwrap().unwrap();
+            assert_eq!(t.status, TaskStatus::Cancelled, "pending task {id}");
+            assert!(t.finished_at.is_some(), "finished_at is set for {id}");
+            assert_eq!(t.finished_at, Some(t.updated_at));
+            assert_eq!(
+                t.error.as_deref(),
+                Some("VM revoked before the task started")
+            );
+        }
+        let dispatched = task::get_by_id(&pool, dispatched.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(dispatched.status, TaskStatus::Dispatched);
+        assert!(dispatched.error.is_none());
+        let finished = task::get_by_id(&pool, finished.id).await.unwrap().unwrap();
+        assert_eq!(finished.status, TaskStatus::Succeeded);
+        assert!(finished.error.is_none());
+        let other = task::get_by_id(&pool, other_pending.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(other.status, TaskStatus::Pending);
+        assert!(other.finished_at.is_none());
+        assert!(other.error.is_none());
+    }
+
+    #[tokio::test]
     async fn submit_result_reports_real_transitions_only() {
         let Some((pool, _guard)) = fresh_pool().await else {
             return;
@@ -1450,5 +1612,40 @@ mod claim_reauthorize_tests {
             .collect();
         assert_eq!(handed.len(), 1, "exactly one worker receives the task");
         assert_eq!(handed[0].id, t.id);
+    }
+
+    #[tokio::test]
+    async fn revoke_and_claim_race_never_leaves_a_pending_task() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        for i in 0..20 {
+            let vm = active_vm(&pool, &format!("vm-race-{i}")).await;
+            vm::set_exec_mode(&pool, vm.id, ExecMode::Unrestricted)
+                .await
+                .unwrap();
+            let queued = command_task(&pool, vm.id, "id", "system").await;
+            let (revoked, claimed) =
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    tokio::join!(
+                        vm::revoke(&pool, vm.id),
+                        task::claim_next_task(&pool, vm.id)
+                    )
+                })
+                .await
+                .expect("revoke and claim must not deadlock");
+            revoked.expect("revoke must not fail").expect("vm exists");
+            let claimed = claimed.expect("claim must not fail");
+            if let Some(task) = claimed.task {
+                assert_eq!(task.id, queued.id);
+                assert_eq!(task.status, TaskStatus::Dispatched);
+            }
+            let row = task::get_by_id(&pool, queued.id).await.unwrap().unwrap();
+            assert!(
+                matches!(row.status, TaskStatus::Dispatched | TaskStatus::Cancelled),
+                "iteration {i}: task must be dispatched or cancelled, got {:?}",
+                row.status
+            );
+        }
     }
 }
