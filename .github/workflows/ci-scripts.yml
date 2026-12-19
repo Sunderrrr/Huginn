@@ -38,7 +38,7 @@ jobs:
             sudo apt-get install -y --no-install-recommends shellcheck
           fi
           status=0
-          for file in scripts/*.sh; do
+          for file in scripts/*.sh scripts/tests/*.sh; do
             printf '%-28s ' "$file"
             if shellcheck -S warning "$file"; then
               echo "ok"
@@ -72,6 +72,23 @@ jobs:
             }
           }
           exit $status
+
+  # The bundled Caddyfile resolves the client IP from trusted edge proxies
+  # (HUGINN_EDGE_TRUSTED_PROXIES): run it for real with a fake hub/MCP to prove
+  # a forged X-Forwarded-For is ignored by default and honored when trusted.
+  edge-proxy:
+    name: edge proxy (client IP)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # No token left in .git/config — a build script must not be able to
+          # exfiltrate the job's GITHUB_TOKEN.
+          persist-credentials: false
+      - name: Run the Caddy client IP test
+        run: |
+          bash scripts/tests/caddy-client-ip.test.sh
 
   # The uninstaller removes a Windows service, a directory and a certificate
   # from the trust store: only a Windows machine can run it, so only a

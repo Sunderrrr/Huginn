@@ -12,6 +12,15 @@
 # configured host so the right certificate is served.
 {
 	default_sni {$HUGINN_DOMAIN}
+	# Reverse proxies in front of Caddy (space-separated exact IPs/CIDRs) whose
+	# X-Forwarded-For is trusted. Strict mode uses the rightmost untrusted
+	# address, so a client cannot prepend a fake IP. Do not add private or
+	# container ranges by default: with a published port Caddy sees the bridge
+	# gateway as the peer, and any client could then forge its IP.
+	servers {
+		trusted_proxies static {$HUGINN_EDGE_TRUSTED_PROXIES:127.0.0.1/32}
+		trusted_proxies_strict
+	}
 }
 
 {$HUGINN_DOMAIN}, localhost, :443 {
@@ -33,16 +42,12 @@
 	# Hub REST API + health.
 	handle /api/* {
 		reverse_proxy hub:8000 {
-			# Trust container-internal proxy hops (docker/podman bridges, loopback)
-			# so the real client IP survives local tunnels in X-Forwarded-For.
-			# Direct connections keep their real source — only local proxy
-			# ranges are trusted. Adjust to your container runtime's ranges.
-			trusted_proxies 10.88.0.0/16 10.89.0.0/16 127.0.0.0/8 172.16.0.0/12
-			# Stamp the real client IP + scheme into headers the client cannot
-			# forge (overwrites any client-supplied value, like the /mcp* block
-			# below). The hub's trust_forwarded_for then reads the proxy-written
-			# value — never a client-controlled list entry.
-			header_up X-Forwarded-For {remote_host}
+			# Stamp the resolved client IP (from the global trusted proxies) +
+			# scheme into headers the client cannot forge, overwriting any
+			# client-supplied value like the /mcp* block below. The hub's
+			# trust_forwarded_for then reads that single Caddy-written address
+			# — never a client-controlled list entry.
+			header_up X-Forwarded-For {client_ip}
 			header_up X-Forwarded-Proto {scheme}
 		}
 	}
@@ -67,11 +72,10 @@
 	# MCP server (streamable HTTP).
 	handle /mcp* {
 		reverse_proxy mcp:9000 {
-			trusted_proxies 10.88.0.0/16 10.89.0.0/16 127.0.0.0/8 172.16.0.0/12
-			# Stamp the real client IP into a header the client cannot forge
-			# (overwrites any client-supplied value). The MCP server trusts
-			# this for per-token IP allow-lists.
-			header_up X-Real-IP {remote_host}
+			# Stamp the resolved client IP into a header the client cannot forge
+			# (overwrites any client-supplied value). The MCP server trusts this
+			# for per-token IP allow-lists.
+			header_up X-Real-IP {client_ip}
 		}
 	}
 

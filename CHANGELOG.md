@@ -7,6 +7,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Security
+- **Clients behind a front proxy no longer share the proxy's IP in the hub and
+  MCP.** The bundled Caddyfile overwrote `X-Forwarded-For` and `X-Real-IP`
+  with the address of its direct peer, so behind another proxy such as Traefik
+  every client looked like that proxy (shared login rate limit, unusable MCP
+  token IP pinning, wrong audit addresses). Caddy now resolves `{client_ip}` with strict trusted proxies from
+  `HUGINN_EDGE_TRUSTED_PROXIES` (loopback only by default) and stamps that
+  single address into both headers.
 - **Replayed task results can no longer flood webhooks.** A worker retrying a
   result for an already finished task was answered 204 but still triggered the
   failure webhook and dashboard update every time. Notifications and dashboard

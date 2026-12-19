@@ -151,6 +151,9 @@ services:
       - "443:443"
     environment:
       HUGINN_DOMAIN: ${HUGINN_DOMAIN}
+      # Exact addresses of reverse proxies in front of Caddy (space-separated),
+      # whose X-Forwarded-For is trusted. Unset or empty -> loopback only.
+      HUGINN_EDGE_TRUSTED_PROXIES: ${HUGINN_EDGE_TRUSTED_PROXIES:-127.0.0.1/32}
       # "internal" (self-signed, for IP/LAN) or your email (Let's Encrypt, domain).
       HUGINN_TLS_INTERNAL: ${HUGINN_TLS_INTERNAL:-internal}
     volumes:
