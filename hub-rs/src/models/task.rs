@@ -606,6 +606,20 @@ pub async fn insert_idempotent(pool: &PgPool, new: TaskNew) -> Result<Task, DbEr
     Err(DbError::Conflict("task insert conflicted".into()))
 }
 
+/// Payload of an admin-defined custom action task:
+/// `{"action": <name>, "commands": [...], "timeout": <s>}`.
+pub fn custom_action_payload(
+    action_name: &str,
+    commands: &serde_json::Value,
+    timeout_seconds: i64,
+) -> serde_json::Value {
+    serde_json::json!({
+        "action": action_name,
+        "commands": commands,
+        "timeout": timeout_seconds,
+    })
+}
+
 /// Queue a named action. Payload shape (parity with `create_action_task`):
 /// `{"action": <name>, "params": {...}, "timeout": <s>}`.
 pub async fn create_action_task(pool: &PgPool, new: ActionTaskNew) -> Result<Task, DbError> {
@@ -1048,6 +1062,23 @@ fn sweep_expected_seconds(
     timeout * attempts * commands
 }
 
+#[derive(Debug, Clone)]
+struct SweepTask {
+    id: Uuid,
+    vm_id: Uuid,
+    task_type: TaskType,
+    action_name: Option<String>,
+    payload: serde_json::Value,
+    dispatched_at: Option<DateTime<Utc>>,
+    retries: i32,
+}
+
+enum SweepTransition {
+    DeadLettered,
+    Requeued(Uuid),
+    Failed,
+}
+
 type SweepRow = (
     Uuid,
     Uuid,
@@ -1057,37 +1088,101 @@ type SweepRow = (
     DateTime<Utc>,
     Option<DateTime<Utc>>,
     i32,
-    VMState,
 );
+
+async fn sweep_due_task(
+    pool: &PgPool,
+    cfg: &SweepConfig,
+    now: DateTime<Utc>,
+    task: &SweepTask,
+) -> Result<Option<SweepTransition>, DbError> {
+    let mut tx = pool.begin().await?;
+    // Same lock order as revoke and claim: vms first, then tasks.
+    let vm_row: Option<(VMState,)> =
+        sqlx::query_as("SELECT state FROM vms WHERE id = $1 FOR SHARE")
+            .bind(task.vm_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((vm_state,)) = vm_row else {
+        tx.commit().await?;
+        return Ok(None);
+    };
+    let row: Option<(TaskStatus, Option<DateTime<Utc>>, i32)> = sqlx::query_as(
+        "SELECT status, dispatched_at, retries FROM tasks WHERE id = $1 FOR UPDATE SKIP LOCKED",
+    )
+    .bind(task.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((status, dispatched_at, retries)) = row else {
+        tx.commit().await?;
+        return Ok(None);
+    };
+    if !matches!(status, TaskStatus::Dispatched | TaskStatus::Running)
+        || dispatched_at != task.dispatched_at
+        || retries != task.retries
+    {
+        tx.commit().await?;
+        return Ok(None);
+    }
+    let retryable = sweep_is_idempotent(task.task_type, task.action_name.as_deref(), &task.payload)
+        && matches!(vm_state, VMState::Active | VMState::Offline);
+    let transition = if retryable {
+        let new_retries = retries + 1;
+        if new_retries > cfg.dead_letter_retries {
+            sqlx::query(
+                "UPDATE tasks SET retries = $2, status = 'dead_letter'::task_status, \
+                 finished_at = $3, error = 'exceeded retry budget (dead-lettered)', \
+                 updated_at = $3 WHERE id = $1",
+            )
+            .bind(task.id)
+            .bind(new_retries)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            SweepTransition::DeadLettered
+        } else {
+            sqlx::query(
+                "UPDATE tasks SET retries = $2, status = 'pending'::task_status, \
+                 dispatched_at = NULL, updated_at = $3 WHERE id = $1",
+            )
+            .bind(task.id)
+            .bind(new_retries)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            SweepTransition::Requeued(task.vm_id)
+        }
+    } else {
+        sqlx::query(
+            "UPDATE tasks SET status = 'failed'::task_status, finished_at = $2, \
+             error = 'worker lost, not retried', updated_at = $2 WHERE id = $1",
+        )
+        .bind(task.id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        SweepTransition::Failed
+    };
+    tx.commit().await?;
+    Ok(Some(transition))
+}
 
 /// Re-queue (or dead-letter) idempotent tasks that were dispatched but never
 /// completed; any other lost task fails instead of running a second time.
 pub async fn sweep_timeouts(pool: &PgPool, cfg: SweepConfig) -> Result<SweepResult, DbError> {
     let now = Utc::now();
-    let mut tx = pool.begin().await?;
+    // Read without locks; each late task is then transitioned in its own
+    // short transaction so submit_result is not blocked during the sweep.
     let rows: Vec<SweepRow> = sqlx::query_as(
-        "SELECT t.id, t.vm_id, t.type, t.action_name, t.payload, t.created_at, \
-                t.dispatched_at, t.retries, v.state \
-         FROM tasks t JOIN vms v ON v.id = t.vm_id \
-         WHERE t.status IN ('dispatched'::task_status, 'running'::task_status) \
-         FOR UPDATE OF t",
+        "SELECT id, vm_id, type, action_name, payload, created_at, dispatched_at, retries \
+         FROM tasks \
+         WHERE status IN ('dispatched'::task_status, 'running'::task_status)",
     )
-    .fetch_all(&mut *tx)
+    .fetch_all(pool)
     .await?;
 
     let mut out = SweepResult::default();
-    for (
-        id,
-        vm_id,
-        task_type,
-        action_name,
-        payload,
-        created_at,
-        dispatched_at,
-        retries,
-        vm_state,
-    ) in rows
-    {
+    for (id, vm_id, task_type, action_name, payload, created_at, dispatched_at, retries) in rows {
         let expected = sweep_expected_seconds(task_type, action_name.as_deref(), &payload);
         let delay = (cfg.grace_seconds as f64).max(expected + 60.0);
         let reference = dispatched_at.unwrap_or(created_at);
@@ -1095,48 +1190,34 @@ pub async fn sweep_timeouts(pool: &PgPool, cfg: SweepConfig) -> Result<SweepResu
         if elapsed < delay {
             continue;
         }
-        out.swept += 1;
-        let retryable = sweep_is_idempotent(task_type, action_name.as_deref(), &payload)
-            && matches!(vm_state, VMState::Active | VMState::Offline);
-        if retryable {
-            let new_retries = retries + 1;
-            if new_retries > cfg.dead_letter_retries {
-                sqlx::query(
-                    "UPDATE tasks SET retries = $2, status = 'dead_letter'::task_status, \
-                     finished_at = $3, error = 'exceeded retry budget (dead-lettered)', \
-                     updated_at = $3 WHERE id = $1",
-                )
-                .bind(id)
-                .bind(new_retries)
-                .bind(now)
-                .execute(&mut *tx)
-                .await?;
+        let task = SweepTask {
+            id,
+            vm_id,
+            task_type,
+            action_name,
+            payload,
+            dispatched_at,
+            retries,
+        };
+        match sweep_due_task(pool, &cfg, now, &task).await {
+            Ok(Some(SweepTransition::DeadLettered)) => {
+                out.swept += 1;
                 out.dead_lettered.push(id);
-            } else {
-                sqlx::query(
-                    "UPDATE tasks SET retries = $2, status = 'pending'::task_status, \
-                     dispatched_at = NULL, updated_at = $3 WHERE id = $1",
-                )
-                .bind(id)
-                .bind(new_retries)
-                .bind(now)
-                .execute(&mut *tx)
-                .await?;
+            }
+            Ok(Some(SweepTransition::Requeued(vm_id))) => {
+                out.swept += 1;
                 out.requeued_vm_ids.push(vm_id);
             }
-        } else {
-            sqlx::query(
-                "UPDATE tasks SET status = 'failed'::task_status, finished_at = $2, \
-                 error = 'worker lost, not retried', updated_at = $2 WHERE id = $1",
-            )
-            .bind(id)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
-            out.failed.push(id);
+            Ok(Some(SweepTransition::Failed)) => {
+                out.swept += 1;
+                out.failed.push(id);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(task_id = %id, error = %e, "sweep_timeouts: task sweep failed");
+            }
         }
     }
-    tx.commit().await?;
     Ok(out)
 }
 

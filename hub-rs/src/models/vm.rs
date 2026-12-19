@@ -409,10 +409,18 @@ pub async fn set_state(pool: &PgPool, id: Uuid, state: VMState) -> Result<Option
     Ok(row)
 }
 
+/// Outcome of revoking a VM: the revoked row and the ids of the queued tasks
+/// cancelled in the same transaction.
+#[derive(Debug, Clone)]
+pub struct RevokeOutcome {
+    pub vm: VM,
+    pub cancelled_task_ids: Vec<Uuid>,
+}
+
 /// Revoke a VM: state → revoked and the worker credential is invalidated so it
 /// can no longer authenticate (parity with `vms_service.revoke`). Queued
 /// pending tasks are cancelled in the same transaction (locks: vms then tasks).
-pub async fn revoke(pool: &PgPool, id: Uuid) -> Result<Option<VM>, DbError> {
+pub async fn revoke(pool: &PgPool, id: Uuid) -> Result<Option<RevokeOutcome>, DbError> {
     let now = Utc::now();
     let mut tx = pool.begin().await?;
     let row = sqlx::query_as::<_, VM>(&format!(
@@ -427,17 +435,20 @@ pub async fn revoke(pool: &PgPool, id: Uuid) -> Result<Option<VM>, DbError> {
         tx.commit().await?;
         return Ok(None);
     };
-    sqlx::query(
+    let cancelled: Vec<(Uuid,)> = sqlx::query_as(
         "UPDATE tasks SET status = 'cancelled'::task_status, finished_at = $2, updated_at = $2, \
          error = 'VM revoked before the task started' \
-         WHERE vm_id = $1 AND status = 'pending'::task_status",
+         WHERE vm_id = $1 AND status = 'pending'::task_status RETURNING id",
     )
     .bind(id)
     .bind(now)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(Some(vm))
+    Ok(Some(RevokeOutcome {
+        vm,
+        cancelled_task_ids: cancelled.into_iter().map(|(id,)| id).collect(),
+    }))
 }
 
 /// Permanently remove a *revoked* VM and everything that references it.

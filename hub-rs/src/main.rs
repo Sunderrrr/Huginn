@@ -338,38 +338,8 @@ async fn run_due_schedules(
                 );
                 continue;
             }
-            let created = if sched.task_kind == "action" {
-                models::task::create_action_task(
-                    pool,
-                    ActionTaskNew {
-                        vm_id: vm.id,
-                        action_name: sched.action_name.clone().unwrap_or_default(),
-                        params: sched.params.clone(),
-                        timeout_seconds: config.default_task_timeout_seconds as i64,
-                        created_by: format!("schedule:{}", sched.id),
-                        idempotency_key: None,
-                    },
-                )
-                .await
-            } else {
-                models::task::create_command_task(
-                    pool,
-                    CommandTaskNew {
-                        vm_id: vm.id,
-                        command: sched.command.clone().unwrap_or_default(),
-                        timeout_seconds: config.default_task_timeout_seconds as i64,
-                        created_by: format!("schedule:{}", sched.id),
-                        idempotency_key: None,
-                    },
-                )
-                .await
-            };
-            let task = match created {
-                Ok(t) => t,
-                Err(e) => {
-                    tracing::warn!("schedule {} task creation failed: {e}", sched.name);
-                    continue;
-                }
+            let Some(task) = create_scheduled_task(pool, config, &sched, &vm).await else {
+                continue;
             };
             // Record the trigger in the audit log (actor = schedule name, the
             // id lives in detail), exactly like the Python service.
@@ -404,6 +374,122 @@ async fn run_due_schedules(
         bus.publish_hint("tasks");
         if let Err(e) = models::scheduled_command::set_last_run_at(pool, sched.id, now).await {
             tracing::warn!("set_last_run_at failed: {e}");
+        }
+    }
+}
+
+/// Create the queued task for one target VM of a due schedule. Returns `None`
+/// (after a warning) when a custom action is missing/disabled or not allowed
+/// on the VM, or when task creation fails.
+async fn create_scheduled_task(
+    pool: &sqlx::PgPool,
+    config: &Config,
+    sched: &models::scheduled_command::ScheduledCommand,
+    vm: &models::vm::VM,
+) -> Option<models::task::Task> {
+    let created_by = format!("schedule:{}", sched.id);
+    let timeout_seconds = config.default_task_timeout_seconds as i64;
+    let created = if sched.task_kind == "action" {
+        let action_name = sched.action_name.clone().unwrap_or_default();
+        if routes::fleet::tasks::action_spec(&action_name).is_some() {
+            models::task::create_action_task(
+                pool,
+                ActionTaskNew {
+                    vm_id: vm.id,
+                    action_name,
+                    params: sched.params.clone(),
+                    timeout_seconds,
+                    created_by,
+                    idempotency_key: None,
+                },
+            )
+            .await
+        } else {
+            let action = match models::custom_action::get_by_name(pool, &action_name).await {
+                Ok(Some(action)) if action.enabled => action,
+                Ok(Some(_)) => {
+                    tracing::warn!(
+                        "schedule {} skipped for VM {}: custom action {} is disabled",
+                        sched.name,
+                        vm.id,
+                        action_name
+                    );
+                    return None;
+                }
+                Ok(None) => {
+                    tracing::warn!(
+                        "schedule {} skipped for VM {}: custom action {} not found",
+                        sched.name,
+                        vm.id,
+                        action_name
+                    );
+                    return None;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "schedule {} skipped for VM {}: custom action lookup failed: {e}",
+                        sched.name,
+                        vm.id
+                    );
+                    return None;
+                }
+            };
+            match models::custom_action::vm_allowed(pool, action.id, vm.id).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::warn!(
+                        "schedule {} skipped for VM {}: custom action {} tags not allowed",
+                        sched.name,
+                        vm.id,
+                        action_name
+                    );
+                    return None;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "schedule {} skipped for VM {}: custom action tag check failed: {e}",
+                        sched.name,
+                        vm.id
+                    );
+                    return None;
+                }
+            }
+            let payload = models::task::custom_action_payload(
+                &action.name,
+                &action.commands,
+                timeout_seconds,
+            );
+            models::task::insert_idempotent(
+                pool,
+                models::task::TaskNew {
+                    vm_id: vm.id,
+                    task_type: models::enums::TaskType::Action,
+                    action_name: Some(action.name.clone()),
+                    payload,
+                    created_by,
+                    idempotency_key: None,
+                },
+            )
+            .await
+        }
+    } else {
+        models::task::create_command_task(
+            pool,
+            CommandTaskNew {
+                vm_id: vm.id,
+                command: sched.command.clone().unwrap_or_default(),
+                timeout_seconds,
+                created_by,
+                idempotency_key: None,
+            },
+        )
+        .await
+    };
+    match created {
+        Ok(task) => Some(task),
+        Err(e) => {
+            tracing::warn!("schedule {} task creation failed: {e}", sched.name);
+            None
         }
     }
 }
@@ -646,5 +732,144 @@ mod tests {
         ] {
             assert!(schedule_allowed_on(&builtin, &vm_with(mode)), "{mode:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn due_schedule_runs_enabled_custom_action_with_commands() {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let _guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = crate::db::connect(&url, 4).await.expect("connect");
+        sqlx::query("DROP SCHEMA public CASCADE")
+            .execute(&pool)
+            .await
+            .expect("drop schema");
+        sqlx::query("CREATE SCHEMA public")
+            .execute(&pool)
+            .await
+            .expect("create schema");
+        crate::db::run_migrations(&pool).await.expect("migrations");
+
+        let config = crate::config::Config::default();
+        let events = crate::services::task_events::TaskEvents::new();
+        let bus = crate::routes::fleet::events::EventBus::new_default();
+
+        let tag = models::tag::create_tag(&pool, "prod", "#46d39a")
+            .await
+            .unwrap();
+        let mut vm_new = models::vm::VmNew::new("worker-sched", WorkerArch::Amd64);
+        vm_new.state = VMState::Active;
+        vm_new.exec_mode = ExecMode::Custom;
+        let vm = models::vm::create(&pool, vm_new).await.unwrap();
+        models::tag::set_vm_tags(&pool, vm.id, &[tag.id])
+            .await
+            .unwrap();
+        let action = models::custom_action::create(
+            &pool,
+            models::custom_action::CustomActionNew {
+                name: "restart-nginx".into(),
+                description: String::new(),
+                commands: vec![vec!["systemctl".into(), "restart".into(), "nginx".into()]],
+                created_by: Some("admin".into()),
+                tag_ids: vec![tag.id],
+            },
+        )
+        .await
+        .unwrap();
+        let sched = models::scheduled_command::create(
+            &pool,
+            models::scheduled_command::ScheduledCommandNew {
+                name: "nightly".into(),
+                enabled: true,
+                target_kind: "vm".into(),
+                target_vm_id: Some(vm.id),
+                target_tag_id: None,
+                task_kind: "action".into(),
+                action_name: Some(action.name.clone()),
+                params: json!({}),
+                command: None,
+                cron_expression: "0 3 * * *".into(),
+                created_by: None,
+            },
+        )
+        .await
+        .unwrap();
+        let old = Utc::now() - chrono::Duration::days(2);
+        models::scheduled_command::set_last_run_at(&pool, sched.id, old)
+            .await
+            .unwrap();
+
+        run_due_schedules(&pool, &config, &events, &bus).await;
+
+        let rows: Vec<(Uuid, serde_json::Value)> = sqlx::query_as("SELECT id, payload FROM tasks")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "one task created for the due schedule");
+        let (task_id, payload) = &rows[0];
+        assert_eq!(payload["action"], action.name);
+        assert_eq!(
+            payload["commands"], action.commands,
+            "custom action task must carry its fixed argv commands"
+        );
+        assert_eq!(payload["timeout"], config.default_task_timeout_seconds);
+
+        let claimed = models::task::claim_next_task(&pool, vm.id).await.unwrap();
+        assert!(
+            claimed.cancelled.is_empty(),
+            "claim must not cancel the scheduled custom action: {:?}",
+            claimed.cancelled
+        );
+        let handed = claimed.task.expect("scheduled task handed to the worker");
+        assert_eq!(handed.id, *task_id);
+        assert_eq!(handed.status, models::enums::TaskStatus::Dispatched);
+
+        // Disabled action: no new task.
+        models::custom_action::update(
+            &pool,
+            action.id,
+            models::custom_action::CustomActionPatch {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        models::scheduled_command::set_last_run_at(&pool, sched.id, old)
+            .await
+            .unwrap();
+        run_due_schedules(&pool, &config, &events, &bus).await;
+        let count: (i64,) = sqlx::query_as("SELECT count(*) FROM tasks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count.0, 1, "disabled custom action must not create a task");
+
+        // Removed tag: no new task.
+        models::custom_action::update(
+            &pool,
+            action.id,
+            models::custom_action::CustomActionPatch {
+                enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        models::tag::set_vm_tags(&pool, vm.id, &[]).await.unwrap();
+        models::scheduled_command::set_last_run_at(&pool, sched.id, old)
+            .await
+            .unwrap();
+        run_due_schedules(&pool, &config, &events, &bus).await;
+        let count: (i64,) = sqlx::query_as("SELECT count(*) FROM tasks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            count.0, 1,
+            "custom action with a removed tag must not create a task"
+        );
     }
 }

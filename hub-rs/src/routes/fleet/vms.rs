@@ -457,17 +457,28 @@ async fn revoke_vm(
     }
 
     // Proceed with revocation regardless of the uninstall outcome.
-    let vm = vm::revoke(&state.pool, vm.id)
+    let outcome = vm::revoke(&state.pool, vm.id)
         .await
         .map_err(db_err)?
         .ok_or_else(|| ApiError::not_found("VM not found"))?;
+    for task_id in &outcome.cancelled_task_ids {
+        state.events.notify(&task_id.to_string());
+    }
+    if !outcome.cancelled_task_ids.is_empty() {
+        state.bus.publish_hint("tasks");
+    }
+    let vm = outcome.vm;
 
     let mut new = entry(principal.actor_type, &principal.actor_id, "revoke");
     new.vm_id = Some(vm.id);
-    new.detail = match &uninstall_result {
+    let mut detail = match &uninstall_result {
         Some(result) => serde_json::json!({ "uninstall_result": result }),
         None => serde_json::json!({}),
     };
+    if !outcome.cancelled_task_ids.is_empty() {
+        detail["cancelled_tasks"] = serde_json::json!(outcome.cancelled_task_ids.len());
+    }
+    new.detail = detail;
     new.source_ip = ip;
     record(&state.pool, new).await.map_err(db_err)?;
     Ok(Json(VMOut::from_row(&vm)))
@@ -665,5 +676,157 @@ mod tests {
         assert_eq!(result, "timeout");
         let none = wait_uninstall_result(|| async { None }, 3, Duration::ZERO).await;
         assert_eq!(none, "timeout", "a vanished task is also a timeout");
+    }
+
+    #[tokio::test]
+    async fn revoke_route_wakes_pending_task_waiters_and_publishes_tasks_hint() {
+        use crate::routes::fleet::testing::body_json;
+        use tower::ServiceExt;
+
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let _guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = crate::db::connect(&url, 8).await.expect("connect");
+        sqlx::query("DROP SCHEMA public CASCADE")
+            .execute(&pool)
+            .await
+            .expect("drop schema");
+        sqlx::query("CREATE SCHEMA public")
+            .execute(&pool)
+            .await
+            .expect("create schema");
+        crate::db::run_migrations(&pool).await.expect("migrations");
+
+        let state = FleetState::new(pool.clone(), crate::config::Config::default());
+        let app = crate::routes::fleet::router(state.clone());
+        let admin = crate::models::user::create(
+            &pool,
+            crate::models::user::UserNew {
+                username: "admin".into(),
+                password_hash: Some("h".into()),
+                role: crate::models::UserRole::Admin,
+                is_active: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let token = state
+            .security
+            .jwt()
+            .create_access_token(
+                &admin.id.to_string(),
+                admin.role.as_str(),
+                60,
+                admin.session_epoch,
+            )
+            .unwrap();
+
+        let new_vm = |name: &str| {
+            let mut new = crate::models::vm::VmNew::new(name, WorkerArch::Amd64);
+            new.state = VMState::Active;
+            new
+        };
+        let vm = crate::models::vm::create(&pool, new_vm("vm-revoke-wake"))
+            .await
+            .unwrap();
+        let task = task::create_action_task(
+            &pool,
+            crate::models::task::ActionTaskNew {
+                vm_id: vm.id,
+                action_name: "status".into(),
+                params: json!({}),
+                timeout_seconds: 60,
+                created_by: "system".into(),
+                idempotency_key: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut rx = state.bus.subscribe();
+
+        let wait_request = axum::http::Request::builder()
+            .method("GET")
+            .uri(format!("/api/tasks/{}/wait?timeout=60", task.id))
+            .header("authorization", format!("Bearer {token}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let waiter = tokio::spawn({
+            let app = app.clone();
+            async move { app.oneshot(wait_request).await.unwrap() }
+        });
+        for _ in 0..200 {
+            if state.events.waiter_counts().0 > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            state.events.waiter_counts().0 > 0,
+            "waiter subscribed before the revoke"
+        );
+
+        let started = std::time::Instant::now();
+        let revoke_request = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/api/vms/{}/revoke", vm.id))
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(revoke_request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let wait_response = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("revoke route must wake the pending-task waiter promptly")
+            .unwrap();
+        assert_eq!(wait_response.status(), StatusCode::OK);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "waiter must be woken well before its 60s timeout"
+        );
+        let body = body_json(wait_response).await;
+        assert_eq!(body["status"], "cancelled");
+
+        let hint = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("tasks hint published by the revoke route")
+            .unwrap();
+        assert_eq!(hint, json!({"type": "tasks"}));
+
+        let (detail,): (serde_json::Value,) = sqlx::query_as(
+            "SELECT detail FROM audit_log WHERE event_type = 'revoke' ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(detail["cancelled_tasks"], 1);
+
+        // A revocation with no pending tasks omits the count.
+        let empty_vm = crate::models::vm::create(&pool, new_vm("vm-revoke-empty"))
+            .await
+            .unwrap();
+        let revoke_empty = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/api/vms/{}/revoke", empty_vm.id))
+            .header("authorization", format!("Bearer {token}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(revoke_empty).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let (detail,): (serde_json::Value,) = sqlx::query_as(
+            "SELECT detail FROM audit_log WHERE event_type = 'revoke' ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(
+            detail.get("cancelled_tasks").is_none(),
+            "no count when nothing was cancelled: {detail}"
+        );
     }
 }
