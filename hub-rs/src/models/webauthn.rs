@@ -285,7 +285,8 @@ pub async fn delete_credential_guarded(
               AND (lu.password_hash IS NOT NULL OR lu.totp_enabled OR g.others > 0) \
             RETURNING c.id \
          ) \
-         UPDATE users SET session_epoch = session_epoch + 1, updated_at = $3 \
+         UPDATE users SET session_epoch = session_epoch + 1, \
+         credential_epoch = credential_epoch + 1, updated_at = $3 \
          WHERE id = $2 AND EXISTS (SELECT 1 FROM deleted)",
     )
     .bind(id)
@@ -306,13 +307,23 @@ pub async fn count_credentials(pool: &PgPool, user_id: Uuid) -> Result<i64, DbEr
     Ok(n)
 }
 
-/// Remove all of a user's passkeys (admin MFA reset).
+/// Remove all of a user's passkeys (admin MFA reset). Bumps the user's
+/// `credential_epoch` in the same statement when a passkey was removed.
 pub async fn delete_credentials_for_user(pool: &PgPool, user_id: Uuid) -> Result<u64, DbError> {
-    let res = sqlx::query("DELETE FROM webauthn_credentials WHERE user_id = $1")
-        .bind(user_id)
-        .execute(pool)
-        .await?;
-    Ok(res.rows_affected())
+    let (n,): (i64,) = sqlx::query_as(
+        "WITH deleted AS ( \
+             DELETE FROM webauthn_credentials WHERE user_id = $1 RETURNING id \
+         ), bumped AS ( \
+             UPDATE users SET credential_epoch = credential_epoch + 1, updated_at = $2 \
+             WHERE id = $1 AND EXISTS (SELECT 1 FROM deleted) \
+         ) \
+         SELECT count(*) FROM deleted",
+    )
+    .bind(user_id)
+    .bind(Utc::now())
+    .fetch_one(pool)
+    .await?;
+    Ok(n as u64)
 }
 
 // --- backup codes ---------------------------------------------------------
@@ -456,6 +467,14 @@ mod live_tests {
             .session_epoch
     }
 
+    async fn credential_epoch(pool: &PgPool, user_id: Uuid) -> i64 {
+        crate::models::user::get_by_id(pool, user_id)
+            .await
+            .unwrap()
+            .expect("user")
+            .credential_epoch
+    }
+
     #[tokio::test]
     async fn guarded_delete_bumps_the_session_epoch_only_on_success() {
         let Some((pool, _guard)) = fresh_pool().await else {
@@ -471,6 +490,7 @@ mod live_tests {
             .await
             .unwrap());
         assert_eq!(session_epoch(&pool, with_password.id).await, 1);
+        assert_eq!(credential_epoch(&pool, with_password.id).await, 1);
 
         // Refused by the guard: the epoch is untouched.
         let bare = make_user(&pool, "bare-epoch", None).await;
@@ -579,6 +599,11 @@ mod live_tests {
             session_epoch(&pool, user.id).await,
             1,
             "only the successful delete bumps the epoch, exactly once"
+        );
+        assert_eq!(
+            credential_epoch(&pool, user.id).await,
+            1,
+            "only the successful delete bumps the credential epoch, exactly once"
         );
     }
 }

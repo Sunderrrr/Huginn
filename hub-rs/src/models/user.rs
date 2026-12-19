@@ -12,7 +12,8 @@ use super::enums::UserRole;
 
 const COLUMNS: &str = "id, username, email, password_hash, oidc_subject, ldap_dn, role, \
                       is_active, last_login_at, created_at, updated_at, totp_secret_enc, \
-                      totp_enabled, totp_confirmed_at, totp_last_step, session_epoch";
+                      totp_enabled, totp_confirmed_at, totp_last_step, session_epoch, \
+                      credential_epoch";
 
 /// Dashboard / API user account.
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
@@ -48,6 +49,9 @@ pub struct User {
     /// this value, so bumping the counter invalidates every token issued
     /// before the bump (password change, MFA reset, logout).
     pub session_epoch: i64,
+    /// Credential generation checked by MCP tokens: password rotation,
+    /// MFA reset, passkey removal and deactivation bump it, logout does not.
+    pub credential_epoch: i64,
 }
 
 impl User {
@@ -172,6 +176,8 @@ pub async fn update(pool: &PgPool, id: Uuid, patch: UserPatch) -> Result<Option<
          email = COALESCE($2, email), \
          role = COALESCE($3, role), \
          is_active = COALESCE($4, is_active), \
+         credential_epoch = credential_epoch + \
+             CASE WHEN $4 = false AND is_active THEN 1 ELSE 0 END, \
          updated_at = $5 \
          WHERE id = $1 RETURNING {COLUMNS}"
     ))
@@ -195,7 +201,8 @@ pub async fn update_password(
     // tokens issued with the old password die with it (audit finding F-08).
     let row = sqlx::query_as::<_, User>(&format!(
         "UPDATE users SET password_hash = $2, session_epoch = session_epoch + 1, \
-         updated_at = $3 WHERE id = $1 RETURNING {COLUMNS}"
+         credential_epoch = credential_epoch + 1, updated_at = $3 \
+         WHERE id = $1 RETURNING {COLUMNS}"
     ))
     .bind(id)
     .bind(password_hash)
@@ -289,7 +296,8 @@ pub async fn disable_mfa(pool: &PgPool, id: Uuid) -> Result<Option<User>, DbErro
     // bump invalidates every token issued before this call.
     let row = sqlx::query_as::<_, User>(&format!(
         "UPDATE users SET totp_secret_enc = NULL, totp_enabled = false, totp_confirmed_at = NULL, \
-         totp_last_step = NULL, session_epoch = session_epoch + 1, updated_at = $2 \
+         totp_last_step = NULL, session_epoch = session_epoch + 1, \
+         credential_epoch = credential_epoch + 1, updated_at = $2 \
          WHERE id = $1 RETURNING {COLUMNS}"
     ))
     .bind(id)
@@ -385,6 +393,7 @@ mod tests {
             role: UserRole::Admin,
             is_active: true,
             session_epoch: 0,
+            credential_epoch: 0,
             last_login_at: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
@@ -415,6 +424,7 @@ mod tests {
             role: UserRole::Operator,
             is_active: true,
             session_epoch: 0,
+            credential_epoch: 0,
             last_login_at: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),

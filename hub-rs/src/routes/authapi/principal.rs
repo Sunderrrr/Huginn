@@ -2,7 +2,7 @@
 //! the [`Principal`] type and its RBAC checks, bearer/challenge/MCP token
 //! resolution, and the request-authentication extractors.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 
 use axum::http::HeaderMap;
 use uuid::Uuid;
@@ -119,7 +119,14 @@ pub async fn get_principal(
         return match obo {
             Some(obo) => {
                 let ip = client_ip(headers, &state.config, peer);
-                let user = resolve_mcp_token(state, obo, ip.as_deref()).await?;
+                let user = crate::services::mcp_tokens::resolve(
+                    &state.pool,
+                    &state.security,
+                    obo,
+                    ip.as_deref(),
+                )
+                .await
+                .map_err(db_err)?;
                 match user {
                     Some(user) => Ok(Principal::agent(Some(user))),
                     None => Err(ApiError::unauthorized("invalid MCP token")),
@@ -275,100 +282,12 @@ pub(crate) async fn enrolling_actor(
     Ok((user, is_setup))
 }
 
-// ---------------------------------------------------------------------------
-// MCP token resolution (app/services/mcp_tokens.py)
-// ---------------------------------------------------------------------------
-
-/// Map a presented MCP token to its active owner, or `None`. Deterministic
-/// keyed HMAC means a single indexed lookup; enforces the token's optional IP
-/// allow-list against `client_ip`; bumps `last_used_at`.
-async fn resolve_mcp_token(
-    state: &AuthState,
-    presented: &str,
-    client_ip: Option<&str>,
-) -> Result<Option<User>, ApiError> {
-    if presented.is_empty() {
-        return Ok(None);
-    }
-    let token_hash = state.security.hash_secret(presented);
-    let token = crate::models::mcp_token::get_active_by_token_hash(&state.pool, &token_hash)
-        .await
-        .map_err(db_err)?;
-    let Some(token) = token else {
-        return Ok(None);
-    };
-    if !ip_allowed(client_ip, token.allowed_ip.as_deref()) {
-        tracing::warn!(
-            "MCP token {} rejected: client ip {:?} not in allow-list {:?}",
-            token.id,
-            client_ip,
-            token.allowed_ip
-        );
-        return Ok(None);
-    }
-    let user = crate::models::user::get_by_id(&state.pool, token.user_id)
-        .await
-        .map_err(db_err)?;
-    let Some(user) = user.filter(|u| u.is_active) else {
-        return Ok(None);
-    };
-    crate::models::mcp_token::touch_last_used(&state.pool, token.id, chrono::Utc::now())
-        .await
-        .map_err(db_err)?;
-    Ok(Some(user))
-}
-
-/// True if `client_ip` is permitted by the token's `allowed` rule. No rule
-/// (`None`) → always allowed. A rule with no/invalid client IP → denied
-/// (`mcp_tokens.ip_allowed`).
-fn ip_allowed(client_ip: Option<&str>, allowed: Option<&str>) -> bool {
-    let Some(allowed) = allowed else {
-        return true;
-    };
-    let Some(client_ip) = client_ip else {
-        return false;
-    };
-    match (client_ip.parse::<IpAddr>(), parse_network(allowed)) {
-        (Ok(ip), Some((network, prefix))) => ip_in_network(ip, network, prefix),
-        _ => false,
-    }
-}
-
-/// Parse "1.2.3.4[/32]" / "::1[/128]" into the base address and prefix length.
-/// A malformed or out-of-range rule (Python raises `ValueError`) yields `None`.
-fn parse_network(value: &str) -> Option<(IpAddr, u32)> {
-    let (addr, prefix) = match value.split_once('/') {
-        Some((addr, prefix)) => (addr, Some(prefix.parse::<u32>().ok()?)),
-        None => (value, None),
-    };
-    let ip: IpAddr = addr.parse().ok()?;
-    let max = if ip.is_ipv4() { 32 } else { 128 };
-    match prefix {
-        None => Some((ip, max)),
-        Some(prefix) if prefix <= max => Some((ip, prefix)),
-        Some(_) => None,
-    }
-}
-
-fn ip_in_network(ip: IpAddr, network: IpAddr, prefix: u32) -> bool {
-    match (ip, network) {
-        (IpAddr::V4(a), IpAddr::V4(b)) => {
-            let (a, b) = (u32::from(a), u32::from(b));
-            prefix == 0 || (a ^ b) >> (32 - prefix) == 0
-        }
-        (IpAddr::V6(a), IpAddr::V6(b)) => {
-            let (a, b) = (u128::from(a), u128::from(b));
-            prefix == 0 || (a ^ b) >> (128 - prefix) == 0
-        }
-        _ => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::routes::authapi::support;
     use crate::security::jwt::MFA_SCOPE;
+    use crate::services::mcp_tokens::ip_allowed;
     use serde_json::json;
 
     // ---- Principal / RBAC (mirrors core/principal.py) ----------------------

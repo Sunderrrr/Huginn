@@ -370,7 +370,7 @@ export function useSetUserVms() {
 export function useCreateMcpToken() {
   const invalidate = useInvalidate(["mcp-tokens"]);
   return useMutation({
-    mutationFn: (vars: { name: string; allowed_ip?: string | null }) =>
+    mutationFn: (vars: { name: string; allowed_ip?: string | null; expires_in_days?: number }) =>
       api.post<McpTokenCreated>("/api/mcp/tokens", vars),
     onSuccess: invalidate,
   });
