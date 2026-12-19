@@ -379,6 +379,43 @@ pub fn save(path: &Path, state: &State) -> Result<(), Error> {
     Ok(())
 }
 
+/// Locks the sibling `worker.json.lock` (separate because `save` replaces
+/// `worker.json` by rename), loads the state, runs `f`, and saves it when `f`
+/// asks to persist. With `wait` false, returns `Ok(None)` without running `f`
+/// when another process holds the lock.
+pub fn with_state_lock<T>(
+    path: &Path,
+    wait: bool,
+    f: impl FnOnce(&mut State) -> Result<(T, bool), Error>,
+) -> Result<Option<T>, Error> {
+    let mut lock_name = path.as_os_str().to_os_string();
+    lock_name.push(".lock");
+    let lock_path = PathBuf::from(lock_name);
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let lock_file = options.open(&lock_path)?;
+    if wait {
+        lock_file.lock()?;
+    } else {
+        match lock_file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => return Err(Error::Io(e)),
+        }
+    }
+    let mut state = load(path)?;
+    let (out, persist) = f(&mut state)?;
+    if persist {
+        save(path, &state)?;
+    }
+    let _ = lock_file.unlock();
+    Ok(Some(out))
+}
+
 #[cfg(test)]
 pub(crate) mod testutil {
     use std::path::PathBuf;
