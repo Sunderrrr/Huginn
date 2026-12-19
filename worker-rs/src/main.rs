@@ -7,6 +7,7 @@
 //!                     Windows service (Windows)
 //!     healthcheck     exit 0 if this binary is runnable (used by self-update)
 //!     version         print the build version
+//!     set-max-exec-mode set the local execution-mode ceiling in worker.json
 //!
 //! Rust port of the Go worker; identical CLI, wire protocol, and state file
 //! on Linux and Windows.
@@ -22,14 +23,13 @@ mod system_info;
 mod update;
 mod whitelist;
 
-use config::State;
+use config::{ExecMode, State};
 use hubclient::{Client, EnrollRequest, Options};
 use std::io::Write;
 use std::sync::Arc;
 use tokio::sync::watch;
 
-const USAGE: &str =
-    "usage: huginn-worker <enroll|run|install-service|healthcheck|version> [--state-dir DIR]";
+const USAGE: &str = "usage: huginn-worker <enroll|run|install-service|healthcheck|version|set-max-exec-mode> [--state-dir DIR]\n       huginn-worker enroll [--max-exec-mode whitelist|custom|unrestricted] [--state-dir DIR]\n       huginn-worker set-max-exec-mode <whitelist|custom|unrestricted> [--state-dir DIR]";
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -45,9 +45,10 @@ fn main() {
         .expect("tokio runtime");
 
     let code = match args[1].as_str() {
-        "enroll" => runtime.block_on(cmd_enroll(&state_dir)),
+        "enroll" => runtime.block_on(cmd_enroll(&state_dir, &rest)),
         "run" => runtime.block_on(cmd_run(&state_dir)),
         "install-service" => runtime.block_on(cmd_install_service(&state_dir, &rest)),
+        "set-max-exec-mode" => cmd_set_max_exec_mode(&state_dir, &rest),
         "healthcheck" => {
             println!("huginn-worker {} ok", config::VERSION);
             0
@@ -122,7 +123,59 @@ fn goarch() -> &'static str {
     }
 }
 
-async fn cmd_enroll(state_dir: &str) -> i32 {
+fn parse_exec_mode(raw: &str) -> Result<ExecMode, String> {
+    ExecMode::parse(raw).ok_or_else(|| {
+        format!("invalid exec mode '{raw}' (expected whitelist, custom or unrestricted)")
+    })
+}
+
+fn parse_enroll_max_exec_mode(args: &[String]) -> Result<Option<ExecMode>, String> {
+    let mut out = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--max-exec-mode" {
+            if i + 1 >= args.len() {
+                return Err("--max-exec-mode requires a value".to_string());
+            }
+            out = Some(parse_exec_mode(&args[i + 1])?);
+            i += 2;
+        } else {
+            return Err(format!("unexpected argument: {}", args[i]));
+        }
+    }
+    Ok(out)
+}
+
+fn existing_max_exec_mode(state_dir: &str) -> Option<ExecMode> {
+    let path = config::state_path(state_dir);
+    match config::load(&path) {
+        Ok(state) => state.max_exec_mode,
+        Err(_) if !path.exists() => None,
+        Err(e) => {
+            eprintln!(
+                "huginn-worker: warning: could not read existing max_exec_mode from {}: {e}",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
+fn resolve_enroll_max_exec_mode(args: &[String], state_dir: &str) -> Result<ExecMode, String> {
+    match parse_enroll_max_exec_mode(args)? {
+        Some(mode) => Ok(mode),
+        None => Ok(existing_max_exec_mode(state_dir).unwrap_or(ExecMode::Whitelist)),
+    }
+}
+
+async fn cmd_enroll(state_dir: &str, args: &[String]) -> i32 {
+    let max_exec_mode = match resolve_enroll_max_exec_mode(args, state_dir) {
+        Ok(mode) => mode,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
     let hub_url = std::env::var("HUB_URL").unwrap_or_default();
     let token = std::env::var("TOKEN").unwrap_or_default();
     if hub_url.is_empty() || token.is_empty() {
@@ -182,18 +235,47 @@ async fn cmd_enroll(state_dir: &str) -> i32 {
         worker_secret: resp.worker_secret,
         allow_insecure_transport: allow_insecure,
         ca_cert_path: ca_cert_path.clone(),
+        max_exec_mode: Some(max_exec_mode),
         ..Default::default()
     };
     if let Err(e) = config::save(&config::state_path(state_dir), &state) {
         eprintln!("error: {e}");
         return 1;
     }
-    println!("enrolled as {} (state: {})", resp.worker_id, resp.state);
+    println!(
+        "enrolled as {} (state: {}, max_exec_mode: {})",
+        resp.worker_id, resp.state, max_exec_mode
+    );
     // The hub decides the state (an auto-approving enrollment token comes
     // back ACTIVE). Telling the operator to approve a node that is already
     // active is misleading, so the instruction follows the real state.
     println!("{}", enrollment_state_message(&resp.state));
     0
+}
+
+fn set_max_exec_mode(state_dir: &str, args: &[String]) -> Result<ExecMode, String> {
+    if args.len() != 1 {
+        return Err("usage: huginn-worker set-max-exec-mode <whitelist|custom|unrestricted> [--state-dir DIR]".to_string());
+    }
+    let mode = parse_exec_mode(&args[0])?;
+    let path = config::state_path(state_dir);
+    let mut state = config::load(&path).map_err(|e| e.to_string())?;
+    state.max_exec_mode = Some(mode);
+    config::save(&path, &state).map_err(|e| e.to_string())?;
+    Ok(mode)
+}
+
+fn cmd_set_max_exec_mode(state_dir: &str, args: &[String]) -> i32 {
+    match set_max_exec_mode(state_dir, args) {
+        Ok(mode) => {
+            println!("max_exec_mode set to {mode}; restart the huginn-worker service to apply it");
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
 }
 
 /// What to tell the operator after an enrollment, based on the state the hub
@@ -375,6 +457,155 @@ mod tests {
         let mut dir2 = String::new();
         let rest2 = parse_state_dir(&["--state-dir".to_string()], &mut dir2);
         assert_eq!(rest2, vec!["--state-dir".to_string()]);
+    }
+
+    #[test]
+    fn resolve_enroll_max_exec_mode_defaults_and_preserves_existing() {
+        let dir = config::testutil::temp_dir("enroll-resolve");
+        let state_dir = dir.to_str().unwrap();
+        assert_eq!(
+            resolve_enroll_max_exec_mode(&[], state_dir),
+            Ok(ExecMode::Whitelist)
+        );
+
+        let path = config::state_path(state_dir);
+        config::save(
+            &path,
+            &State {
+                hub_url: "https://hub.example.com".into(),
+                worker_id: "w1".into(),
+                worker_secret: "s1".into(),
+                max_exec_mode: Some(ExecMode::Custom),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_enroll_max_exec_mode(&[], state_dir),
+            Ok(ExecMode::Custom)
+        );
+        assert_eq!(
+            resolve_enroll_max_exec_mode(
+                &["--max-exec-mode".into(), "unrestricted".into()],
+                state_dir
+            ),
+            Ok(ExecMode::Unrestricted)
+        );
+        assert!(resolve_enroll_max_exec_mode(
+            &["--max-exec-mode".into(), "bogus".into()],
+            state_dir
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn enroll_writes_cap_and_invalid_option_does_not_contact_hub() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/worker/enroll"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "worker_id": "w1",
+                "worker_secret": "s1",
+                "state": "active"
+            })))
+            .mount(&server)
+            .await;
+        std::env::set_var("HUB_URL", server.uri());
+        std::env::set_var("TOKEN", "tok");
+        std::env::set_var("HUGINN_ALLOW_INSECURE", "1");
+        std::env::remove_var("HUGINN_CA_CERT");
+        std::env::remove_var("HUB_CA_CERT");
+
+        let d1 = config::testutil::temp_dir("enroll-default");
+        let code = cmd_enroll(d1.to_str().unwrap(), &[]).await;
+        assert_eq!(code, 0);
+        let s1 = config::load(&config::state_path(d1.to_str().unwrap())).unwrap();
+        assert_eq!(s1.max_exec_mode, Some(ExecMode::Whitelist));
+
+        let d2 = config::testutil::temp_dir("enroll-option");
+        let code = cmd_enroll(
+            d2.to_str().unwrap(),
+            &["--max-exec-mode".into(), "unrestricted".into()],
+        )
+        .await;
+        assert_eq!(code, 0);
+        let s2 = config::load(&config::state_path(d2.to_str().unwrap())).unwrap();
+        assert_eq!(s2.max_exec_mode, Some(ExecMode::Unrestricted));
+
+        let d3 = config::testutil::temp_dir("enroll-preserve");
+        config::save(
+            &config::state_path(d3.to_str().unwrap()),
+            &State {
+                hub_url: "https://old.invalid".into(),
+                worker_id: "old".into(),
+                worker_secret: "old-secret".into(),
+                max_exec_mode: Some(ExecMode::Custom),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let code = cmd_enroll(d3.to_str().unwrap(), &[]).await;
+        assert_eq!(code, 0);
+        let s3 = config::load(&config::state_path(d3.to_str().unwrap())).unwrap();
+        assert_eq!(s3.max_exec_mode, Some(ExecMode::Custom));
+
+        let requests_before = server.received_requests().await.unwrap().len();
+        let d4 = config::testutil::temp_dir("enroll-invalid");
+        let code = cmd_enroll(
+            d4.to_str().unwrap(),
+            &["--max-exec-mode".into(), "bogus".into()],
+        )
+        .await;
+        assert_eq!(code, 1);
+        assert!(!config::state_path(d4.to_str().unwrap()).exists());
+        let requests_after = server.received_requests().await.unwrap().len();
+        assert_eq!(
+            requests_before, requests_after,
+            "invalid mode must fail before calling the hub"
+        );
+    }
+
+    #[test]
+    fn set_max_exec_mode_changes_only_that_field() {
+        let dir = config::testutil::temp_dir("set-cap");
+        let state_dir = dir.to_str().unwrap();
+        let path = config::state_path(state_dir);
+        let state = State {
+            hub_url: "https://hub.example.com".into(),
+            worker_id: "w1".into(),
+            worker_secret: "s1".into(),
+            allowed_release_domains: Some(vec!["extra.example.com".into()]),
+            binary_path: "/srv/huginn".into(),
+            allow_insecure_transport: true,
+            max_exec_mode: Some(ExecMode::Whitelist),
+            ca_cert_path: Some("/ca.pem".into()),
+        };
+        config::save(&path, &state).unwrap();
+        let before: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            cmd_set_max_exec_mode(state_dir, &["unrestricted".to_string()]),
+            0
+        );
+        let after: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let mut expected = before.clone();
+        expected["max_exec_mode"] = serde_json::json!("unrestricted");
+        assert_eq!(after, expected);
+        let loaded = config::load(&path).unwrap();
+        assert_eq!(
+            loaded.allowed_release_domains,
+            state.allowed_release_domains
+        );
+        assert_eq!(loaded.binary_path, state.binary_path);
+        assert_eq!(loaded.max_exec_mode, Some(ExecMode::Unrestricted));
+
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(cmd_set_max_exec_mode(state_dir, &["bogus".to_string()]), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 
     #[cfg(unix)]

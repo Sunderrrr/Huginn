@@ -4,7 +4,7 @@
 //! and reports results. Pulling over an outbound connection keeps workers
 //! usable behind NAT. Mirrors Go `internal/agent`.
 
-use crate::config::{self, State};
+use crate::config::{self, ExecMode, State};
 use crate::exec::{ExecResult, Runner};
 use crate::hubclient::{Client, HeartbeatRequest, Task, TaskResult};
 use crate::update::{Hook, Spec, Updater};
@@ -24,6 +24,15 @@ const MAX_ACTION_ATTEMPTS: usize = 3;
 /// not hammer the hub.
 const MAX_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(30);
 
+#[derive(Debug, Default)]
+struct LocalCap {
+    /// Ceiling fixed from the state file or adopted from the first known
+    /// heartbeat mode. None means not fixed yet (applied mode is whitelist).
+    mode: Option<ExecMode>,
+    /// True while an adopted ceiling still has to be written to worker.json.
+    needs_persist: bool,
+}
+
 pub struct Agent {
     pub client: Option<Arc<Client>>,
     pub runner: Arc<dyn Runner>,
@@ -42,10 +51,11 @@ pub struct Agent {
     /// attempt, capped at 8s).
     pub retry_backoff_base: Duration,
     shutdown: watch::Receiver<()>,
-    /// The VM's exec mode as last reported by the hub heartbeat. The worker
-    /// refuses free-command tasks unless this is "unrestricted" — a local
-    /// defense-in-depth gate so the hub alone cannot enable arbitrary shell.
-    exec_mode: Mutex<String>,
+    /// Local execution ceiling: min(local cap, hub mode) is applied.
+    local_cap: Mutex<LocalCap>,
+    /// The VM's exec mode as last reported by the hub heartbeat (unknown or
+    /// empty counts as whitelist).
+    received_mode: Mutex<ExecMode>,
 }
 
 impl Agent {
@@ -55,6 +65,10 @@ impl Agent {
         state_dir: &str,
         shutdown: watch::Receiver<()>,
     ) -> Self {
+        let local_cap = LocalCap {
+            mode: state.max_exec_mode,
+            needs_persist: false,
+        };
         Self {
             client: Some(client),
             runner: Arc::new(crate::exec::CommandRunner),
@@ -65,7 +79,8 @@ impl Agent {
             long_poll_seconds: 25,
             retry_backoff_base: Duration::from_secs(1),
             shutdown,
-            exec_mode: Mutex::new(String::new()),
+            local_cap: Mutex::new(local_cap),
+            received_mode: Mutex::new(ExecMode::Whitelist),
         }
     }
 
@@ -82,16 +97,46 @@ impl Agent {
             long_poll_seconds: 25,
             retry_backoff_base: Duration::from_millis(1),
             shutdown,
-            exec_mode: Mutex::new(String::new()),
+            local_cap: Mutex::new(LocalCap::default()),
+            received_mode: Mutex::new(ExecMode::Whitelist),
         }
     }
 
+    #[cfg(test)]
     async fn set_exec_mode(&self, mode: String) {
-        *self.exec_mode.lock().await = mode;
+        let mode = ExecMode::parse_or_whitelist(&mode);
+        let mut cap = self.local_cap.lock().await;
+        cap.mode = Some(mode);
+        cap.needs_persist = false;
+        *self.received_mode.lock().await = mode;
     }
 
-    async fn get_exec_mode(&self) -> String {
-        self.exec_mode.lock().await.clone()
+    async fn get_exec_mode(&self) -> ExecMode {
+        let cap = self
+            .local_cap
+            .lock()
+            .await
+            .mode
+            .unwrap_or(ExecMode::Whitelist);
+        let received = *self.received_mode.lock().await;
+        cap.min(received)
+    }
+
+    async fn refusal_message(&self, required: ExecMode, kind: &str, hub_message: &str) -> String {
+        let received = *self.received_mode.lock().await;
+        if received < required {
+            return hub_message.to_string();
+        }
+        let cap = self
+            .local_cap
+            .lock()
+            .await
+            .mode
+            .unwrap_or(ExecMode::Whitelist);
+        format!(
+            "worker refused {kind}: local max_exec_mode is {cap}; run as root on the VM: huginn-worker set-max-exec-mode {required} --state-dir {}",
+            self.state_dir
+        )
     }
 
     /// Runs until shutdown is signalled or an update requires a restart (in
@@ -179,7 +224,10 @@ impl Agent {
                 return;
             }
         };
-        self.set_exec_mode(resp.exec_mode.clone()).await;
+        let known_received = ExecMode::parse(&resp.exec_mode);
+        let received = known_received.unwrap_or(ExecMode::Whitelist);
+        self.sync_local_cap(known_received).await;
+        *self.received_mode.lock().await = received;
         // Always re-derive the allowlist from the hub's CURRENT list
         // (built-in defaults + validated additions): an empty response must
         // drop previously-pushed domains, not keep them forever.
@@ -195,6 +243,56 @@ impl Agent {
             }
             let mut state = self.state.lock().await;
             state.allowed_release_domains = Some(merged);
+        }
+    }
+
+    /// Re-reads the state file just before adopting or writing the cap: an
+    /// operator may have changed `max_exec_mode` since startup or since the
+    /// last failed write.
+    async fn sync_local_cap(&self, known_received: Option<ExecMode>) {
+        let path = config::state_path(self.state_dir.as_str());
+        let mut state = match config::load(&path) {
+            Ok(state) => state,
+            Err(e) => {
+                eprintln!(
+                    "huginn-worker: warning: could not read max_exec_mode from state file: {e}"
+                );
+                return;
+            }
+        };
+        if let Some(file_cap) = state.max_exec_mode {
+            let mut cap = self.local_cap.lock().await;
+            cap.mode = Some(file_cap);
+            cap.needs_persist = false;
+            return;
+        }
+        let cap_to_persist = {
+            let mut cap = self.local_cap.lock().await;
+            if cap.mode.is_none() {
+                if let Some(mode) = known_received {
+                    cap.mode = Some(mode);
+                    cap.needs_persist = true;
+                }
+            }
+            if cap.needs_persist {
+                cap.mode
+            } else {
+                None
+            }
+        };
+        let Some(mode) = cap_to_persist else {
+            return;
+        };
+        state.max_exec_mode = Some(mode);
+        match config::save(&path, &state) {
+            Ok(()) => {
+                self.local_cap.lock().await.needs_persist = false;
+            }
+            Err(e) => {
+                eprintln!(
+                    "huginn-worker: warning: could not save max_exec_mode to state file: {e}"
+                );
+            }
         }
     }
 
@@ -315,12 +413,16 @@ impl Agent {
     }
 
     async fn run_command(&self, task: &Task) -> TaskResult {
-        // Local defense in depth: even though the hub gates command tasks on
-        // the VM's unrestricted mode, the worker independently refuses to run
-        // a shell unless it has itself observed unrestricted mode via
-        // heartbeat.
-        if self.get_exec_mode().await != "unrestricted" {
-            return failure("worker refused free command: unrestricted mode not enabled");
+        // Local defense in depth: the applied mode is min(local cap, hub mode).
+        if self.get_exec_mode().await < ExecMode::Unrestricted {
+            let msg = self
+                .refusal_message(
+                    ExecMode::Unrestricted,
+                    "free command",
+                    "worker refused free command: unrestricted mode not enabled",
+                )
+                .await;
+            return failure(&msg);
         }
         let command = as_string(task.payload.get("command"));
         if command.is_empty() {
@@ -346,8 +448,15 @@ impl Agent {
     /// 'unrestricted') exec mode.
     async fn run_custom(&self, task: &Task) -> TaskResult {
         let mode = self.get_exec_mode().await;
-        if mode != "custom" && mode != "unrestricted" {
-            return failure("worker refused custom command: custom mode not enabled");
+        if mode < ExecMode::Custom {
+            let msg = self
+                .refusal_message(
+                    ExecMode::Custom,
+                    "custom command",
+                    "worker refused custom command: custom mode not enabled",
+                )
+                .await;
+            return failure(&msg);
         }
         let commands = match task.payload.get("commands") {
             None => return failure("custom command has no commands"),
@@ -983,6 +1092,476 @@ mod tests {
         let (res, _) = a.dispatch(t).await;
         assert_eq!(res.status, "failed");
         assert!(runner.argv().is_none(), "runner must not be invoked");
+    }
+
+    fn state_with_cap(cap: &str) -> State {
+        serde_json::from_value(serde_json::json!({
+            "hub_url": "http://hub.invalid",
+            "worker_id": "w1",
+            "worker_secret": "s1",
+            "max_exec_mode": cap,
+        }))
+        .expect("state")
+    }
+
+    async fn agent_with_hub_mode(
+        runner: Arc<dyn Runner>,
+        state: State,
+        state_dir: &str,
+        exec_mode: &str,
+    ) -> Agent {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/api/worker/heartbeat"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "target_worker_version": "v1.0.0",
+                    "exec_mode": exec_mode,
+                    "allowed_release_domains": []
+                })),
+            )
+            .mount(&server)
+            .await;
+        let client = Client::new(crate::hubclient::Options {
+            base_url: server.uri(),
+            worker_id: state.worker_id.clone(),
+            worker_secret: state.worker_secret.clone(),
+            allow_insecure: true,
+            ca_cert_path: None,
+        })
+        .expect("client");
+        let (_tx, rx) = watch::channel(());
+        let mut agent = Agent::new(Arc::new(client), state, state_dir, rx);
+        agent.runner = runner;
+        agent.heartbeat().await;
+        agent
+    }
+
+    async fn mount_heartbeat(server: &wiremock::MockServer, exec_mode: &str, domains: &[&str]) {
+        server.reset().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/api/worker/heartbeat"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "target_worker_version": "v1.0.0",
+                    "exec_mode": exec_mode,
+                    "allowed_release_domains": domains,
+                })),
+            )
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn local_whitelist_cap_refuses_command_and_custom_even_when_hub_is_unrestricted() {
+        let dir = config::testutil::temp_dir("cap-whitelist");
+        let state_dir = dir.to_str().unwrap();
+
+        let runner = Arc::new(FakeRunner::new(exec(0)));
+        let a = agent_with_hub_mode(
+            runner.clone(),
+            state_with_cap("whitelist"),
+            state_dir,
+            "unrestricted",
+        )
+        .await;
+        let t = task(
+            "t1",
+            "command",
+            "",
+            serde_json::json!({"command": "echo hi"}),
+        );
+        let res = a.run_command(&t).await;
+        assert_eq!(res.status, "failed");
+        assert!(runner.argv().is_none(), "runner must not be invoked");
+        assert!(
+            res.error.contains("whitelist"),
+            "error must name the cap: {}",
+            res.error
+        );
+        assert!(
+            res.error.contains("set-max-exec-mode"),
+            "error must give the command to raise the cap: {}",
+            res.error
+        );
+
+        let runner = Arc::new(FakeRunner::new(exec(0)));
+        let a = agent_with_hub_mode(
+            runner.clone(),
+            state_with_cap("whitelist"),
+            state_dir,
+            "unrestricted",
+        )
+        .await;
+        let t = custom_task(vec![vec!["systemctl", "restart", "nginx"]]);
+        let res = a.run_action(&t).await;
+        assert_eq!(res.status, "failed");
+        assert!(runner.argv().is_none(), "runner must not be invoked");
+        assert!(
+            res.error.contains("whitelist"),
+            "error must name the cap: {}",
+            res.error
+        );
+        assert!(
+            res.error.contains("set-max-exec-mode"),
+            "error must give the command to raise the cap: {}",
+            res.error
+        );
+    }
+
+    #[tokio::test]
+    async fn local_custom_cap_allows_custom_but_refuses_free_command() {
+        let dir = config::testutil::temp_dir("cap-custom");
+        let state_dir = dir.to_str().unwrap();
+
+        let runner = Arc::new(FakeRunner::new(exec(0)));
+        let a = agent_with_hub_mode(
+            runner.clone(),
+            state_with_cap("custom"),
+            state_dir,
+            "unrestricted",
+        )
+        .await;
+        let res = a
+            .run_action(&custom_task(vec![vec!["systemctl", "restart", "nginx"]]))
+            .await;
+        assert_eq!(res.status, "succeeded");
+        assert!(runner.argv().is_some(), "custom command should run");
+
+        let runner = Arc::new(FakeRunner::new(exec(0)));
+        let a = agent_with_hub_mode(
+            runner.clone(),
+            state_with_cap("custom"),
+            state_dir,
+            "unrestricted",
+        )
+        .await;
+        let t = task(
+            "t1",
+            "command",
+            "",
+            serde_json::json!({"command": "echo hi"}),
+        );
+        let res = a.run_command(&t).await;
+        assert_eq!(res.status, "failed");
+        assert!(runner.argv().is_none(), "runner must not be invoked");
+        assert!(res.error.contains("custom"), "{}", res.error);
+        assert!(res.error.contains("set-max-exec-mode"), "{}", res.error);
+    }
+
+    #[tokio::test]
+    async fn hub_whitelist_refuses_everything_even_with_unrestricted_cap() {
+        let dir = config::testutil::temp_dir("cap-unrestricted");
+        let state_dir = dir.to_str().unwrap();
+
+        let runner = Arc::new(FakeRunner::new(exec(0)));
+        let a = agent_with_hub_mode(
+            runner.clone(),
+            state_with_cap("unrestricted"),
+            state_dir,
+            "whitelist",
+        )
+        .await;
+        let t = task(
+            "t1",
+            "command",
+            "",
+            serde_json::json!({"command": "echo hi"}),
+        );
+        let res = a.run_command(&t).await;
+        assert_eq!(res.status, "failed");
+        assert!(runner.argv().is_none(), "runner must not be invoked");
+        assert_eq!(
+            res.error,
+            "worker refused free command: unrestricted mode not enabled"
+        );
+
+        let runner = Arc::new(FakeRunner::new(exec(0)));
+        let a = agent_with_hub_mode(
+            runner.clone(),
+            state_with_cap("unrestricted"),
+            state_dir,
+            "whitelist",
+        )
+        .await;
+        let res = a
+            .run_action(&custom_task(vec![vec!["systemctl", "restart", "nginx"]]))
+            .await;
+        assert_eq!(res.status, "failed");
+        assert!(runner.argv().is_none(), "runner must not be invoked");
+        assert_eq!(
+            res.error,
+            "worker refused custom command: custom mode not enabled"
+        );
+    }
+
+    #[tokio::test]
+    async fn existing_worker_without_cap_adopts_first_known_mode_once() {
+        let dir = config::testutil::temp_dir("adopt-cap");
+        let state_dir = dir.to_str().unwrap().to_string();
+        let path = config::state_path(&state_dir);
+        let initial = State {
+            hub_url: "http://hub.invalid".into(),
+            worker_id: "w1".into(),
+            worker_secret: "s1".into(),
+            binary_path: "/srv/huginn".into(),
+            allow_insecure_transport: true,
+            ca_cert_path: Some("/etc/huginn/ca.pem".into()),
+            ..Default::default()
+        };
+        config::save(&path, &initial).expect("save initial");
+        let before: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(before.get("max_exec_mode").is_none());
+
+        let server = wiremock::MockServer::start().await;
+        mount_heartbeat(&server, "custom", &["extra.example.com"]).await;
+        let client = Client::new(crate::hubclient::Options {
+            base_url: server.uri(),
+            worker_id: "w1".into(),
+            worker_secret: "s1".into(),
+            allow_insecure: true,
+            ca_cert_path: None,
+        })
+        .expect("client");
+        let (_tx, rx) = watch::channel(());
+        let a = Agent::new(Arc::new(client), initial, &state_dir, rx);
+        assert_eq!(
+            a.get_exec_mode().await,
+            ExecMode::Whitelist,
+            "an unfixed cap applies whitelist"
+        );
+
+        a.heartbeat().await;
+        assert_eq!(a.get_exec_mode().await, ExecMode::Custom);
+        let after_first: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let mut expected = before;
+        expected["max_exec_mode"] = serde_json::json!("custom");
+        assert_eq!(after_first, expected, "only max_exec_mode is added");
+        assert!(after_first.get("allowed_release_domains").is_none());
+        let first_bytes = std::fs::read(&path).unwrap();
+
+        mount_heartbeat(&server, "unrestricted", &["other.example.com"]).await;
+        a.heartbeat().await;
+        assert_eq!(
+            a.get_exec_mode().await,
+            ExecMode::Custom,
+            "hub cannot raise the fixed cap"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            first_bytes,
+            "state file must not change again"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_cap_write_keeps_cap_in_memory_and_retries_same_value() {
+        let dir = config::testutil::temp_dir("cap-write-fail");
+        let state_dir = dir.to_str().unwrap().to_string();
+        let state_path = config::state_path(&state_dir);
+        let initial = State {
+            hub_url: "http://hub.invalid".into(),
+            worker_id: "w1".into(),
+            worker_secret: "s1".into(),
+            ..Default::default()
+        };
+        config::save(&state_path, &initial).expect("save initial");
+        let before_bytes = std::fs::read(&state_path).unwrap();
+        let tmp = std::path::PathBuf::from(format!("{}.tmp", state_path.display()));
+        std::fs::create_dir(&tmp).expect("block the temp file path");
+
+        let server = wiremock::MockServer::start().await;
+        mount_heartbeat(&server, "custom", &[]).await;
+        let client = Client::new(crate::hubclient::Options {
+            base_url: server.uri(),
+            worker_id: "w1".into(),
+            worker_secret: "s1".into(),
+            allow_insecure: true,
+            ca_cert_path: None,
+        })
+        .expect("client");
+        let (_tx, rx) = watch::channel(());
+        let a = Agent::new(Arc::new(client), initial, &state_dir, rx);
+
+        a.heartbeat().await;
+        assert_eq!(
+            a.get_exec_mode().await,
+            ExecMode::Custom,
+            "cap must stay in memory when the write fails"
+        );
+        assert_eq!(
+            std::fs::read(&state_path).unwrap(),
+            before_bytes,
+            "the state file is untouched on write failure"
+        );
+
+        std::fs::remove_dir(&tmp).unwrap();
+        mount_heartbeat(&server, "unrestricted", &[]).await;
+        a.heartbeat().await;
+        assert_eq!(
+            a.get_exec_mode().await,
+            ExecMode::Custom,
+            "the retry keeps the same cap"
+        );
+        let after: Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        assert_eq!(
+            after["max_exec_mode"],
+            serde_json::json!("custom"),
+            "the same adopted value is persisted on retry"
+        );
+    }
+
+    #[tokio::test]
+    async fn heartbeat_reloads_cap_from_file_before_adopting_unrestricted() {
+        let dir = config::testutil::temp_dir("cap-file-changed");
+        let state_dir = dir.to_str().unwrap().to_string();
+        let path = config::state_path(&state_dir);
+        let initial = State {
+            hub_url: "http://hub.invalid".into(),
+            worker_id: "w1".into(),
+            worker_secret: "s1".into(),
+            ..Default::default()
+        };
+        config::save(&path, &initial).expect("save initial");
+
+        let server = wiremock::MockServer::start().await;
+        mount_heartbeat(&server, "unrestricted", &[]).await;
+        let client = Client::new(crate::hubclient::Options {
+            base_url: server.uri(),
+            worker_id: "w1".into(),
+            worker_secret: "s1".into(),
+            allow_insecure: true,
+            ca_cert_path: None,
+        })
+        .expect("client");
+        let (_tx, rx) = watch::channel(());
+        let runner = Arc::new(FakeRunner::new(exec(0)));
+        let mut a = Agent::new(Arc::new(client), initial.clone(), &state_dir, rx);
+        a.runner = runner.clone();
+
+        let mut operator_state = initial;
+        operator_state.max_exec_mode = Some(ExecMode::Whitelist);
+        config::save(&path, &operator_state).expect("operator sets whitelist");
+        let before = std::fs::read(&path).unwrap();
+
+        a.heartbeat().await;
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "heartbeat must not rewrite the operator's cap"
+        );
+        assert_eq!(a.get_exec_mode().await, ExecMode::Whitelist);
+        let res = a
+            .run_command(&task(
+                "t1",
+                "command",
+                "",
+                serde_json::json!({"command": "echo hi"}),
+            ))
+            .await;
+        assert_eq!(res.status, "failed");
+        assert!(runner.argv().is_none(), "runner must not be invoked");
+    }
+
+    #[tokio::test]
+    async fn failed_cap_write_then_operator_sets_custom_is_adopted_without_rewrite() {
+        let dir = config::testutil::temp_dir("cap-write-fail-reload");
+        let state_dir = dir.to_str().unwrap().to_string();
+        let state_path = config::state_path(&state_dir);
+        let initial = State {
+            hub_url: "http://hub.invalid".into(),
+            worker_id: "w1".into(),
+            worker_secret: "s1".into(),
+            ..Default::default()
+        };
+        config::save(&state_path, &initial).expect("save initial");
+        let tmp = std::path::PathBuf::from(format!("{}.tmp", state_path.display()));
+        std::fs::create_dir(&tmp).expect("block the temp file path");
+
+        let server = wiremock::MockServer::start().await;
+        mount_heartbeat(&server, "unrestricted", &[]).await;
+        let client = Client::new(crate::hubclient::Options {
+            base_url: server.uri(),
+            worker_id: "w1".into(),
+            worker_secret: "s1".into(),
+            allow_insecure: true,
+            ca_cert_path: None,
+        })
+        .expect("client");
+        let (_tx, rx) = watch::channel(());
+        let a = Agent::new(Arc::new(client), initial.clone(), &state_dir, rx);
+
+        a.heartbeat().await;
+        assert_eq!(a.get_exec_mode().await, ExecMode::Unrestricted);
+        std::fs::remove_dir(&tmp).unwrap();
+
+        let mut operator_state = initial;
+        operator_state.max_exec_mode = Some(ExecMode::Custom);
+        config::save(&state_path, &operator_state).expect("operator sets custom");
+        let before = std::fs::read(&state_path).unwrap();
+
+        a.heartbeat().await;
+        assert_eq!(a.get_exec_mode().await, ExecMode::Custom);
+        assert_eq!(
+            std::fs::read(&state_path).unwrap(),
+            before,
+            "heartbeat must not rewrite the operator's custom cap"
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_or_empty_received_mode_counts_as_whitelist() {
+        let dir = config::testutil::temp_dir("received-unknown");
+        let state_dir = dir.to_str().unwrap();
+        for raw in ["", "bogus"] {
+            let runner = Arc::new(FakeRunner::new(exec(0)));
+            let a = agent_with_hub_mode(
+                runner.clone(),
+                state_with_cap("unrestricted"),
+                state_dir,
+                raw,
+            )
+            .await;
+            assert_eq!(a.get_exec_mode().await, ExecMode::Whitelist, "raw={raw:?}");
+            let t = task(
+                "t1",
+                "command",
+                "",
+                serde_json::json!({"command": "echo hi"}),
+            );
+            let res = a.run_command(&t).await;
+            assert_eq!(res.status, "failed");
+            assert!(runner.argv().is_none(), "runner must not be invoked");
+            assert_eq!(
+                res.error,
+                "worker refused free command: unrestricted mode not enabled"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unreadable_local_max_exec_mode_uses_whitelist_and_is_not_replaced_by_hub() {
+        let dir = config::testutil::temp_dir("local-invalid");
+        let state_dir = dir.to_str().unwrap();
+        let runner = Arc::new(FakeRunner::new(exec(0)));
+        let a = agent_with_hub_mode(
+            runner.clone(),
+            state_with_cap("bogus"),
+            state_dir,
+            "unrestricted",
+        )
+        .await;
+        assert_eq!(a.get_exec_mode().await, ExecMode::Whitelist);
+        let t = task(
+            "t1",
+            "command",
+            "",
+            serde_json::json!({"command": "echo hi"}),
+        );
+        let res = a.run_command(&t).await;
+        assert_eq!(res.status, "failed");
+        assert!(runner.argv().is_none(), "runner must not be invoked");
+        assert!(res.error.contains("whitelist"), "{}", res.error);
     }
 
     #[tokio::test]
