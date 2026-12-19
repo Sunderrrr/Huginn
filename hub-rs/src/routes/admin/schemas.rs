@@ -124,24 +124,25 @@ impl Principal {
         self.actor_type == ActorType::User || self.user.is_some()
     }
 
-    /// True for an admin user, including via an on-behalf-of MCP token. The
-    /// anonymous service-token agent is never admin.
+    /// True for an admin user session only; MCP principals are capped at
+    /// operator, never admin.
     pub fn is_admin(&self) -> bool {
-        self.has_identity() && self.role == UserRole::Admin
+        self.actor_type == ActorType::User && self.role == UserRole::Admin
     }
 
-    /// True for admin/operator users (including via an on-behalf-of MCP token).
+    /// A direct human session (not an MCP agent).
+    pub fn is_human(&self) -> bool {
+        self.actor_type == ActorType::User
+    }
+
+    /// True for admin/operator users (MCP principals are capped at operator).
     pub fn is_operator(&self) -> bool {
         self.has_identity() && matches!(self.role, UserRole::Admin | UserRole::Operator)
     }
 
-    /// Operator capability: run actions/commands, read the catalog. Granted to
-    /// operators/admins (human or MCP on-behalf-of) and to the anonymous
-    /// service-token agent — never to read-only users, even through MCP.
+    /// Operator capability: run actions/commands, read the catalog. Never
+    /// granted to read-only users, even through MCP.
     pub fn can_execute(&self) -> bool {
-        if self.actor_type == ActorType::Agent && self.user.is_none() {
-            return true;
-        }
         self.is_operator()
     }
 
@@ -155,23 +156,18 @@ impl Principal {
         }
     }
 
-    /// The MCP façade. With a user (per-user MCP token) it acts AS that user;
-    /// `actor_type` stays `agent` so the audit shows "mcp". Without a user it is
-    /// the anonymous service-token agent ("hermes", read-only role).
-    pub fn agent(user: Option<&User>) -> Self {
-        match user {
-            Some(user) => Self {
-                actor_type: ActorType::Agent,
-                actor_id: user.id.to_string(),
-                role: user.role,
-                user: Some(user.clone()),
-            },
-            None => Self {
-                actor_type: ActorType::Agent,
-                actor_id: "hermes".to_owned(),
-                role: UserRole::Readonly,
-                user: None,
-            },
+    /// The MCP façade for a per-user token: acts AS the owner with the audit
+    /// actor `agent`, but authorization is capped at `operator`.
+    pub fn agent(user: &User) -> Self {
+        let role = match user.role {
+            UserRole::Admin => UserRole::Operator,
+            role => role,
+        };
+        Self {
+            actor_type: ActorType::Agent,
+            actor_id: user.id.to_string(),
+            role,
+            user: Some(user.clone()),
         }
     }
 }
@@ -184,12 +180,28 @@ pub struct Caller {
 }
 
 impl Caller {
-    /// `require_admin` — human admin (or an admin's MCP token), 403 otherwise.
+    /// `require_admin` — human admin only, 403 otherwise.
     pub fn require_admin(&self) -> Result<(), RouteError> {
         if self.principal.is_admin() {
             Ok(())
         } else {
-            Err(RouteError::forbidden("admin role required"))
+            let detail = if self.principal.is_human() {
+                "admin role required"
+            } else {
+                "this operation requires a human session"
+            };
+            Err(RouteError::forbidden(detail))
+        }
+    }
+
+    /// Human session only (excludes MCP principals).
+    pub fn require_human(&self) -> Result<(), RouteError> {
+        if self.principal.is_human() {
+            Ok(())
+        } else {
+            Err(RouteError::forbidden(
+                "this operation requires a human session",
+            ))
         }
     }
 
@@ -230,22 +242,18 @@ mod tests {
         let p = Principal::from_user(&ro);
         assert!(!p.is_admin() && !p.is_operator() && !p.can_execute());
 
-        // MCP on-behalf-of an admin user keeps the user's role, but the audit
-        // actor is the agent.
-        let p = Principal::agent(Some(&admin));
-        assert!(p.is_admin());
+        // MCP on-behalf-of an admin user is capped at operator: the audit
+        // actor is the agent and it is never admin.
+        let p = Principal::agent(&admin);
+        assert!(!p.is_admin());
+        assert!(p.is_operator() && p.can_execute());
+        assert_eq!(p.role, UserRole::Operator);
         assert_eq!(p.actor_type, ActorType::Agent);
         assert_eq!(p.actor_id, admin.id.to_string());
 
         // MCP on-behalf-of a read-only user never gains capabilities.
-        let p = Principal::agent(Some(&ro));
+        let p = Principal::agent(&ro);
         assert!(!p.is_admin() && !p.is_operator() && !p.can_execute());
-
-        // Anonymous service-token agent: may execute, never admin.
-        let p = Principal::agent(None);
-        assert!(!p.is_admin() && !p.is_operator());
-        assert!(p.can_execute());
-        assert_eq!(p.actor_id, "hermes");
     }
 
     #[test]

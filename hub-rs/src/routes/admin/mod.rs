@@ -198,15 +198,16 @@ async fn principal_of(
         if !crate::security::constant_time_equals(service_token, &state.config.mcp_service_token) {
             return Err(RouteError::unauthorized("invalid service token"));
         }
-        if let Some(presented) = header_str(headers, "x-mcp-on-behalf-of").filter(|s| !s.is_empty())
-        {
-            let user = mcp_tokens::resolve(state, presented, client_ip).await?;
-            let Some(user) = user else {
-                return Err(RouteError::unauthorized("invalid MCP token"));
-            };
-            return Ok(Principal::agent(Some(&user)));
-        }
-        return Ok(Principal::agent(None));
+        let Some(presented) =
+            header_str(headers, "x-mcp-on-behalf-of").filter(|s| !s.trim().is_empty())
+        else {
+            return Err(RouteError::unauthorized("a user MCP token is required"));
+        };
+        let user = mcp_tokens::resolve(state, presented, client_ip).await?;
+        let Some(user) = user else {
+            return Err(RouteError::unauthorized("invalid MCP token"));
+        };
+        return Ok(Principal::agent(&user));
     }
 
     let Some(authorization) = header_str(headers, "authorization") else {
@@ -353,5 +354,188 @@ mod tests {
             body_json(response).await,
             serde_json::json!({"detail": "invalid service token"})
         );
+    }
+
+    #[tokio::test]
+    async fn admin_mcp_token_is_refused_on_every_admin_mutation_and_changes_nothing() {
+        use crate::models::UserRole;
+
+        let store = Arc::new(MockStore::default());
+        let state = test_state(store.clone());
+        seed_settings(&store);
+        let admin = seed_user(&store, make_user("admin", UserRole::Admin));
+        let (existing_token, plaintext) =
+            seed_mcp_token(&state, &store, admin.id, "cli", None).await;
+        let tag = state.store.create_tag("prod", "#46d39a").await.unwrap();
+        let headers = [
+            (
+                "x-mcp-service-token",
+                state.config.mcp_service_token.clone(),
+            ),
+            ("x-mcp-on-behalf-of", plaintext),
+        ];
+
+        let unknown = Uuid::new_v4();
+        let cases: Vec<(&str, String, serde_json::Value)> = vec![
+            (
+                "PUT",
+                "/api/settings".into(),
+                serde_json::json!({"require_admin_mfa": false}),
+            ),
+            (
+                "POST",
+                "/api/mcp/tokens".into(),
+                serde_json::json!({"name": "new-token"}),
+            ),
+            (
+                "PATCH",
+                format!("/api/mcp/tokens/{}", existing_token.id),
+                serde_json::json!({"allowed_ip": "10.0.0.0/8"}),
+            ),
+            (
+                "DELETE",
+                format!("/api/mcp/tokens/{}", existing_token.id),
+                serde_json::Value::Null,
+            ),
+            (
+                "POST",
+                "/api/tags".into(),
+                serde_json::json!({"name": "new-tag", "color": "#112233"}),
+            ),
+            (
+                "PUT",
+                format!("/api/tags/{}", tag.id),
+                serde_json::json!({"name": "renamed"}),
+            ),
+            (
+                "DELETE",
+                format!("/api/tags/{}", tag.id),
+                serde_json::Value::Null,
+            ),
+            (
+                "POST",
+                "/api/schedules".into(),
+                serde_json::json!({
+                    "name": "nightly",
+                    "target_kind": "all_active",
+                    "task_kind": "action",
+                    "action_name": "status",
+                    "cron_expression": "0 3 * * *"
+                }),
+            ),
+            (
+                "PUT",
+                format!("/api/schedules/{unknown}"),
+                serde_json::json!({"name": "renamed"}),
+            ),
+            (
+                "DELETE",
+                format!("/api/schedules/{unknown}"),
+                serde_json::Value::Null,
+            ),
+            (
+                "POST",
+                "/api/actions".into(),
+                serde_json::json!({
+                    "name": "my-action",
+                    "commands": ["echo hi"],
+                    "tag_ids": [tag.id.to_string()]
+                }),
+            ),
+            (
+                "PATCH",
+                format!("/api/actions/{unknown}"),
+                serde_json::json!({"enabled": false}),
+            ),
+            (
+                "DELETE",
+                format!("/api/actions/{unknown}"),
+                serde_json::Value::Null,
+            ),
+            (
+                "POST",
+                "/api/enrollment-tokens".into(),
+                serde_json::json!({"label": "new"}),
+            ),
+            (
+                "DELETE",
+                format!("/api/enrollment-tokens/{unknown}"),
+                serde_json::Value::Null,
+            ),
+            ("POST", "/api/backups".into(), serde_json::Value::Null),
+            (
+                "DELETE",
+                "/api/backups/huginn-db-20260101T031500Z.sql.gz".into(),
+                serde_json::Value::Null,
+            ),
+        ];
+        for (method, uri, body) in &cases {
+            let app = router(state.clone());
+            let request = json_request_with(method, uri, body.clone(), &headers);
+            let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::FORBIDDEN,
+                "{method} {uri} must refuse an admin MCP token"
+            );
+            assert_eq!(
+                body_json(response).await,
+                serde_json::json!({"detail": "this operation requires a human session"}),
+                "{method} {uri}"
+            );
+        }
+
+        let db = store.db.lock().unwrap();
+        assert!(db.settings.as_ref().unwrap().require_admin_mfa);
+        assert_eq!(db.mcp_tokens.len(), 1);
+        let stored = db.mcp_tokens.get(&existing_token.id).unwrap();
+        assert_eq!(stored.allowed_ip, None);
+        assert!(stored.revoked_at.is_none());
+        assert_eq!(db.tags.len(), 1);
+        assert_eq!(db.tags.get(&tag.id).unwrap().name, "prod");
+        assert!(db.schedules.is_empty());
+        assert!(db.actions.is_empty());
+        assert!(db.enrollment_tokens.is_empty());
+    }
+
+    #[tokio::test]
+    async fn admin_only_reads_refuse_an_mcp_token_but_own_reads_stay_allowed() {
+        use crate::models::UserRole;
+        let store = Arc::new(MockStore::default());
+        let state = test_state(store.clone());
+        seed_settings(&store);
+        let admin = seed_user(&store, make_user("admin", UserRole::Admin));
+        let (_token, plaintext) = seed_mcp_token(&state, &store, admin.id, "cli", None).await;
+        let headers = [
+            (
+                "x-mcp-service-token",
+                state.config.mcp_service_token.clone(),
+            ),
+            ("x-mcp-on-behalf-of", plaintext),
+        ];
+
+        for uri in ["/api/enrollment-tokens", "/api/schedules", "/api/backups"] {
+            let app = router(state.clone());
+            let request = json_request_with("GET", uri, serde_json::Value::Null, &headers);
+            let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{uri}");
+            assert_eq!(
+                body_json(response).await,
+                serde_json::json!({"detail": "this operation requires a human session"}),
+                "{uri}"
+            );
+        }
+
+        for uri in [
+            "/api/mcp/tokens",
+            "/api/mcp/whoami",
+            "/api/tags",
+            "/api/actions",
+        ] {
+            let app = router(state.clone());
+            let request = json_request_with("GET", uri, serde_json::Value::Null, &headers);
+            let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        }
     }
 }

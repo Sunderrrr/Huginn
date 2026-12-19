@@ -1,14 +1,15 @@
 # Parity checklist — Python `mcp/` → Rust `mcp-rs/`
 
-Le protocole MCP, les 9 tools, et le contrat d'authentification sont identiques.
+Le protocole MCP, les 14 tools, et le contrat d'authentification sont identiques.
 Le hub voit exactement les mêmes appels REST (mêmes headers, mêmes corps).
 
 | Comportement (Python) | Module Rust | Test |
 |---|---|---|
 | Env `HUGINN_MCP_HUB_URL/SERVICE_TOKEN/TRANSPORT/HOST/PORT` | `config.rs` | — |
+| stdio : `HUGINN_MCP_USER_TOKEN` obligatoire, envoyé comme `X-MCP-On-Behalf-Of` ; ignoré en streamable-http | `config.rs`, `main.rs` | `stdio_startup_requires_a_user_token`, `stdio_forwards_the_user_token_as_on_behalf_of` |
 | Transports : stdio (défaut) et streamable-http stateless json-response | `main.rs` | e2e tests |
 | Instructions verbatim (les 4 points "How to use these tools as designed") | `tools.rs::INSTRUCTIONS` | — |
-| 9 tools avec signatures et docstrings identiques | `tools.rs` | `protocol::initialize_and_lists_tools` (noms), e2e |
+| 14 tools avec signatures et docstrings identiques | `tools.rs` | `protocol::initialize_and_lists_tools` (noms), e2e |
 | `_resolve_vm` : UUID → direct ; name exact → case-insensitive ; 0 → 404 ; >1 actifs → 409 ; préférence `state=="active"` | `tools.rs` | `resolve_vm_variants` (5 cas) |
 | `list_actions(vm_id)` : `[]` hors mode custom/unrestricted ; filtre par intersection tag_ids ; enabled only ; forme brève {name, description, commands} | `tools.rs` | (couvert par resolve_vm + code reviewed) |
 | Auth Bearer : `GET /api/mcp/whoami` avec `X-MCP-Service-Token` + `X-MCP-On-Behalf-Of`, 401 JSON `{"error":"unauthorized"}` sinon | `main.rs`, `auth.rs` | `rejects_unauthenticated_requests`, `invalid_token_is_denied`, `serves_tools_list_for_valid_token` |
@@ -45,11 +46,14 @@ Le hub voit exactement les mêmes appels REST (mêmes headers, mêmes corps).
 
 | Tool | What |
 |---|---|
-| `browser_enable(vm_id, enabled)` | Toggles the browser automation capability on a VM (admin-only hub route, audited). Off by default — the hub refuses every browser task while it is off. |
-| `browser_engine_check()` | Triggers an immediate Obscura release check (admin) and re-pins the settings on update. |
-| `browser_install(vm_id)` | Queues the Obscura engine install (admin-only hub route, hub-pinned version + SHA-256). |
 | `browser_start(vm_id, steps, timeout, wait)` | Executes a step sequence on a headless browser (navigate, click, type, eval, wait_for, screenshot, get_text, get_html). Waits for the result by default (`wait=false` returns the task handle). |
 | `browser_navigate(vm_id, url, timeout)` | Shortcut: navigate + get_text. |
 | `browser_screenshot(vm_id, url, quality, timeout)` | Shortcut: navigate + screenshot (JPEG/PNG, optional full page). |
 | `browser_pdf(vm_id, url, timeout)` | Shortcut: navigate + pdf (Page.printToPDF, base64 PDF in stdout). |
 | `browser_eval(vm_id, url, js, timeout)` | Shortcut: navigate + eval. |
+
+Enabling the browser capability on a VM and installing/updating the Obscura
+engine are admin-only hub routes driven from the dashboard/API; they are not
+exposed as MCP tools (`browser_enable`, `browser_engine_check` and
+`browser_install` were removed from the MCP surface). The hub routes remain
+available to the dashboard.

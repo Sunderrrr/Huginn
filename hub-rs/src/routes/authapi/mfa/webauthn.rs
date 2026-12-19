@@ -17,8 +17,8 @@ use crate::services::webauthn::{self, AuthenticationOptions, RegistrationOptions
 
 use super::{
     client_ip, db_err, enrolling_actor, get_principal, map_json_rejection, peer_addr,
-    purge_expired_webauthn_challenges, record_audit, token_response, validate_len,
-    validate_optional_len, AuthState, TokenResponse,
+    purge_expired_webauthn_challenges, record_audit, reject_mcp_principal, require_human,
+    token_response, validate_len, validate_optional_len, AuthState, TokenResponse,
 };
 
 /// `WebAuthnRegisterFinishRequest`.
@@ -114,7 +114,7 @@ pub(super) async fn webauthn_register_begin(
     headers: HeaderMap,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Result<Json<RegistrationOptions>, ApiError> {
-    let (user, _is_setup) = enrolling_actor(&state, &headers, true).await?;
+    let (user, _is_setup) = enrolling_actor(&state, &headers, peer_addr(peer), true).await?;
     webauthn_guard(&state, &headers, peer_addr(peer))?;
     // Opportunistic cleanup of the challenges that can no longer be used.
     purge_expired_webauthn_challenges(&state).await;
@@ -132,7 +132,7 @@ pub(super) async fn webauthn_register_finish(
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     body: Result<Json<WebAuthnRegisterFinishRequest>, JsonRejection>,
 ) -> Result<Json<WebAuthnRegisterFinishResponse>, ApiError> {
-    let (user, is_setup) = enrolling_actor(&state, &headers, true).await?;
+    let (user, is_setup) = enrolling_actor(&state, &headers, peer_addr(peer), true).await?;
     let body = body.map_err(map_json_rejection)?.0;
     body.validate()?;
     webauthn_guard(&state, &headers, peer_addr(peer))?;
@@ -175,6 +175,7 @@ pub(super) async fn webauthn_login_begin(
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     body: Result<Json<WebAuthnLoginBeginRequest>, JsonRejection>,
 ) -> Result<Json<AuthenticationOptions>, ApiError> {
+    reject_mcp_principal(&state, &headers, peer_addr(peer)).await?;
     let body = body.map_err(map_json_rejection)?.0;
     body.validate()?;
     webauthn_guard(&state, &headers, peer_addr(peer))?;
@@ -195,6 +196,7 @@ pub(super) async fn webauthn_login_finish(
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     body: Result<Json<WebAuthnLoginFinishRequest>, JsonRejection>,
 ) -> Result<Json<TokenResponse>, ApiError> {
+    reject_mcp_principal(&state, &headers, peer_addr(peer)).await?;
     let body = body.map_err(map_json_rejection)?.0;
     let ip =
         client_ip(&headers, &state.config, peer_addr(peer)).unwrap_or_else(|| "unknown".into());
@@ -252,6 +254,7 @@ pub(super) async fn list_passkeys(
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Result<Json<Vec<WebAuthnCredentialOut>>, ApiError> {
     let principal = get_principal(&state, &headers, peer_addr(peer)).await?;
+    require_human(&principal)?;
     let Some(user) = principal.user else {
         return Err(ApiError::not_found("no user for this principal"));
     };
@@ -271,6 +274,7 @@ pub(super) async fn rename_passkey(
 ) -> Result<Json<WebAuthnCredentialOut>, ApiError> {
     // FastAPI solves `get_principal` before validating the path/body params.
     let principal = get_principal(&state, &headers, peer_addr(peer)).await?;
+    require_human(&principal)?;
     let cred_id = parse_cred_id(&cred_id)?;
     let body = body.map_err(map_json_rejection)?.0;
     body.validate()?;
@@ -298,6 +302,7 @@ pub(super) async fn delete_passkey(
     Path(cred_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     let principal = get_principal(&state, &headers, peer_addr(peer)).await?;
+    require_human(&principal)?;
     let cred_id = parse_cred_id(&cred_id)?;
     let Some(user) = principal.user else {
         return Err(ApiError::not_found("no user for this principal"));

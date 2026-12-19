@@ -33,25 +33,26 @@ impl Principal {
         self.actor_type == ActorType::User || self.user.is_some()
     }
 
-    /// True for an admin user, including via an on-behalf-of MCP token. The
-    /// anonymous service-token agent (no carried user) is NOT admin.
+    /// True for an admin user session only; MCP principals are capped at
+    /// operator, never admin.
     pub fn is_admin(&self) -> bool {
-        self.has_identity() && self.role == UserRole::Admin
+        self.actor_type == ActorType::User && self.role == UserRole::Admin
     }
 
-    /// True for admin/operator users (incl. via an on-behalf-of MCP token).
+    /// A direct human session (not an MCP agent).
+    pub fn is_human(&self) -> bool {
+        self.actor_type == ActorType::User
+    }
+
+    /// True for admin/operator users (MCP principals are capped at operator).
     pub fn is_operator(&self) -> bool {
         self.has_identity() && matches!(self.role, UserRole::Admin | UserRole::Operator)
     }
 
     /// Operator capability: run actions/commands, trigger updates, read audit.
-    /// Granted to operators/admins (human or on-behalf-of) and to the anonymous
-    /// service-token agent — but NOT to read-only users, even through MCP (an
-    /// MCP token never grants more than its owner's real role).
+    /// Granted to operators/admins (human or MCP within the cap), never to
+    /// read-only users.
     pub fn can_execute(&self) -> bool {
-        if self.actor_type == ActorType::Agent && self.user.is_none() {
-            return true; // anonymous service-token agent
-        }
         self.is_operator()
     }
 
@@ -64,25 +65,18 @@ impl Principal {
         }
     }
 
-    /// The MCP façade. With a user (per-user MCP token) it acts AS that user —
-    /// actor_type stays `agent` so the audit shows "mcp", actor_id is the user's
-    /// id, and authorization uses the user's real role. Without a user
-    /// (service-token-only calls) it is `hermes`, a read-only agent role that
-    /// `can_execute` still grants operator capability to.
-    pub fn agent(user: Option<User>) -> Self {
-        match user {
-            Some(user) => Self {
-                actor_type: ActorType::Agent,
-                actor_id: user.id.to_string(),
-                role: user.role,
-                user: Some(user),
-            },
-            None => Self {
-                actor_type: ActorType::Agent,
-                actor_id: "hermes".to_owned(),
-                role: UserRole::Readonly,
-                user: None,
-            },
+    /// The MCP façade for a per-user token: acts AS the owner with the audit
+    /// actor `agent`, but authorization is capped at `operator`.
+    pub fn agent(user: User) -> Self {
+        let role = match user.role {
+            UserRole::Admin => UserRole::Operator,
+            role => role,
+        };
+        Self {
+            actor_type: ActorType::Agent,
+            actor_id: user.id.to_string(),
+            role,
+            user: Some(user),
         }
     }
 }
@@ -115,24 +109,18 @@ pub async fn get_principal(
         if !crate::security::constant_time_equals(service_token, &state.config.mcp_service_token) {
             return Err(ApiError::unauthorized("invalid service token"));
         }
-        let obo = header_str(headers, "x-mcp-on-behalf-of");
-        return match obo {
-            Some(obo) => {
-                let ip = client_ip(headers, &state.config, peer);
-                let user = crate::services::mcp_tokens::resolve(
-                    &state.pool,
-                    &state.security,
-                    obo,
-                    ip.as_deref(),
-                )
+        let Some(obo) = header_str(headers, "x-mcp-on-behalf-of").filter(|s| !s.trim().is_empty())
+        else {
+            return Err(ApiError::unauthorized("a user MCP token is required"));
+        };
+        let ip = client_ip(headers, &state.config, peer);
+        let user =
+            crate::services::mcp_tokens::resolve(&state.pool, &state.security, obo, ip.as_deref())
                 .await
                 .map_err(db_err)?;
-                match user {
-                    Some(user) => Ok(Principal::agent(Some(user))),
-                    None => Err(ApiError::unauthorized("invalid MCP token")),
-                }
-            }
-            None => Ok(Principal::agent(None)),
+        return match user {
+            Some(user) => Ok(Principal::agent(user)),
+            None => Err(ApiError::unauthorized("invalid MCP token")),
         };
     }
 
@@ -210,15 +198,45 @@ async fn load_active_user(state: &AuthState, user_id: Uuid) -> Result<User, ApiE
     }
 }
 
-/// Human admin only (excludes the automation agent) — `deps.require_admin`.
+/// Human admin only (excludes MCP principals) — `deps.require_admin`.
 pub fn require_admin(principal: &Principal) -> Result<(), ApiError> {
     if !principal.is_admin() {
-        return Err(ApiError::forbidden("admin role required"));
+        let detail = if principal.is_human() {
+            "admin role required"
+        } else {
+            "this operation requires a human session"
+        };
+        return Err(ApiError::forbidden(detail));
     }
     Ok(())
 }
 
-/// Admin, operator, or agent; read-only users are rejected — `deps.require_operator`.
+/// Human session only (excludes MCP principals).
+pub fn require_human(principal: &Principal) -> Result<(), ApiError> {
+    if !principal.is_human() {
+        return Err(ApiError::forbidden(
+            "this operation requires a human session",
+        ));
+    }
+    Ok(())
+}
+
+/// Reject an MCP principal on routes that only accept a human session. Service
+/// token errors keep their 401 semantics.
+pub(crate) async fn reject_mcp_principal(
+    state: &AuthState,
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+) -> Result<(), ApiError> {
+    if header_str(headers, "x-mcp-service-token").is_some() {
+        let principal = get_principal(state, headers, peer).await?;
+        require_human(&principal)?;
+    }
+    Ok(())
+}
+
+/// Admin, operator, or MCP operator; read-only users are rejected —
+/// `deps.require_operator`.
 pub fn require_operator(principal: &Principal) -> Result<(), ApiError> {
     if !principal.can_execute() {
         return Err(ApiError::forbidden("operator privileges required"));
@@ -231,8 +249,10 @@ pub fn require_operator(principal: &Principal) -> Result<(), ApiError> {
 pub(crate) async fn challenge_user(
     state: &AuthState,
     headers: &HeaderMap,
+    peer: Option<SocketAddr>,
     expected_scope: &str,
 ) -> Result<User, ApiError> {
+    reject_mcp_principal(state, headers, peer).await?;
     let Some(token) = bearer_token(headers) else {
         return Err(ApiError::unauthorized("challenge token required"));
     };
@@ -261,8 +281,10 @@ pub(crate) async fn challenge_user(
 pub(crate) async fn enrolling_actor(
     state: &AuthState,
     headers: &HeaderMap,
+    peer: Option<SocketAddr>,
     allow_setup: bool,
 ) -> Result<(User, bool), ApiError> {
+    reject_mcp_principal(state, headers, peer).await?;
     let Some(token) = bearer_token(headers) else {
         return Err(ApiError::unauthorized("authentication required"));
     };
@@ -309,18 +331,20 @@ mod tests {
         assert!(!readonly.is_operator());
         assert!(!readonly.can_execute());
 
-        // Anonymous service-token agent: operator capability, never admin.
-        let agent = Principal::agent(None);
-        assert!(!agent.is_admin());
-        assert!(!agent.is_operator());
-        assert!(agent.can_execute());
-
-        // On-behalf-of agent: never exceeds the owner's real role.
-        let obo_readonly = Principal::agent(Some(support::sample_user(UserRole::Readonly)));
+        // On-behalf-of agent: never exceeds the owner's real role; an admin
+        // owner is capped at operator and is never admin.
+        let obo_readonly = Principal::agent(support::sample_user(UserRole::Readonly));
         assert!(!obo_readonly.is_admin());
+        assert!(!obo_readonly.is_operator());
         assert!(!obo_readonly.can_execute());
-        let obo_admin = Principal::agent(Some(support::sample_user(UserRole::Admin)));
-        assert!(obo_admin.is_admin(), "admin via on-behalf-of MCP token");
+        let obo_operator = Principal::agent(support::sample_user(UserRole::Operator));
+        assert!(!obo_operator.is_admin());
+        assert!(obo_operator.is_operator() && obo_operator.can_execute());
+        let obo_admin = Principal::agent(support::sample_user(UserRole::Admin));
+        assert!(!obo_admin.is_admin(), "MCP principal is never admin");
+        assert!(obo_admin.is_operator() && obo_admin.can_execute());
+        assert_eq!(obo_admin.role, UserRole::Operator);
+        assert!(!obo_admin.is_human());
     }
 
     #[test]
@@ -341,11 +365,12 @@ mod tests {
         assert_eq!(err.status(), axum::http::StatusCode::FORBIDDEN);
         assert_eq!(err.detail(), "operator privileges required");
 
-        assert!(require_operator(&Principal::agent(None)).is_ok());
-        assert!(require_operator(&Principal::from_user(support::sample_user(
-            UserRole::Operator
-        )))
-        .is_ok());
+        let operator = Principal::from_user(support::sample_user(UserRole::Operator));
+        assert!(require_operator(&operator).is_ok());
+        let mcp_operator = Principal::agent(support::sample_user(UserRole::Operator));
+        assert!(require_operator(&mcp_operator).is_ok());
+        let mcp_readonly = Principal::agent(support::sample_user(UserRole::Readonly));
+        assert!(require_operator(&mcp_readonly).is_err());
     }
 
     #[tokio::test]

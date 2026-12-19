@@ -17,14 +17,15 @@ business logic is duplicated, and it never contacts workers directly.
 | `get_task(task_id)` | Read a task's status/result once. |
 | `wait_for_task(task_id, timeout?)` | Block until the task finishes (or timeout) — no poll loop. |
 | `get_audit_log(vm_id?, event_type?, limit?)` | Read audit entries. |
-| `browser_enable(vm_id, enabled)` | Arm (or disarm) the browser capability of a VM (admin). |
-| `browser_engine_check()` | Check the pinned Obscura release now and re-pin it if a newer one ships (admin). |
-| `browser_install(vm_id, wait?)` | Install the pinned Obscura engine on a VM (admin). |
 | `browser_start(vm_id, steps, timeout?, wait?)` | Run a step sequence on a headless browser. |
 | `browser_navigate(vm_id, url, timeout?, wait?)` | Load a URL and return the page text. |
 | `browser_screenshot(vm_id, url, quality?, timeout?, wait?)` | Load a URL and return a JPEG capture. PNG is reachable through `browser_start`. |
 | `browser_pdf(vm_id, url, timeout?, wait?)` | Load a URL and return a PDF. |
 | `browser_eval(vm_id, url, js, timeout?, wait?)` | Load a URL and evaluate JavaScript in the page. |
+
+Admin provisioning actions (enabling a VM's browser capability, installing or
+updating the Obscura engine) are **not** MCP tools: use the dashboard or the
+admin-only hub routes. The MCP surface keeps only the browser task tools.
 
 > **A tool that creates a task returns the result, not a handle.** The browser
 > family and the action/command tools wait for their task (the hub holds the
@@ -67,8 +68,10 @@ The 17 actions are `navigate`, `click`, `type`, `press_key`, `hover`, `scroll`,
 [browser.md](browser.md) for the reference.
 
 Two prerequisites, both outside the agent's reach: the **capability** must be
-enabled on the VM (`browser_enable`, admin) and the **Obscura engine** must be
-installed on it (`browser_install`, admin). The hub refuses a browser task
+enabled on the VM (from the dashboard or the admin-only `PUT
+/api/vms/{id}/browser-enabled` route) and the **Obscura engine** must be
+installed on it (from the dashboard or the admin-only
+`POST /api/vms/{id}/browser-install` route). The hub refuses a browser task
 with a 403 naming the missing step when the capability is off, and refuses the
 task at creation time when a step is invalid. The engine is a ~70 MB download
 the hub pins by version *and* SHA-256.
@@ -95,11 +98,13 @@ A per-user token alone is useless: it is only honoured when presented *together*
 with the server-held service token, so a leaked user token cannot hit the hub
 directly. Tokens are stored HMAC-hashed and shown in plaintext only once.
 
-> **stdio** has no HTTP layer and therefore no per-user token. In stdio mode the
-> MCP server calls the hub with the service token only, acting as the anonymous
-> automation agent (**operator, not admin**, no per-user attribution). Use
-> **streamable-http** when you want per-user identity, real-role enforcement, and
-> `mcp · <username>` attribution.
+> **stdio** has no HTTP layer, so it uses the configured
+> `HUGINN_MCP_USER_TOKEN` (a per-user token created in the dashboard → **MCP
+> Tokens**). The MCP server sends it as `X-MCP-On-Behalf-Of` on every hub call,
+> so actions run with that user's real role capped at **operator** and are
+> attributed to them. Startup is refused when the variable is missing or empty;
+> the token is never logged or rendered by `Debug`. In **streamable-http** the
+> variable is ignored and each client presents its own Bearer token.
 
 ### Per-token IP allow-list (optional)
 
@@ -120,11 +125,13 @@ allow-list is checked against the proxy's own address. See
 |---|---|---|
 | `HUGINN_MCP_HUB_URL` | `http://hub:8000` | Hub base URL. |
 | `HUGINN_MCP_SERVICE_TOKEN` | — | Service token (must match the hub's `HUGINN_MCP_SERVICE_TOKEN`). |
+| `HUGINN_MCP_USER_TOKEN` | — | Per-user MCP token from the dashboard (MCP Tokens); **required in stdio**, sent as `X-MCP-On-Behalf-Of`, ignored in streamable-http. |
 | `HUGINN_MCP_TRANSPORT` | `stdio` | `stdio` or `streamable-http`. |
 | `HUGINN_MCP_HOST` / `HUGINN_MCP_PORT` | `127.0.0.1` / `9000` | HTTP bind (streamable-http). The bundled compose file sets `0.0.0.0`. |
 
-There is **no** client-token env var — the HTTP endpoint is gated by
-per-user tokens validated against the hub.
+The service token alone is not accepted by the hub: every MCP call must also
+carry a per-user MCP token (from `HUGINN_MCP_USER_TOKEN` in stdio, or the
+client's Bearer token in streamable-http).
 
 ## Adding it to an agent
 
@@ -137,7 +144,8 @@ per-user tokens validated against the hub.
       "command": "/path/to/Huginn/mcp-rs/target/release/huginn-mcp",
       "env": {
         "HUGINN_MCP_HUB_URL": "https://hub.example.com",
-        "HUGINN_MCP_SERVICE_TOKEN": "<service-token>"
+        "HUGINN_MCP_SERVICE_TOKEN": "<service-token>",
+        "HUGINN_MCP_USER_TOKEN": "<your-per-user-token>"
       }
     }
   }
@@ -171,16 +179,20 @@ Claude Desktop, Claude Code, Cursor, Continue, OpenAI proxies, and more.
 
 ## Security notes
 
-- The **service token** grants automation access to the hub (operator-level for
-  service-only calls). Keep it secret and scope network access to the endpoint.
-- **Per-user tokens** carry the owner's real role. Make one per agent/machine,
-  pin it to an IP where practical, and revoke any you no longer use — each is
-  individually revocable from the dashboard.
+- The **service token** only authenticates the MCP server to the hub; alone it
+  is refused (401). Keep it secret and scope network access to the endpoint.
+- **Per-user tokens** carry the owner's real role, capped at operator for MCP
+  calls, and are always required. Make one per agent/machine, pin it to an IP
+  where practical, and revoke any you no longer use — each is individually
+  revocable from the dashboard. MCP calls can never perform admin-only actions
+  (settings, users, VM lifecycle, token management, account/MFA changes) or
+  create/revoke tokens.
 - Every action flows through the same hub authz, rate limits, and tamper-evident
   audit log as the dashboard, attributed to the acting user.
 - `execute_command` still requires the target VM to be in unrestricted mode.
-- The **browser** family needs an admin: `browser_enable` arms the capability
-  for one VM, `browser_install` puts the engine on it. The download is pinned by
+- The **browser** family needs an admin to first enable the capability on the
+  VM and install the Obscura engine from the dashboard/admin API — those
+  provisioning actions are not exposed as MCP tools. The download is pinned by
   SHA-256, and the engine refuses to reach private or link-local addresses. An
   agent that can run browser steps on a node can therefore read what that
   node's browser can read — arm the capability deliberately.

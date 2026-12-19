@@ -51,7 +51,7 @@ installs it (trust on first use).
 |---|---|
 | `hub-rs/` | HTTP API, authentication, task routing, audit log. Rust (axum, sqlx). Runs the database migrations at startup. |
 | `worker-rs/` | Per-VM agent. Static Rust binary, systemd service, long-polls the hub, executes tasks, self-updates. Drives the Obscura headless browser for browser tasks. |
-| `mcp-rs/` | MCP server exposing fleet tools to AI agents. Per-user bearer tokens, each action attributed to that user. |
+| `mcp-rs/` | MCP server exposing fleet tools to AI agents. Every call carries a per-user MCP token and is attributed to that user (stdio reads it from `HUGINN_MCP_USER_TOKEN`, streamable-http takes each client's Bearer token). |
 | `dashboard/` | React SPA served behind the reverse proxy. |
 | `deploy/` | Compose files, Caddyfile, Kubernetes manifests. |
 | `scripts/` | Worker installer, artifact build, database backup. |
@@ -120,6 +120,7 @@ chain).
 | `HUGINN_DOMAIN` | host the reverse proxy serves |
 | `HUGINN_DATABASE_URL` | PostgreSQL connection string |
 | `HUGINN_JWT_SECRET`, `HUGINN_SECRET_HASH_KEY`, `HUGINN_MCP_SERVICE_TOKEN`, `HUGINN_MFA_ENCRYPTION_KEY` | auth and encryption keys; the hub refuses short or placeholder values in production |
+| `HUGINN_MCP_USER_TOKEN` | per-user MCP token sent as `X-MCP-On-Behalf-Of` by the stdio MCP server (required in stdio, ignored in streamable-http) |
 | `HUGINN_REQUIRE_ADMIN_MFA` | force admins to enrol a second factor |
 | `HUGINN_TARGET_WORKER_VERSION` | version workers converge to |
 
