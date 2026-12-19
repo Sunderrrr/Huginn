@@ -11,17 +11,69 @@ const DISCORD_CONTENT_LIMIT: usize = 2000;
 /// How much of a task `error` is quoted in the human message.
 const ERROR_EXCERPT_CHARS: usize = 200;
 
+/// Escape a value controlled by a VM or worker for Discord markdown.
+fn escape_markdown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut line_start = true;
+    for c in text.chars() {
+        if c.is_control() {
+            out.push(' ');
+            line_start = matches!(c, '\n' | '\r');
+            continue;
+        }
+        let list_marker = line_start && matches!(c, '-' | '+');
+        if list_marker
+            || matches!(
+                c,
+                '\\' | '*'
+                    | '_'
+                    | '~'
+                    | '`'
+                    | '|'
+                    | '>'
+                    | '#'
+                    | '['
+                    | ']'
+                    | '('
+                    | ')'
+                    | '<'
+                    | '@'
+                    | ':'
+            )
+        {
+            out.push('\\');
+        }
+        out.push(c);
+        line_start = false;
+    }
+    out
+}
+
+/// Escape a value rendered inside a backtick code span. Backslashes do not
+/// escape there, so backticks are replaced instead.
+fn escape_code_span(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '`' => '\'',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect()
+}
+
 /// Human-readable one-liner — Python `_message` wording (Discord-flavoured
 /// markdown), with extra task detail (exit code, error excerpt) for
 /// `task_failure`.
 pub(super) fn message(event: &FleetEvent<'_>) -> String {
-    let name = event.vm.map_or("?", |v| v.name.as_str());
+    let name = escape_markdown(event.vm.map_or("?", |v| v.name.as_str()));
     let text = match event.kind {
         EventKind::VmOffline => {
-            let ip = event
-                .vm
-                .and_then(|v| v.ip_address.as_deref())
-                .unwrap_or("?");
+            let ip = escape_markdown(
+                event
+                    .vm
+                    .and_then(|v| v.ip_address.as_deref())
+                    .unwrap_or("?"),
+            );
             format!("🔴 VM went offline: **{name}** ({ip})")
         }
         EventKind::VmRecovered => {
@@ -34,25 +86,30 @@ pub(super) fn message(event: &FleetEvent<'_>) -> String {
                 .filter(|a| !a.is_empty())
                 .or_else(|| task.map(|t| t.task_type.as_str()))
                 .unwrap_or("task");
-            let status = task.map_or("failed", |t| t.status.as_str());
+            let action = escape_code_span(action);
+            let status = escape_markdown(task.map_or("failed", |t| t.status.as_str()));
             let mut text = format!("⚠️ Task failed: `{action}` on **{name}** ({status})");
             if let Some(t) = task {
                 if let Some(code) = t.exit_code {
                     text.push_str(&format!(", exit code {code}"));
                 }
                 if let Some(err) = t.error.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
-                    text.push_str(&format!(" — {}", truncate_chars(err, ERROR_EXCERPT_CHARS)));
+                    let excerpt = truncate_chars(err, ERROR_EXCERPT_CHARS);
+                    text.push_str(&format!(" — {}", escape_markdown(&excerpt)));
                 }
             }
             text
         }
     };
-    truncate_chars(&text, DISCORD_CONTENT_LIMIT)
+    truncate_discord(&text, DISCORD_CONTENT_LIMIT)
 }
 
-/// Discord webhook body — `{"content": ...}`.
+/// Discord webhook body — `{"content": ...}` with mentions disabled.
 pub(super) fn discord_payload(text: &str) -> Value {
-    json!({ "content": text })
+    json!({
+        "content": text,
+        "allowed_mentions": { "parse": [] }
+    })
 }
 
 /// Truncate to `max` characters (never splitting a code point), marking the
@@ -63,6 +120,20 @@ pub(super) fn truncate_chars(text: &str, max: usize) -> String {
     }
     let cut: String = text.chars().take(max.saturating_sub(1)).collect();
     format!("{cut}…")
+}
+
+/// Truncate escaped Discord content without splitting an escape sequence.
+fn truncate_discord(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut cut: String = text.chars().take(max.saturating_sub(1)).collect();
+    let trailing_backslashes = cut.chars().rev().take_while(|&c| c == '\\').count();
+    if trailing_backslashes % 2 == 1 {
+        cut.pop();
+    }
+    cut.push('…');
+    cut
 }
 
 #[cfg(test)]
@@ -135,6 +206,60 @@ mod tests {
             message(&event),
             "⚠️ Task failed: `action` on **worker-1** (timeout)"
         );
+    }
+
+    #[test]
+    fn discord_escapes_external_fields_and_disables_mentions() {
+        let mut vm = sample_vm();
+        vm.name = "@everyone [x](http://e)".into();
+        let event = FleetEvent {
+            kind: EventKind::VmOffline,
+            vm: Some(&vm),
+            task: None,
+        };
+        let text = message(&event);
+        assert_eq!(
+            text,
+            "🔴 VM went offline: **\\@everyone \\[x\\]\\(http\\://e\\)** (10.0.0.5)"
+        );
+        let payload = discord_payload(&text);
+        assert_eq!(payload["content"], text);
+        assert_eq!(payload["allowed_mentions"], json!({ "parse": [] }));
+    }
+
+    #[test]
+    fn task_failure_escapes_action_backticks_and_error_newlines() {
+        let vm = sample_vm();
+        let mut task = sample_task(TaskStatus::Failed);
+        task.action_name = Some("re`boot`".into());
+        task.error = Some("boom\n# titre".into());
+        let event = FleetEvent {
+            kind: EventKind::TaskFailure,
+            vm: Some(&vm),
+            task: Some(&task),
+        };
+        assert_eq!(
+            message(&event),
+            "⚠️ Task failed: `re'boot'` on **worker-1** (failed), exit code 2 — boom \\# titre"
+        );
+    }
+
+    #[test]
+    fn long_markdown_field_is_truncated_without_dangling_escape() {
+        let mut vm = sample_vm();
+        vm.name = "*".repeat(3000);
+        let event = FleetEvent {
+            kind: EventKind::VmRecovered,
+            vm: Some(&vm),
+            task: None,
+        };
+        let text = message(&event);
+        assert!(text.contains("\\*"), "markdown chars are escaped");
+        let len = text.chars().count();
+        assert!(len <= DISCORD_CONTENT_LIMIT, "length {len}");
+        assert!(text.ends_with('…'));
+        let head = text.strip_suffix('…').unwrap();
+        assert!(!head.ends_with('\\'), "dangling backslash before ellipsis");
     }
 
     #[tokio::test]
