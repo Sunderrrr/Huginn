@@ -45,7 +45,10 @@ param(
 
     [string]$Name = "",
     [string]$BinDir = "C:\Program Files\Huginn",
-    [string]$CaSha256 = ""
+    [string]$CaSha256 = "",
+
+    [ValidateSet("", "whitelist", "custom", "unrestricted")]
+    [string]$MaxExecMode = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -505,6 +508,13 @@ if ($existing) {
     Log "reusing the existing identity $($existing.worker_id) — no enrollment"
     Log "if the hub has revoked or removed that worker, this identity is dead:"
     Log "move $StateFile aside and run the installer again with a fresh token"
+    if ($MaxExecMode) {
+        Log "setting local max exec mode to $MaxExecMode"
+        & $binaryPath set-max-exec-mode $MaxExecMode --state-dir $StateDir
+        if ($LASTEXITCODE -ne 0) {
+            Fail "setting max exec mode failed (exit code $LASTEXITCODE)"
+        }
+    }
 }
 else {
     if (-not $Token) {
@@ -526,7 +536,12 @@ else {
     }
 
     try {
-        & $binaryPath enroll --state-dir $StateDir
+        if ($MaxExecMode) {
+            & $binaryPath enroll --state-dir $StateDir --max-exec-mode $MaxExecMode
+        }
+        else {
+            & $binaryPath enroll --state-dir $StateDir
+        }
         if ($LASTEXITCODE -ne 0) {
             Fail "enrollment failed (exit code $LASTEXITCODE)"
         }

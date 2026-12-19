@@ -35,6 +35,68 @@ pub const DEFAULT_BINARY_PATH: &str = "C:\\Program Files\\Huginn\\huginn-worker.
 pub const DEFAULT_ALLOWED_RELEASE_DOMAINS: [&str; 2] =
     ["github.com", "objects.githubusercontent.com"];
 
+/// Execution modes ordered from least to most permissive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum ExecMode {
+    #[default]
+    Whitelist,
+    Custom,
+    Unrestricted,
+}
+
+impl ExecMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "whitelist" => Some(Self::Whitelist),
+            "custom" => Some(Self::Custom),
+            "unrestricted" => Some(Self::Unrestricted),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn parse_or_whitelist(raw: &str) -> Self {
+        Self::parse(raw).unwrap_or(Self::Whitelist)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Whitelist => "whitelist",
+            Self::Custom => "custom",
+            Self::Unrestricted => "unrestricted",
+        }
+    }
+}
+
+impl std::fmt::Display for ExecMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for ExecMode {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+fn deserialize_max_exec_mode<'de, D>(deserializer: D) -> Result<Option<ExecMode>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    if let Some(raw) = value.as_str() {
+        if let Some(mode) = ExecMode::parse(raw) {
+            return Ok(Some(mode));
+        }
+    }
+    eprintln!("huginn-worker: error: invalid max_exec_mode {value} in state file; using whitelist");
+    Ok(Some(ExecMode::Whitelist))
+}
+
 /// State is the persisted worker configuration and identity.
 ///
 /// JSON field order and `omitempty` semantics mirror the Go struct exactly:
@@ -54,6 +116,15 @@ pub struct State {
     pub binary_path: String,
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_insecure_transport: bool,
+    /// Local ceiling on the execution mode the hub may apply. Absent means
+    /// not fixed yet (existing installs); a fixed ceiling is never lowered or
+    /// raised by hub messages.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_max_exec_mode"
+    )]
+    pub max_exec_mode: Option<ExecMode>,
     /// Path to a PEM-encoded CA certificate the hub's TLS certificate was
     /// signed with (self-signed/internal CAs, e.g. the Caddy root served at
     /// /caddy-root.crt). None = use the bundled Mozilla root store, which
@@ -433,6 +504,73 @@ mod tests {
             serde_json::json!({"hub_url": "https://h", "worker_id": "w", "worker_secret": "s"}),
             "unset optional fields must be omitted"
         );
+    }
+
+    #[test]
+    fn exec_mode_orders_and_parses() {
+        assert!(ExecMode::Whitelist < ExecMode::Custom);
+        assert!(ExecMode::Custom < ExecMode::Unrestricted);
+        assert_eq!(ExecMode::parse("whitelist"), Some(ExecMode::Whitelist));
+        assert_eq!(ExecMode::parse("custom"), Some(ExecMode::Custom));
+        assert_eq!(
+            ExecMode::parse("unrestricted"),
+            Some(ExecMode::Unrestricted)
+        );
+        assert_eq!(ExecMode::parse("bogus"), None);
+        assert_eq!(ExecMode::parse(""), None);
+        assert_eq!(ExecMode::parse_or_whitelist("bogus"), ExecMode::Whitelist);
+        assert_eq!(ExecMode::parse_or_whitelist(""), ExecMode::Whitelist);
+    }
+
+    #[test]
+    fn max_exec_mode_roundtrips_and_is_omitted_when_unset() {
+        let state = State {
+            hub_url: "https://h".into(),
+            worker_id: "w".into(),
+            worker_secret: "s".into(),
+            max_exec_mode: Some(ExecMode::Custom),
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&state).expect("marshal");
+        assert_eq!(value["max_exec_mode"], "custom");
+        let back: State = serde_json::from_value(value).expect("parse");
+        assert_eq!(back.max_exec_mode, Some(ExecMode::Custom));
+
+        let unset = State {
+            hub_url: "https://h".into(),
+            worker_id: "w".into(),
+            worker_secret: "s".into(),
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&unset).expect("marshal");
+        assert!(value.get("max_exec_mode").is_none());
+    }
+
+    #[test]
+    fn unreadable_local_max_exec_mode_is_whitelist_not_absent() {
+        for raw in [
+            serde_json::json!("bogus"),
+            serde_json::json!(""),
+            serde_json::json!(null),
+            serde_json::json!(42),
+        ] {
+            let value = serde_json::json!({
+                "hub_url": "https://h",
+                "worker_id": "w",
+                "worker_secret": "s",
+                "max_exec_mode": raw,
+            });
+            let state: State =
+                serde_json::from_value(value).expect("unreadable cap must not block startup");
+            assert_eq!(state.max_exec_mode, Some(ExecMode::Whitelist), "raw={raw}");
+        }
+        let state: State = serde_json::from_value(serde_json::json!({
+            "hub_url": "https://h",
+            "worker_id": "w",
+            "worker_secret": "s",
+        }))
+        .expect("missing field");
+        assert_eq!(state.max_exec_mode, None);
     }
 
     #[test]

@@ -113,6 +113,40 @@ fetch runs with the TLS validation **disabled**, so it is not proof of the
 hub's identity on its own: pass `-CaSha256 <fingerprint>` (obtained over a
 trusted channel) to pin the real root.
 
+### Local execution ceiling (max_exec_mode)
+
+Each worker stores a local ceiling in `worker.json` (`max_exec_mode`, root-only).
+The worker applies `min(local ceiling, mode sent by the hub)`: the hub can lower
+the mode but can never raise it above the local ceiling. Modes are ordered
+`whitelist` < `custom` < `unrestricted`.
+
+New installations default to `whitelist`. Set the ceiling at install time with
+`MAX_EXEC_MODE` on Linux or `-MaxExecMode` on Windows, for example:
+
+```bash
+curl -fsSLk https://<hub>/install.sh | HUB_URL=https://<hub> TOKEN=<token> MAX_EXEC_MODE=custom bash
+```
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File $installer -HUB_URL "https://<hub>" -Token "<token>" -MaxExecMode custom
+```
+
+Workers installed before this field existed adopt the mode sent by the hub on
+their first successful heartbeat as their ceiling. To change the ceiling on an
+existing VM, run as root (Administrator on Windows) and restart the service:
+
+```bash
+huginn-worker set-max-exec-mode unrestricted --state-dir /etc/huginn
+systemctl restart huginn-worker
+```
+
+On Windows:
+
+```powershell
+& "C:\Program Files\Huginn\huginn-worker.exe" set-max-exec-mode unrestricted --state-dir "C:\ProgramData\Huginn"
+Restart-Service HuginnWorker
+```
+
 ### Uninstalling
 
 Linux:

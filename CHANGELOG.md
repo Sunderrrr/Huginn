@@ -7,6 +7,19 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Security
+- **Workers now enforce a local execution-mode ceiling.** A compromised hub or
+  database could previously set `exec_mode` to `unrestricted` on every
+  heartbeat and obtain a root shell on the whole fleet. Each worker now stores
+  `max_exec_mode` in its root-only `worker.json` and applies the lower of that
+  ceiling and the mode sent by the hub (`whitelist`, then `custom`, then
+  `unrestricted`). New installations default to `whitelist`. Existing workers
+  without a local ceiling adopt the mode the hub reports on their first
+  successful heartbeat as their ceiling, unless an operator already set one in
+  `worker.json`; the worker re-reads the file before each adoption or write,
+  so a local change is never overwritten by a heartbeat. For a new VM, enabling
+  `custom` or `unrestricted` in the dashboard is no longer enough: set the
+  ceiling with `MAX_EXEC_MODE` (Linux), `-MaxExecMode` (Windows), or
+  `huginn-worker set-max-exec-mode <mode>` and restart the service.
 - **The `/metrics` endpoint is now gated on the TCP peer address instead of
   the `Host` header.** Because the client chose `Host`, sending any other
   hostname bypassed the Caddy filter and exposed Prometheus metrics without

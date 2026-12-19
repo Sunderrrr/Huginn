@@ -22,6 +22,8 @@
 #                    (default: $HUB_URL/dist; set to a GitHub releases URL to use
 #                    published releases instead)
 #   BIN_DIR          (optional) install directory (default /usr/local/bin)
+#   MAX_EXEC_MODE    (optional) local ceiling on the hub exec mode:
+#                    whitelist (default), custom or unrestricted
 #
 set -euo pipefail
 
@@ -29,6 +31,7 @@ HUB_URL="${HUB_URL:-}"
 BIN_DIR="${BIN_DIR:-/usr/local/bin}"
 BINARY_NAME="huginn-worker"
 STATE_DIR="${STATE_DIR:-/etc/huginn}"
+MAX_EXEC_MODE="${MAX_EXEC_MODE:-}"
 
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 err() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
@@ -38,6 +41,10 @@ require_cmd() { command -v "$1" >/dev/null 2>&1 || err "required command not fou
 main() {
   [ -n "$HUB_URL" ]      || err "HUB_URL is required"
   [ -n "${TOKEN:-}" ]    || err "TOKEN is required"
+  case "${MAX_EXEC_MODE}" in
+    "" | whitelist | custom | unrestricted) ;;
+    *) err "invalid MAX_EXEC_MODE '${MAX_EXEC_MODE}' (expected whitelist, custom or unrestricted)" ;;
+  esac
   HUB_URL="${HUB_URL%/}"
 
   require_cmd curl
@@ -78,12 +85,16 @@ main() {
   esac
 
   log "enrolling with ${HUB_URL}"
+  local enroll_cmd=("${BIN_DIR}/${BINARY_NAME}" enroll --state-dir "${STATE_DIR}")
+  if [ -n "${MAX_EXEC_MODE}" ]; then
+    enroll_cmd+=(--max-exec-mode "${MAX_EXEC_MODE}")
+  fi
   if [ -n "${HUB_CA_CERT_PATH}" ]; then
     HUB_URL="$HUB_URL" TOKEN="$TOKEN" NAME="${NAME:-}" HUB_CA_CERT="$HUB_CA_CERT_PATH" \
-      "${BIN_DIR}/${BINARY_NAME}" enroll --state-dir "${STATE_DIR}"
+      "${enroll_cmd[@]}"
   else
     HUB_URL="$HUB_URL" TOKEN="$TOKEN" NAME="${NAME:-}" \
-      "${BIN_DIR}/${BINARY_NAME}" enroll --state-dir "${STATE_DIR}"
+      "${enroll_cmd[@]}"
   fi
 
   log "installing systemd service"
@@ -98,6 +109,7 @@ main() {
     systemctl restart huginn-worker || true
   fi
 
+  log "to change it: huginn-worker set-max-exec-mode <whitelist|custom|unrestricted> --state-dir ${STATE_DIR} then restart huginn-worker"
   log "done. Approve this VM in the dashboard to activate it."
   log "to remove Huginn from this machine later: curl -fsSLk ${HUB_URL}/uninstall.sh | bash"
 }
