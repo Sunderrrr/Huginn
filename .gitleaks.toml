@@ -32,4 +32,6 @@ paths = [
 # The parity job's placeholder secrets are literally named "parity-…".
 regexes = [
   '''parity-(jwt-secret|hmac-key|mcp-token|mfa-key)-[0-9a-f]{32}''',
+  # Dummy secret in the worker longpoll test next_task_returns_without_waiting_for_the_audit_lock.
+  '''^s3cret-no-wait$''',
 ]
