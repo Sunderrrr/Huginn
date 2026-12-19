@@ -289,6 +289,7 @@ pub(crate) async fn second_factor_step(
                 &user.id.to_string(),
                 MFA_SCOPE,
                 state.config.mfa_challenge_ttl_minutes,
+                user.session_epoch,
             )
             .map_err(|e| ApiError::internal(e.to_string()))?;
         return Ok(Json(LoginResponse::Challenge(
@@ -336,6 +337,7 @@ pub(crate) async fn second_factor_step(
                     &user.id.to_string(),
                     MFA_SETUP_SCOPE,
                     state.config.mfa_challenge_ttl_minutes,
+                    user.session_epoch,
                 )
                 .map_err(|e| ApiError::internal(e.to_string()))?;
             Ok(Json(LoginResponse::Challenge(
@@ -801,7 +803,7 @@ mod tests {
         let challenge = state
             .security
             .jwt()
-            .create_mfa_challenge_token(&sub, MFA_SCOPE, 5)
+            .create_mfa_challenge_token(&sub, MFA_SCOPE, 5, 0)
             .unwrap();
         let response = crate::routes::authapi::router(state.clone())
             .oneshot(

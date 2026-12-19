@@ -231,7 +231,12 @@ pub(crate) async fn challenge_user(
         .await
         .map_err(db_err)?;
     match user {
-        Some(user) if user.is_active => Ok(user),
+        Some(user) if user.is_active => {
+            if !crate::security::session_is_current(&payload, user.session_epoch) {
+                return Err(ApiError::unauthorized("invalid challenge token"));
+            }
+            Ok(user)
+        }
         _ => Err(ApiError::unauthorized("user not found or inactive")),
     }
 }
@@ -259,9 +264,7 @@ pub(crate) async fn enrolling_actor(
         return Err(ApiError::unauthorized("setup token not valid here"));
     }
     let user = load_active_user(state, user_id).await?;
-    // `mfa_setup` tokens carry no epoch yet (C15 will add it), so forced
-    // first-time setup must stay possible after an epoch bump.
-    if !is_setup && !crate::security::session_is_current(&payload, user.session_epoch) {
+    if !crate::security::session_is_current(&payload, user.session_epoch) {
         return Err(ApiError::unauthorized("session revoked"));
     }
     Ok((user, is_setup))
@@ -430,7 +433,7 @@ mod tests {
         let challenge = state
             .security
             .jwt()
-            .create_mfa_challenge_token(&sub, MFA_SCOPE, 5)
+            .create_mfa_challenge_token(&sub, MFA_SCOPE, 5, 0)
             .unwrap();
         // The token itself decodes fine — `get_principal` rejects its scope.
         let (_, payload) = decode_principal_token(&state.security, &challenge).unwrap();
@@ -458,7 +461,7 @@ mod tests {
         let challenge = state
             .security
             .jwt()
-            .create_mfa_challenge_token(&sub, crate::security::jwt::MFA_SETUP_SCOPE, 5)
+            .create_mfa_challenge_token(&sub, crate::security::jwt::MFA_SETUP_SCOPE, 5, 0)
             .unwrap();
         let err = decode_challenge(&state.security, &challenge, MFA_SCOPE).unwrap_err();
         assert_eq!(err.detail(), "invalid challenge token");

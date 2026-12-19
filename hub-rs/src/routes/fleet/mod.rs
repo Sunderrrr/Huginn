@@ -460,6 +460,7 @@ mod tests {
             &Uuid::new_v4().to_string(),
             crate::security::jwt::MFA_SCOPE,
             60,
+            0,
         )
         .unwrap();
         let mut headers = HeaderMap::new();

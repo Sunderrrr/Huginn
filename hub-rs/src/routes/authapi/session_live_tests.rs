@@ -20,6 +20,19 @@ const PASSWORD: &str = "correct horse battery";
 
 /// A clean database with the authapi router mounted.
 async fn fresh_state() -> Option<(AuthState, tokio::sync::MutexGuard<'static, ()>)> {
+    // These tests are about the session epoch, not the second factor:
+    // without it the login would answer `mfa_setup_required` instead of
+    // an access token.
+    fresh_state_with(Config {
+        require_admin_mfa: false,
+        ..Config::default()
+    })
+    .await
+}
+
+async fn fresh_state_with(
+    config: Config,
+) -> Option<(AuthState, tokio::sync::MutexGuard<'static, ()>)> {
     let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
         eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
         return None;
@@ -35,13 +48,6 @@ async fn fresh_state() -> Option<(AuthState, tokio::sync::MutexGuard<'static, ()
         .await
         .expect("create schema");
     crate::db::run_migrations(&pool).await.expect("migrations");
-    let config = Config {
-        // These tests are about the session epoch, not the second factor:
-        // without it the login would answer `mfa_setup_required` instead of
-        // an access token.
-        require_admin_mfa: false,
-        ..Config::default()
-    };
     Some((AuthState::new(pool, config), guard))
 }
 
@@ -107,6 +113,50 @@ async fn me_status(state: &AuthState, token: &str) -> StatusCode {
             .await
             .unwrap();
     response.status()
+}
+
+/// Log in and return the challenge token (MFA or forced setup).
+async fn login_challenge(state: &AuthState) -> String {
+    let app = crate::routes::authapi::router(state.clone());
+    let response = tower::ServiceExt::oneshot(
+        app,
+        request(
+            "POST",
+            "/api/auth/login",
+            json!({"username": "admin", "password": PASSWORD}),
+            None,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    body["challenge_token"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected a challenge token: {body}"))
+        .to_owned()
+}
+
+/// `POST` a JSON body and return the status and decoded body.
+async fn post_json(
+    state: &AuthState,
+    uri: &str,
+    body: serde_json::Value,
+    token: &str,
+) -> (StatusCode, serde_json::Value) {
+    let app = crate::routes::authapi::router(state.clone());
+    let response = tower::ServiceExt::oneshot(app, request("POST", uri, body, Some(token)))
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body = if body.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(&body).unwrap()
+    };
+    (status, body)
 }
 
 /// `POST` an empty JSON body and return the status and decoded body.
@@ -421,28 +471,111 @@ async fn a_logged_out_token_cannot_begin_mfa_enrollment() {
     }
 }
 
-/// Non-regression for C1: `mfa_setup` tokens carry no epoch yet (C15 adds
-/// it), so forced first-time setup must still work after an epoch bump.
+/// Audit C15: an `mfa` challenge token no longer survives an epoch bump.
+/// A logout, password change or MFA reset between the password step and the
+/// code entry must refuse the token, even with a valid TOTP code.
 #[tokio::test]
-async fn an_mfa_setup_token_is_still_accepted_after_an_epoch_bump() {
+async fn an_mfa_challenge_token_is_refused_after_an_epoch_bump() {
     let Some((state, _guard)) = fresh_state().await else {
         return;
     };
     let user_id = make_admin(&state).await;
-    let epoch = crate::models::user::bump_session_epoch(&state.pool, user_id)
+    let secret = crate::security::generate_totp_secret();
+    let secret_enc = crate::routes::authapi::encrypt_totp_secret(&state, &secret).unwrap();
+    crate::models::user::set_mfa(&state.pool, user_id, &secret_enc, chrono::Utc::now())
         .await
         .unwrap();
-    assert!(epoch >= 1);
 
-    let setup_token = state
-        .security
-        .jwt()
-        .create_mfa_challenge_token(
-            &user_id.to_string(),
-            crate::security::jwt::MFA_SETUP_SCOPE,
-            5,
-        )
+    let stale = login_challenge(&state).await;
+    crate::models::user::bump_session_epoch(&state.pool, user_id)
+        .await
         .unwrap();
+
+    let now = chrono::Utc::now().timestamp().max(0) as u64;
+    let code = crate::security::totp_code_at(&secret, now).unwrap();
+
+    let (status, body) = post_json(
+        &state,
+        "/api/auth/mfa/verify",
+        json!({"code": code}),
+        &stale,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["detail"], json!("invalid challenge token"), "{body}");
+
+    // A challenge issued after the bump carries the new epoch and works.
+    let fresh = login_challenge(&state).await;
+    let (status, body) = post_json(
+        &state,
+        "/api/auth/mfa/verify",
+        json!({"code": code}),
+        &fresh,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["access_token"].is_string(), "{body}");
+}
+
+/// Audit C15: an `mfa_setup` token issued before an epoch bump is refused by
+/// enrollment (forced first-time setup is not an exemption from revocation).
+#[tokio::test]
+async fn an_mfa_setup_token_is_refused_after_an_epoch_bump() {
+    let Some((state, _guard)) = fresh_state_with(Config {
+        require_admin_mfa: true,
+        ..Config::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let user_id = make_admin(&state).await;
+
+    let stale = login_challenge(&state).await;
+    crate::models::user::bump_session_epoch(&state.pool, user_id)
+        .await
+        .unwrap();
+    let (status, body) = post_empty(&state, "/api/auth/mfa/totp/enroll/begin", &stale).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["detail"], json!("session revoked"), "{body}");
+
+    // A fresh login after the bump issues a setup token for the new epoch.
+    let fresh = login_challenge(&state).await;
+    let (status, body) = post_empty(&state, "/api/auth/mfa/totp/enroll/begin", &fresh).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// Audit C15: the forced first-time enrollment still completes end to end;
+/// the same `mfa_setup` token drives both begin and finish.
+#[tokio::test]
+async fn forced_mfa_setup_completes_with_one_setup_token() {
+    let Some((state, _guard)) = fresh_state_with(Config {
+        require_admin_mfa: true,
+        ..Config::default()
+    })
+    .await
+    else {
+        return;
+    };
+    make_admin(&state).await;
+
+    let setup_token = login_challenge(&state).await;
     let (status, body) = post_empty(&state, "/api/auth/mfa/totp/enroll/begin", &setup_token).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    let secret = body["secret"].as_str().unwrap();
+
+    let now = chrono::Utc::now().timestamp().max(0) as u64;
+    let code = crate::security::totp_code_at(secret, now).unwrap();
+    let (status, body) = post_json(
+        &state,
+        "/api/auth/mfa/totp/enroll/finish",
+        json!({"code": code}),
+        &setup_token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["access_token"].is_string(),
+        "setup flow logs the admin in: {body}"
+    );
 }
