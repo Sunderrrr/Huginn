@@ -134,10 +134,14 @@ fn s3_config(row: &Setting) -> Result<S3Config, RouteError> {
     })
 }
 
-/// Storage failures after the config is accepted: 500 with the (sanitized)
-/// detail — the errors of `services::backup` never carry the secret key.
+/// Storage failures after the config is accepted: configuration mistakes are
+/// 400 (fixable settings), everything else is 500. Details are sanitized and
+/// never carry the secret key.
 fn storage_error(err: BackupError) -> RouteError {
-    RouteError::internal(err.to_string())
+    match err {
+        BackupError::Config(detail) => RouteError::bad_request(detail),
+        other => RouteError::internal(other.to_string()),
+    }
 }
 
 /// The backend to act on: the injected one in tests, otherwise [`PgBackup`]
@@ -283,6 +287,7 @@ mod tests {
         calls: Mutex<Vec<String>>,
         objects: Mutex<Vec<BackupObject>>,
         fail: bool,
+        config_error: Option<String>,
     }
 
     impl BackupBackend for MockBackend {
@@ -308,6 +313,9 @@ mod tests {
         ) -> BackupFuture<'a, Result<BackupOutcome, BackupError>> {
             Box::pin(async move {
                 self.calls.lock().unwrap().push("create".into());
+                if let Some(message) = &self.config_error {
+                    return Err(BackupError::Config(message.clone()));
+                }
                 if self.fail {
                     return Err(BackupError::Http {
                         status: 403,
@@ -478,6 +486,39 @@ mod tests {
             json!("huginn-db-20260101T031500Z.sql.gz")
         );
         assert_eq!(entry.detail["size"], json!(2048));
+    }
+
+    #[tokio::test]
+    async fn create_without_an_age_key_is_a_bad_request() {
+        let (store, state, admin) = setup();
+        seed_backup_settings(&store).await;
+        let backend = Arc::new(MockBackend {
+            config_error: Some(crate::services::backup::MISSING_ENCRYPTION_KEY_MESSAGE.into()),
+            ..Default::default()
+        });
+        let app = app_with_backend(state.clone(), backend.clone());
+        let request = json_request_with(
+            "POST",
+            "/api/backups",
+            json!({}),
+            &bearer_for(&state, &admin),
+        );
+        let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(response).await;
+        let detail = body["detail"].as_str().unwrap_or_default();
+        assert_eq!(
+            detail,
+            crate::services::backup::MISSING_ENCRYPTION_KEY_MESSAGE
+        );
+        assert!(detail.contains("age public key"), "{detail}");
+        assert!(detail.contains("allow unencrypted backups"), "{detail}");
+        assert!(!serde_json::to_string(&body).unwrap().contains(SECRET));
+        assert_eq!(
+            backend.calls.lock().unwrap().as_slice(),
+            ["create".to_owned()]
+        );
+        assert!(store.db.lock().unwrap().audit.is_empty());
     }
 
     #[tokio::test]

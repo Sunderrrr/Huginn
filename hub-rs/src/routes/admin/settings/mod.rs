@@ -263,6 +263,12 @@ async fn update_settings_endpoint(
     if let Some(v) = body.backup_s3_retention_days {
         values.backup_s3_retention_days = v;
     }
+    if let Some(v) = &body.backup_age_recipient {
+        values.backup_age_recipient = v.trim().to_owned();
+    }
+    if let Some(v) = body.backup_allow_unencrypted {
+        values.backup_allow_unencrypted = v;
+    }
     // Post-parity fleet fields: the enrollment install URL (0003) and the
     // pinned browser engine release (0005). Validated by `body.validate()`.
     if let Some(v) = &body.enrollment_base_url {
@@ -741,6 +747,112 @@ mod tests {
         assert_eq!(entry.event_type, "settings_update");
         assert_eq!(entry.detail["backup_s3_secret_key"], json!("***"));
         assert_eq!(entry.detail["backup_s3_enabled"], json!(true));
+    }
+
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn put_settings_validates_backup_age_recipient_and_hides_private_keys() {
+        let (store, state, admin) = setup();
+        let auth = format!("Bearer {}", bearer(&state, &admin));
+
+        // Defaults are visible to admins.
+        let app = router(state.clone());
+        let request = json_request_with(
+            "GET",
+            "/api/settings",
+            serde_json::Value::Null,
+            &[("authorization", auth.clone())],
+        );
+        let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+        let body = body_json(response).await;
+        assert_eq!(body["backup_age_recipient"], json!(""));
+        assert_eq!(body["backup_allow_unencrypted"], json!(false));
+
+        // Invalid recipient → 400, clear message without echoing the value.
+        for bad in ["not-a-key", "age1invalid"] {
+            let app = router(state.clone());
+            let request = json_request_with(
+                "PUT",
+                "/api/settings",
+                json!({"backup_age_recipient": bad}),
+                &[("authorization", auth.clone())],
+            );
+            let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad}");
+            let body = body_json(response).await;
+            let rendered = serde_json::to_string(&body).unwrap();
+            assert!(rendered.contains("backup_age_recipient"), "{rendered}");
+            assert!(!rendered.contains(bad), "{rendered}");
+        }
+        assert!(store.db.lock().unwrap().audit.is_empty());
+
+        // A private key is refused with its own message and never persisted,
+        // audited or reflected back.
+        use age::secrecy::ExposeSecret;
+
+        let secret = age::x25519::Identity::generate()
+            .to_string()
+            .expose_secret()
+            .to_owned();
+        let app = router(state.clone());
+        let request = json_request_with(
+            "PUT",
+            "/api/settings",
+            json!({"backup_age_recipient": secret.as_str()}),
+            &[("authorization", auth.clone())],
+        );
+        let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(response).await;
+        let rendered = serde_json::to_string(&body).unwrap();
+        assert!(rendered.to_lowercase().contains("private"), "{rendered}");
+        assert!(!rendered.contains(&secret), "{rendered}");
+        assert!(store.db.lock().unwrap().audit.is_empty());
+    }
+
+    #[tokio::test]
+    async fn put_settings_persists_backup_encryption_fields() {
+        let (store, state, admin) = setup();
+        let recipient = "age1t7rxyev2z3rw82stdlrrepyc39nvn86l5078zqkf5uasdy86jp6svpy7pa";
+        let app = router(state.clone());
+        let request = json_request_with(
+            "PUT",
+            "/api/settings",
+            json!({
+                "backup_age_recipient": recipient,
+                "backup_allow_unencrypted": true,
+            }),
+            &[(
+                "authorization",
+                format!("Bearer {}", bearer(&state, &admin)),
+            )],
+        );
+        let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["backup_age_recipient"], json!(recipient));
+        assert_eq!(body["backup_allow_unencrypted"], json!(true));
+
+        // GET returns them for an admin.
+        let app = router(state.clone());
+        let request = json_request_with(
+            "GET",
+            "/api/settings",
+            serde_json::Value::Null,
+            &[(
+                "authorization",
+                format!("Bearer {}", bearer(&state, &admin)),
+            )],
+        );
+        let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+        let body = body_json(response).await;
+        assert_eq!(body["backup_age_recipient"], json!(recipient));
+        assert_eq!(body["backup_allow_unencrypted"], json!(true));
+
+        let db = store.db.lock().unwrap();
+        let entry = db.audit.last().unwrap();
+        assert_eq!(entry.detail["backup_age_recipient"], json!(recipient));
+        assert_eq!(entry.detail["backup_allow_unencrypted"], json!(true));
     }
 
     #[tokio::test]

@@ -68,6 +68,9 @@ ldap3 = { version = "0.12", default-features = false, features = ["sync", "tls-r
 # compression of the SQL export (flate2 is pure Rust, no zlib C build). The S3
 # client itself is hand-rolled on reqwest + SigV4 (hmac/sha2 above) — no AWS SDK.
 flate2 = "1"
+# Backup encryption at rest (age format): the SQL dump is encrypted to the
+# admin's age public key before it leaves the hub.
+age = { version = "0.13", default-features = false, features = ["legacy"] }
 
 [dev-dependencies]
 http-body-util = "0.1"

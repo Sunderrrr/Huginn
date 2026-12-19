@@ -12,6 +12,18 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   failure webhook and dashboard update every time. Notifications and dashboard
   hints now fire only when the task state actually changes, while replays still
   answer 204 so the worker can retry safely.
+- **Database backups are now encrypted before they leave the hub.** The S3
+  backup pipeline uploaded the complete SQL dump (secrets, password hashes and
+  tokens included) as plain gzip, readable by anyone with access to the bucket.
+  Admins can now configure an age public key in the backup settings: the dump
+  is encrypted to it before upload and stored as
+  `huginn-db-<timestamp>.sql.gz.age`. Without a key, backups are refused unless
+  the admin explicitly enables the new, off-by-default "Allow unencrypted
+  backups" option; a private age key pasted into the settings is rejected
+  without being stored, logged, audited or echoed back. Existing `.sql.gz`
+  backups remain listed and subject to retention. Retention is now skipped
+  when the daily backup fails, so a missing key or a storage outage can no
+  longer delete all existing backups night after night.
 - **Discord notifications can no longer be hijacked by a VM or worker field.**
   VM names, IPs, action names and task errors were dropped into Discord
   markdown verbatim, so a VM named `@everyone [x](http://e)` could mention the

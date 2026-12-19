@@ -520,6 +520,8 @@ pub(crate) mod testing {
             backup_s3_access_key: String::new(),
             backup_s3_secret_key: None,
             backup_s3_retention_days: 30,
+            backup_age_recipient: String::new(),
+            backup_allow_unencrypted: false,
             enrollment_base_url: String::new(),
             browser_engine_version: String::new(),
             browser_engine_sha256_amd64: String::new(),

@@ -55,6 +55,9 @@ pub enum BackupError {
     /// The database layer failed outside of the export itself.
     #[error("database error: {0}")]
     Db(#[from] DbError),
+    /// The dump could not be encrypted before upload (never falls back to plaintext).
+    #[error("backup encryption failed: {0}")]
+    Encryption(String),
 }
 
 /// What one backup produced — the shape `POST /api/backups` returns.
@@ -166,31 +169,110 @@ pub fn backup_object_name(now: DateTime<Utc>) -> String {
     format!("huginn-db-{}Z.sql.gz", now.format("%Y%m%dT%H%M%S"))
 }
 
-/// True for names [`backup_object_name`] produces — the only names the API
-/// will delete (no path traversal, no arbitrary keys).
+/// Object name of one age-encrypted backup: `huginn-db-YYYYMMDDTHHMMSSZ.sql.gz.age`.
+pub fn encrypted_backup_object_name(now: DateTime<Utc>) -> String {
+    format!("huginn-db-{}Z.sql.gz.age", now.format("%Y%m%dT%H%M%S"))
+}
+
+/// True for the two backup object extensions (`.sql.gz` and `.sql.gz.age`).
+pub fn has_backup_extension(name: &str) -> bool {
+    name.ends_with(".sql.gz") || name.ends_with(".sql.gz.age")
+}
+
+/// True for names [`backup_object_name`] / [`encrypted_backup_object_name`]
+/// produce — the only names the API will delete (no path traversal, no
+/// arbitrary keys).
 pub fn is_valid_object_name(name: &str) -> bool {
     name.starts_with("huginn-db-")
         && name.len() <= 255
-        && name.ends_with(".sql.gz")
+        && has_backup_extension(name)
         && !name.contains("..")
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
+/// True when `value` is a syntactically valid age public key (`age1…`).
+#[allow(deprecated)]
+pub fn is_valid_age_recipient(value: &str) -> bool {
+    value.starts_with("age1") && value.parse::<age::x25519::Recipient>().is_ok()
+}
+
+/// True when `value` looks like an age private key (``AGE-SECRET-KEY-…``).
+pub fn is_age_private_key(value: &str) -> bool {
+    value
+        .trim()
+        .to_ascii_uppercase()
+        .starts_with("AGE-SECRET-KEY-")
+}
+
+#[allow(deprecated)]
+fn parse_age_recipient(recipient: &str) -> Result<age::x25519::Recipient, BackupError> {
+    recipient
+        .trim()
+        .parse::<age::x25519::Recipient>()
+        .map_err(|_| {
+            BackupError::Config(
+                "backup_age_recipient is not a valid age public key; configure a valid age \
+                 public key or explicitly allow unencrypted backups (backup_allow_unencrypted = true)"
+                    .into(),
+            )
+        })
+}
+
+#[allow(deprecated)]
+fn encrypt_age(
+    recipient: &age::x25519::Recipient,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, BackupError> {
+    age::encrypt(recipient, plaintext)
+        .map_err(|e| BackupError::Encryption(format!("age encryption failed: {e}")))
+}
+
 // ---------------------------------------------------------------------------
 // Operations
 // ---------------------------------------------------------------------------
 
-/// Export the database and upload it as one gzip object.
+/// Error detail when neither an age key nor the unencrypted opt-in is set.
+pub const MISSING_ENCRYPTION_KEY_MESSAGE: &str =
+    "backup_age_recipient is not configured and backup_allow_unencrypted is false; configure \
+     an age public key in backup_age_recipient or explicitly allow unencrypted backups with \
+     backup_allow_unencrypted = true";
+
+/// Export the database and upload it as one gzip object (age-encrypted when a
+/// recipient is configured; unencrypted only with an explicit opt-in).
+#[allow(deprecated)]
 pub async fn run_backup(pool: &PgPool, cfg: &S3Config) -> Result<BackupOutcome, BackupError> {
     cfg.validate()?;
+    let recipient = cfg.age_recipient.trim();
+    let parsed_recipient = if recipient.is_empty() {
+        if !cfg.allow_unencrypted {
+            return Err(BackupError::Config(MISSING_ENCRYPTION_KEY_MESSAGE.into()));
+        }
+        None
+    } else {
+        Some(parse_age_recipient(recipient)?)
+    };
     let started = std::time::Instant::now();
-    let name = backup_object_name(Utc::now());
+    let now = Utc::now();
+    let name = if parsed_recipient.is_some() {
+        encrypted_backup_object_name(now)
+    } else {
+        backup_object_name(now)
+    };
     let dump = dump::export_gzip(pool).await?;
-    let size = dump.len() as u64;
+    let payload = if let Some(recipient) = &parsed_recipient {
+        encrypt_age(recipient, &dump)?
+    } else {
+        tracing::warn!(
+            "backup: storing an unencrypted dump because backup_age_recipient is empty \
+             and backup_allow_unencrypted is enabled"
+        );
+        dump
+    };
+    let size = payload.len() as u64;
     let client = S3Client::new(cfg.clone())?;
-    client.put_object(&cfg.object_key(&name), dump).await?;
+    client.put_object(&cfg.object_key(&name), payload).await?;
     Ok(BackupOutcome {
         name,
         size,
@@ -329,6 +411,7 @@ pub async fn sweep_backup_at(pool: &PgPool, now: DateTime<Utc>) -> SweepReport {
     // process restarted after a successful run, or an admin made one by hand),
     // don't create a second one. A failing LIST must not block the backup.
     let stamp = now.format("%Y%m%d").to_string();
+    let mut today_backup_exists = false;
     match list_backups(&cfg).await {
         Ok(objects)
             if objects
@@ -336,9 +419,13 @@ pub async fn sweep_backup_at(pool: &PgPool, now: DateTime<Utc>) -> SweepReport {
                 .any(|o| o.name.starts_with(&format!("huginn-db-{stamp}"))) =>
         {
             tracing::info!("backup sweep: a backup for {stamp} already exists");
+            today_backup_exists = true;
         }
         Ok(_) => {
             report.backup = Some(run_backup(pool, &cfg).await);
+            if let Some(Ok(_)) = &report.backup {
+                today_backup_exists = true;
+            }
             if let Some(Err(e)) = &report.backup {
                 tracing::warn!("backup sweep: automatic backup failed: {e}");
             }
@@ -346,12 +433,22 @@ pub async fn sweep_backup_at(pool: &PgPool, now: DateTime<Utc>) -> SweepReport {
         Err(e) => {
             tracing::warn!("backup sweep: listing backups failed, backing up anyway: {e}");
             report.backup = Some(run_backup(pool, &cfg).await);
+            if let Some(Ok(_)) = &report.backup {
+                today_backup_exists = true;
+            }
             if let Some(Err(e)) = &report.backup {
                 tracing::warn!("backup sweep: automatic backup failed: {e}");
             }
         }
     }
 
+    if !today_backup_exists {
+        tracing::warn!(
+            "backup sweep: skipping retention because today's backup failed; keeping existing \
+             backups"
+        );
+        return report;
+    }
     report.retention = Some(apply_retention(&cfg, row.backup_s3_retention_days, now).await);
     if let Some(Err(e)) = &report.retention {
         tracing::warn!("backup sweep: retention failed: {e}");
@@ -406,6 +503,44 @@ mod tests {
     }
 
     #[test]
+    fn encrypted_object_names_are_accepted() {
+        let now = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 1, 2, 3, 4, 5)
+            .single()
+            .unwrap();
+        assert_eq!(
+            encrypted_backup_object_name(now),
+            "huginn-db-20260102T030405Z.sql.gz.age"
+        );
+        assert!(is_valid_object_name(
+            "huginn-db-20260102T030405Z.sql.gz.age"
+        ));
+        assert!(!is_valid_object_name(
+            "huginn-db-20260102T030405Z.sql.gz.age."
+        ));
+        assert!(!is_valid_object_name("../huginn-db-x.sql.gz.age"));
+    }
+
+    /// `is_valid_age_recipient` / private-key detection used by settings.
+    #[test]
+    #[allow(deprecated)]
+    fn age_recipient_validation_accepts_public_keys_only() {
+        use age::secrecy::ExposeSecret;
+
+        let identity = age::x25519::Identity::generate();
+        let secret = identity.to_string().expose_secret().to_owned();
+        assert!(is_valid_age_recipient(
+            "age1t7rxyev2z3rw82stdlrrepyc39nvn86l5078zqkf5uasdy86jp6svpy7pa"
+        ));
+        for bad in ["", "not-a-key", "age1invalid", secret.as_str()] {
+            assert!(!is_valid_age_recipient(bad), "{bad} should be rejected");
+        }
+        assert!(is_age_private_key(&secret));
+        assert!(!is_age_private_key(
+            "age1t7rxyev2z3rw82stdlrrepyc39nvn86l5078zqkf5uasdy86jp6svpy7pa"
+        ));
+    }
+
+    #[test]
     fn due_window_starts_at_the_fixed_hour_utc() {
         let day = |h, m, s| {
             chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 3, 1, h, m, s)
@@ -440,6 +575,194 @@ mod tests {
         assert!(select_expired(&objects, 0, now).is_empty());
     }
 
+    /// No recipient and no explicit opt-in: refuse before exporting or
+    /// touching the bucket (zero PUT requests).
+    #[tokio::test]
+    async fn run_backup_refuses_to_upload_without_a_key_or_opt_in() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let cfg = S3Config {
+            endpoint: format!("http://{}", server.address()),
+            region: "us-east-1".into(),
+            bucket: "backups".into(),
+            prefix: "db".into(),
+            access_key: "AKIDEXAMPLE".into(),
+            secret_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".into(),
+            age_recipient: String::new(),
+            allow_unencrypted: false,
+        };
+        let pool = crate::db::pool_options(1)
+            .connect_lazy("postgres://nobody@127.0.0.1:1/huginn")
+            .unwrap();
+        let err = run_backup(&pool, &cfg).await.unwrap_err();
+        assert!(matches!(err, BackupError::Config(_)), "{err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("backup_age_recipient"), "{msg}");
+        assert!(msg.contains("backup_allow_unencrypted"), "{msg}");
+        assert!(msg.contains("age public key"), "{msg}");
+        assert!(msg.contains("allow unencrypted backups"), "{msg}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn retention_selects_expired_objects_with_either_extension() {
+        let now = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 3, 10, 0, 0, 0)
+            .single()
+            .unwrap();
+        let object = |name: &str, days_ago: i64| BackupObject {
+            name: name.to_owned(),
+            size: 1,
+            last_modified: now - chrono::Duration::days(days_ago),
+        };
+        let objects = vec![
+            object("huginn-db-20260309T030000Z.sql.gz.age", 1),
+            object("huginn-db-20260301T030000Z.sql.gz", 9),
+            object("huginn-db-20260201T030000Z.sql.gz.age", 37),
+        ];
+        let mut expired: Vec<String> = select_expired(&objects, 30, now)
+            .into_iter()
+            .map(|o| o.name)
+            .collect();
+        expired.sort();
+        assert_eq!(
+            expired,
+            vec!["huginn-db-20260201T030000Z.sql.gz.age".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn run_backup_encrypts_the_dump_to_the_age_recipient() {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let _guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = crate::db::connect(&url, 2).await.expect("connect");
+        reset_schema(&pool).await;
+        crate::db::run_migrations(&pool).await.expect("migrations");
+        seed_tricky_rows(&pool).await;
+
+        // The keypair is generated for this test only and never touches disk.
+        let identity = age::x25519::Identity::generate();
+        let recipient = identity.to_public().to_string();
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let cfg = S3Config {
+            endpoint: format!("http://{}", server.address()),
+            region: "us-east-1".into(),
+            bucket: "backups".into(),
+            prefix: "db".into(),
+            access_key: "AKIDEXAMPLE".into(),
+            secret_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".into(),
+            age_recipient: recipient,
+            // The configured key always wins over the unencrypted opt-in.
+            allow_unencrypted: true,
+        };
+        let outcome = run_backup(&pool, &cfg).await.expect("backup");
+        assert!(
+            outcome.name.ends_with(".sql.gz.age"),
+            "name={}",
+            outcome.name
+        );
+        assert!(outcome.name.starts_with("huginn-db-"));
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method.as_str(), "PUT");
+        let body = &requests[0].body;
+        assert!(
+            body.starts_with(b"age-encryption.org/v1\n"),
+            "the uploaded object is an age ciphertext"
+        );
+        let gz = age::decrypt(&identity, body).expect("decrypt with the test key");
+        assert_eq!(&gz[..2], &[0x1f, 0x8b], "decrypted payload is gzip");
+        let mut sql = String::new();
+        flate2::read::GzDecoder::new(&gz[..])
+            .read_to_string(&mut sql)
+            .expect("gunzip");
+        assert!(sql.contains("CREATE TABLE settings"));
+        assert!(sql.contains("COPY settings (id,"));
+        assert!(sql.trim_end().ends_with("COMMIT;"));
+    }
+
+    #[tokio::test]
+    async fn invalid_age_recipient_never_uploads_anything() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let cfg = S3Config {
+            endpoint: format!("http://{}", server.address()),
+            region: "us-east-1".into(),
+            bucket: "backups".into(),
+            prefix: "db".into(),
+            access_key: "AKIDEXAMPLE".into(),
+            secret_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".into(),
+            age_recipient: "age1invalid".into(),
+            allow_unencrypted: true,
+        };
+        let pool = crate::db::pool_options(1)
+            .connect_lazy("postgres://nobody@127.0.0.1:1/huginn")
+            .unwrap();
+        let err = run_backup(&pool, &cfg).await.unwrap_err();
+        assert!(matches!(err, BackupError::Config(_)), "{err:?}");
+        assert!(err.to_string().contains("backup_age_recipient"), "{err}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unencrypted_backup_is_sent_when_explicitly_allowed() {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let _guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = crate::db::connect(&url, 2).await.expect("connect");
+        reset_schema(&pool).await;
+        crate::db::run_migrations(&pool).await.expect("migrations");
+        seed_tricky_rows(&pool).await;
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let cfg = S3Config {
+            endpoint: format!("http://{}", server.address()),
+            region: "us-east-1".into(),
+            bucket: "backups".into(),
+            prefix: "db".into(),
+            access_key: "AKIDEXAMPLE".into(),
+            secret_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".into(),
+            age_recipient: String::new(),
+            allow_unencrypted: true,
+        };
+        let outcome = run_backup(&pool, &cfg).await.expect("backup");
+        assert!(outcome.name.ends_with(".sql.gz"), "name={}", outcome.name);
+        assert!(!outcome.name.ends_with(".age"));
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body = &requests[0].body;
+        assert_eq!(&body[..2], &[0x1f, 0x8b], "plain gzip as before");
+        let mut sql = String::new();
+        flate2::read::GzDecoder::new(&body[..])
+            .read_to_string(&mut sql)
+            .expect("gunzip");
+        assert!(sql.contains("CREATE TABLE settings"));
+    }
+
     #[test]
     fn database_url_normalization_strips_the_python_driver_suffix() {
         assert_eq!(
@@ -462,6 +785,160 @@ mod tests {
         assert_eq!(report.skipped, Some("settings-unavailable"));
         assert!(report.backup.is_none());
         assert!(report.retention.is_none());
+    }
+
+    async fn seed_sweep_settings(
+        pool: &PgPool,
+        endpoint: String,
+        age_recipient: String,
+        allow_unencrypted: bool,
+    ) {
+        let values = crate::models::setting::SettingValues {
+            backup_s3_enabled: true,
+            backup_s3_endpoint: endpoint,
+            backup_s3_region: "us-east-1".into(),
+            backup_s3_bucket: "backups".into(),
+            backup_s3_prefix: "db".into(),
+            backup_s3_access_key: "AKIDEXAMPLE".into(),
+            backup_s3_secret_key: Some("write-only-secret".into()),
+            backup_s3_retention_days: 7,
+            backup_age_recipient: age_recipient,
+            backup_allow_unencrypted: allow_unencrypted,
+            ..Default::default()
+        };
+        crate::models::setting::upsert(pool, values)
+            .await
+            .expect("settings");
+    }
+
+    /// A failed daily backup must not run retention: deleting old backups
+    /// night after night with no new one would lose every backup.
+    #[tokio::test]
+    async fn sweep_skips_retention_when_the_daily_backup_fails() {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let _guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = crate::db::connect(&url, 2).await.expect("connect");
+        reset_schema(&pool).await;
+        crate::db::run_migrations(&pool).await.expect("migrations");
+
+        let server = wiremock::MockServer::start().await;
+        let xml = r#"<ListBucketResult>
+          <IsTruncated>false</IsTruncated>
+          <Contents><Key>db/huginn-db-20200101T030000Z.sql.gz</Key><LastModified>2020-01-01T03:00:00Z</LastModified><Size>4</Size></Contents>
+        </ListBucketResult>"#;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_raw(xml, "application/xml"))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        seed_sweep_settings(
+            &pool,
+            format!("http://{}", server.address()),
+            String::new(),
+            false,
+        )
+        .await;
+        let now = chrono::TimeZone::with_ymd_and_hms(&Utc, 2031, 7, 1, 3, 0, 0)
+            .single()
+            .unwrap();
+        let report = sweep_backup_at(&pool, now).await;
+
+        assert!(
+            matches!(report.backup, Some(Err(_))),
+            "backup must fail without a key: {:?}",
+            report.backup
+        );
+        assert!(
+            report.retention.is_none(),
+            "retention must be skipped: {:?}",
+            report.retention
+        );
+        let requests = server.received_requests().await.unwrap();
+        let methods: Vec<&str> = requests.iter().map(|r| r.method.as_str()).collect();
+        assert!(!methods.contains(&"PUT"), "no upload: {methods:?}");
+        assert!(!methods.contains(&"DELETE"), "no delete: {methods:?}");
+    }
+
+    /// The inverse: a successful daily backup runs retention and deletes the
+    /// expired object only after the new one is uploaded.
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn sweep_runs_retention_after_a_successful_daily_backup() {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let _guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = crate::db::connect(&url, 2).await.expect("connect");
+        reset_schema(&pool).await;
+        crate::db::run_migrations(&pool).await.expect("migrations");
+
+        let identity = age::x25519::Identity::generate();
+        let recipient = identity.to_public().to_string();
+
+        let server = wiremock::MockServer::start().await;
+        let xml = r#"<ListBucketResult>
+          <IsTruncated>false</IsTruncated>
+          <Contents><Key>db/huginn-db-20200101T030000Z.sql.gz</Key><LastModified>2020-01-01T03:00:00Z</LastModified><Size>4</Size></Contents>
+        </ListBucketResult>"#;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_raw(xml, "application/xml"))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .and(wiremock::matchers::path(
+                "/backups/db/huginn-db-20200101T030000Z.sql.gz",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        seed_sweep_settings(
+            &pool,
+            format!("http://{}", server.address()),
+            recipient,
+            false,
+        )
+        .await;
+        let now = chrono::TimeZone::with_ymd_and_hms(&Utc, 2031, 7, 2, 3, 0, 0)
+            .single()
+            .unwrap();
+        let report = sweep_backup_at(&pool, now).await;
+
+        assert!(
+            matches!(report.backup, Some(Ok(_))),
+            "backup must succeed with a key: {:?}",
+            report.backup
+        );
+        assert!(
+            matches!(report.retention, Some(Ok(1))),
+            "retention must delete the old object: {:?}",
+            report.retention
+        );
+        let requests = server.received_requests().await.unwrap();
+        let methods: Vec<&str> = requests.iter().map(|r| r.method.as_str()).collect();
+        let put = methods.iter().position(|m| *m == "PUT").expect("PUT");
+        let delete = methods.iter().position(|m| *m == "DELETE").expect("DELETE");
+        assert!(put < delete, "PUT must precede DELETE: {methods:?}");
     }
 
     /// The whole pipeline against a live PostgreSQL (skipped unless
