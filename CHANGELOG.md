@@ -14,6 +14,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   removal can be audited. Audit entries written before this fix still contain
   the old URLs: recreate any Discord or generic webhook already configured so
   its token is revoked.
+- **Login throttling can no longer be bypassed by changing the case of a
+  username.** The per-account failure counter keyed on the raw username, so on
+  case-insensitive directories such as LDAP, `alice`, `Alice` and ` ALICE `
+  each got a separate budget. The limiter key now trims and lowercases the
+  username while authentication and audit still receive the original spelling,
+  so all variants share one failure budget and one account cannot be guessed
+  faster by alternating capitalisation.
 - **Operators can no longer read audit entries for VMs outside their scope.**
   `GET /api/audit` returned the whole fleet's command history to any operator.
   It now filters in SQL to the caller's accessible VMs (plus their own non-VM

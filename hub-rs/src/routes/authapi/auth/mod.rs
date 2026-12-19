@@ -147,6 +147,12 @@ fn ldap_transport_is_encrypted(config: &LdapConfig) -> bool {
         .starts_with("ldaps://")
 }
 
+/// Key part of the per-account login limiter: directories such as LDAP are
+/// case-insensitive, so spellings of one account must share a single budget.
+fn normalize_login_account_username(username: &str) -> String {
+    username.trim().to_lowercase()
+}
+
 /// `POST /login` answers with either shape (Python returns `TokenResponse |
 /// LoginChallengeResponse`).
 #[derive(Debug, Clone, Serialize)]
@@ -175,7 +181,10 @@ async fn login(
     //    so a legitimate login is never throttled, and the account window
     //    counts unknown accounts too (no user-enumeration oracle).
     let ip_key = format!("login:{ip}");
-    let account_key = format!("login-account:{}", body.username);
+    let account_key = format!(
+        "login-account:{}",
+        normalize_login_account_username(&body.username)
+    );
     if !state.login_limiter.check(&ip_key) || !state.login_account_limiter.check(&account_key) {
         return Err(ApiError::too_many_requests(
             "too many failed login attempts; slow down",
@@ -566,6 +575,14 @@ mod tests {
     // ---- login decision (auth.login's branches) ---------------------------
 
     #[test]
+    fn account_limiter_username_is_trimmed_and_lowercased() {
+        assert_eq!(normalize_login_account_username("alice"), "alice");
+        assert_eq!(normalize_login_account_username(" Alice "), "alice");
+        assert_eq!(normalize_login_account_username("ALICE"), "alice");
+        assert_eq!(normalize_login_account_username("  BoB\t"), "bob");
+    }
+
+    #[test]
     fn login_branches_match_the_python_flow() {
         // Bad password → 401 invalid credentials (decided before this point).
         let user = sample_user(UserRole::Readonly);
@@ -711,6 +728,41 @@ mod tests {
         assert_eq!(
             body_json(response).await,
             json!({"detail": "too many failed login attempts; slow down"})
+        );
+    }
+
+    /// LDAP usernames are case-insensitive, so spellings of the same account
+    /// must share one failure budget instead of getting one each.
+    #[tokio::test]
+    async fn login_account_limit_is_shared_across_username_cases() {
+        let mut state = test_state();
+        state.config.trust_forwarded_for = true;
+        for _ in 0..crate::routes::authapi::LOGIN_ACCOUNT_MAX_FAILURES {
+            assert!(state.login_account_limiter.allow("login-account:alice"));
+        }
+        for (i, username) in ["alice", "Alice", " ALICE "].into_iter().enumerate() {
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header("content-type", "application/json")
+                .header("x-forwarded-for", format!("203.0.113.{}", 10 + i))
+                .body(Body::from(
+                    json!({"username": username, "password": "wrong"}).to_string(),
+                ))
+                .unwrap();
+            let response = crate::routes::authapi::router(state.clone())
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::TOO_MANY_REQUESTS,
+                "variant {username:?} must hit the shared account budget"
+            );
+        }
+        assert!(
+            state.login_account_limiter.check("login-account:bob"),
+            "another account keeps its own budget"
         );
     }
 
