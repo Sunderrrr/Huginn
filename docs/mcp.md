@@ -11,6 +11,7 @@ business logic is duplicated, and it never contacts workers directly.
 | `list_vms(state?, brief?)` | List fleet VMs, optionally filtered by state. `brief=true` returns a compact roster. |
 | `get_vm_status(vm_id)` | Full status of one VM. |
 | `execute_action(vm_id, action, params?, wait?)` | Run a whitelisted action. |
+| `bulk_action(vm_ids, action, params?)` | Run one named action on 1-100 VMs (ids or names, no duplicates). Returns per-VM results without waiting. |
 | `execute_command(vm_id, command, wait?)` | Run a free command (unrestricted VMs only). |
 | `trigger_update(vm_id)` | Update a worker toward the target version. |
 | `list_actions(vm_id?)` | List admin-defined custom commands (optionally only those runnable on a VM). |
@@ -46,6 +47,12 @@ admin-only hub routes. The MCP surface keeps only the browser task tools.
 > `execute_action` by name, exactly like built-ins. Discover them with
 > `list_actions` — pass a `vm_id` to get only those runnable on that VM right now
 > (it must be in `custom`/`unrestricted` mode and carry a matching tag).
+>
+> A hub rate limit (`429`) surfaces as a tool error (`isError: true`) with
+> `retry_after_seconds` (read from `Retry-After`, 1-3600, default 60); the MCP
+> server never retries by itself. If the automatic wait of a newly created task
+> is rate-limited, the task is returned instead so the agent calls
+> `wait_for_task` rather than running the action twice.
 
 ### Browser tools in practice
 

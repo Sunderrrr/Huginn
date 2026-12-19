@@ -314,13 +314,17 @@ mod e2e_tests {
             .await
             .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(json["result"]["tools"].as_array().unwrap().len(), 14);
+        assert_eq!(json["result"]["tools"].as_array().unwrap().len(), 15);
         let names: Vec<&str> = json["result"]["tools"]
             .as_array()
             .unwrap()
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
+        assert!(
+            names.contains(&"bulk_action"),
+            "bulk_action must be exposed"
+        );
         for removed in ["browser_enable", "browser_install", "browser_engine_check"] {
             assert!(!names.contains(&removed), "{removed} must not be exposed");
         }

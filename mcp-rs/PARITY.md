@@ -1,7 +1,8 @@
 # Parity checklist — Python `mcp/` → Rust `mcp-rs/`
 
-Le protocole MCP, les 14 tools, et le contrat d'authentification sont identiques.
-Le hub voit exactement les mêmes appels REST (mêmes headers, mêmes corps).
+Le protocole MCP, les 14 tools de référence (plus `bulk_action` côté Rust), et
+le contrat d'authentification sont identiques. Le hub voit exactement les mêmes
+appels REST (mêmes headers, mêmes corps).
 
 | Comportement (Python) | Module Rust | Test |
 |---|---|---|
@@ -9,7 +10,9 @@ Le hub voit exactement les mêmes appels REST (mêmes headers, mêmes corps).
 | stdio : `HUGINN_MCP_USER_TOKEN` obligatoire, envoyé comme `X-MCP-On-Behalf-Of` ; ignoré en streamable-http | `config.rs`, `main.rs` | `stdio_startup_requires_a_user_token`, `stdio_forwards_the_user_token_as_on_behalf_of` |
 | Transports : stdio (défaut) et streamable-http stateless json-response | `main.rs` | e2e tests |
 | Instructions verbatim (les 4 points "How to use these tools as designed") | `tools.rs::INSTRUCTIONS` | — |
-| 14 tools avec signatures et docstrings identiques | `tools.rs` | `protocol::initialize_and_lists_tools` (noms), e2e |
+| 14 tools de référence avec signatures et docstrings identiques, plus `bulk_action` | `tools.rs` | `protocol::initialize_and_lists_tools` (noms), e2e |
+| `bulk_action` : 1-100 VMs par id ou nom (une seule lecture de `/api/vms`), doublons refusés après résolution, action et params validés comme `execute_action`, pas de commande libre ni `tag_ids`, résultat par VM rendu tel quel, pas d'attente | `tools.rs`, `hub_client.rs` | `bulk_action_*` |
+| 429 du hub : erreur d'outil `isError: true` avec `retry_after_seconds` (lu dans `Retry-After`, 1-3600, 60 si absent/illisible), aucun retry côté MCP | `hub_client.rs`, `tools.rs`, `protocol.rs` | `hub_429_is_surfaced_with_retry_after_seconds`, `hub_429_is_returned_as_a_tool_error_with_retry_after`, `wait_for_task_429_carries_retry_after_seconds` |
 | `_resolve_vm` : UUID → direct ; name exact → case-insensitive ; 0 → 404 ; >1 actifs → 409 ; préférence `state=="active"` | `tools.rs` | `resolve_vm_variants` (5 cas) |
 | `list_actions(vm_id)` : `[]` hors mode custom/unrestricted ; filtre par intersection tag_ids ; enabled only ; forme brève {name, description, commands} | `tools.rs` | (couvert par resolve_vm + code reviewed) |
 | Auth Bearer : `GET /api/mcp/whoami` avec `X-MCP-Service-Token` + `X-MCP-On-Behalf-Of`, 401 JSON `{"error":"unauthorized"}` sinon | `main.rs`, `auth.rs` | `rejects_unauthenticated_requests`, `invalid_token_is_denied`, `serves_tools_list_for_valid_token` |
@@ -17,7 +20,7 @@ Le hub voit exactement les mêmes appels REST (mêmes headers, mêmes corps).
 | Extraction IP : `X-Real-IP` > 1er hop `X-Forwarded-For` > peer | `auth.rs` | `ip_precedence` |
 | Forwarding `X-MCP-On-Behalf-Of` + `X-Forwarded-For` sur chaque call métier, `X-MCP-Service-Token` sur tout | `hub_client.rs` | `tools_call_is_forwarded_with_obo_and_ip` |
 | Timeout : 10s whoami / 30s calls métier | `config.rs`/`hub_client.rs` | — |
-| Erreurs hub → `{"error":{"status","detail"}}` (detail JSON `detail` extrait) | `tools.rs` | unit |
+| Erreurs hub → `{"error":{"status","detail"}}` (detail JSON `detail` extrait), plus `retry_after_seconds` sur 429 | `tools.rs`, `hub_client.rs` | unit |
 | WebSocket rejeté (le routeur n'accepte que POST /mcp ; GET → 405) | `main.rs` | — |
 | Batch JSON-RPC + notifications (pas de réponse, 202 côté HTTP) | `protocol.rs` | `notifications_get_no_response` |
 

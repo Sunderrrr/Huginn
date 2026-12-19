@@ -51,7 +51,7 @@ installs it (trust on first use).
 |---|---|
 | `hub-rs/` | HTTP API, authentication, task routing, audit log. Rust (axum, sqlx). Runs the database migrations at startup. |
 | `worker-rs/` | Per-VM agent. Static Rust binary, systemd service, long-polls the hub, executes tasks, self-updates. Drives the Obscura headless browser for browser tasks. |
-| `mcp-rs/` | MCP server exposing fleet tools to AI agents. Every call carries a per-user MCP token and is attributed to that user (stdio reads it from `HUGINN_MCP_USER_TOKEN`, streamable-http takes each client's Bearer token). |
+| `mcp-rs/` | MCP server exposing fleet tools to AI agents, including `bulk_action` for one named action across up to 100 VMs and structured `retry_after_seconds` on hub 429s. Every call carries a per-user MCP token and is attributed to that user (stdio reads it from `HUGINN_MCP_USER_TOKEN`, streamable-http takes each client's Bearer token). |
 | `dashboard/` | React SPA served behind the reverse proxy. |
 | `deploy/` | Compose files, Caddyfile, Kubernetes manifests. |
 | `scripts/` | Worker installer, artifact build, database backup. |

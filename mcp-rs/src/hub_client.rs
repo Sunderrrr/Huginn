@@ -19,6 +19,8 @@ pub struct HubClient {
 pub struct HubError {
     pub status_code: u16,
     pub detail: String,
+    /// Seconds to wait before retrying a 429 (1-3600, 60 when absent/unreadable).
+    pub retry_after_seconds: Option<u64>,
 }
 
 /// Per-request identity forwarded to the hub.
@@ -101,6 +103,21 @@ impl HubClient {
         let body = serde_json::json!({"action": action, "params": params});
         self.post(ctx, &format!("/api/vms/{vm_id}/actions"), &body)
             .await
+    }
+
+    pub async fn bulk_action(
+        &self,
+        ctx: &CallCtx,
+        vm_ids: &[String],
+        action: &str,
+        params: &HashMap<String, String>,
+    ) -> Result<Value, HubError> {
+        let body = serde_json::json!({
+            "vm_ids": vm_ids,
+            "action": action,
+            "params": params,
+        });
+        self.post(ctx, "/api/vms/bulk/actions", &body).await
     }
 
     pub async fn execute_command(
@@ -251,9 +268,11 @@ impl HubClient {
         let resp = req.send().await.map_err(|e| HubError {
             status_code: 0,
             detail: e.to_string(),
+            retry_after_seconds: None,
         })?;
         let status = resp.status().as_u16();
         if status >= 400 {
+            let retry_after_seconds = (status == 429).then(|| parse_retry_after(&resp));
             let text = resp.text().await.unwrap_or_default();
             let detail = serde_json::from_str::<Value>(&text)
                 .ok()
@@ -262,6 +281,7 @@ impl HubClient {
             return Err(HubError {
                 status_code: status,
                 detail,
+                retry_after_seconds,
             });
         }
         if status == 204 {
@@ -274,8 +294,18 @@ impl HubClient {
         serde_json::from_str(&text).map_err(|e| HubError {
             status_code: status,
             detail: e.to_string(),
+            retry_after_seconds: None,
         })
     }
+}
+
+fn parse_retry_after(resp: &reqwest::Response) -> u64 {
+    resp.headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|n| (1..=3600).contains(n))
+        .unwrap_or(60)
 }
 
 fn ctx_headers(ctx: &CallCtx) -> Vec<(String, String)> {
