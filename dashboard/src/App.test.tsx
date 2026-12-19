@@ -1,11 +1,16 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { AuthProvider } from "./auth/AuthContext";
 import { ToastProvider } from "./components/Toast";
 import { setToken } from "./api/client";
+
+function LocationDisplay() {
+  const location = useLocation();
+  return <div data-testid="location">{location.pathname}</div>;
+}
 
 function renderAt(path: string) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -15,6 +20,7 @@ function renderAt(path: string) {
         <AuthProvider>
           <ToastProvider>
             <App />
+            <LocationDisplay />
           </ToastProvider>
         </AuthProvider>
       </MemoryRouter>
@@ -119,6 +125,50 @@ describe("App routing", () => {
         String(c[0]).includes("/api/users"),
       ),
     ).toBe(false);
+  });
+
+  it("redirects an unknown route to the home page", async () => {
+    setToken("tok");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/api/auth/me")) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                id: "u1",
+                username: "bob",
+                email: null,
+                role: "readonly",
+                is_active: true,
+                vm_ids: [],
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        if (url.includes("/api/vms")) {
+          return Promise.resolve(
+            new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } }),
+          );
+        }
+        if (url.includes("/api/settings")) {
+          return Promise.resolve(
+            new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } }),
+          );
+        }
+        if (url.includes("/api/audit")) {
+          return Promise.resolve(
+            new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } }),
+          );
+        }
+        return Promise.resolve(new Response("", { status: 401 }));
+      }),
+    );
+    renderAt("/does-not-exist");
+    expect(await screen.findByRole("heading", { name: /welcome, bob/i })).toBeInTheDocument();
+    expect(screen.getByTestId("location").textContent).toBe("/");
   });
 
   it("shows the admin pages to an admin user", async () => {
