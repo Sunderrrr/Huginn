@@ -86,10 +86,38 @@ pub(super) async fn next_task(
         Duration::from_secs_f64(MAX_WAIT_SECONDS),
         || {
             let pool = state.pool.clone();
+            let events = Arc::clone(&state.events);
+            let bus = Arc::clone(&state.bus);
             async move {
-                crate::models::task::claim_next_task(&pool, vm_id)
+                let outcome = crate::models::task::claim_next_task(&pool, vm_id)
                     .await
-                    .map_err(db_err)
+                    .map_err(db_err)?;
+                if !outcome.cancelled.is_empty() {
+                    for cancelled in &outcome.cancelled {
+                        let mut entry = crate::models::audit::AuditNew::new(
+                            crate::models::ActorType::System,
+                            "system",
+                            "task_cancelled",
+                        );
+                        entry.vm_id = Some(vm_id);
+                        entry.detail = serde_json::json!({
+                            "task_id": cancelled.id.to_string(),
+                            "reason": cancelled.reason,
+                        });
+                        if let Err(e) = crate::routes::fleet::audit::record(&pool, entry).await {
+                            tracing::error!(
+                                task_id = %cancelled.id,
+                                error = %e,
+                                "task_cancelled audit append failed"
+                            );
+                        }
+                    }
+                    for cancelled in &outcome.cancelled {
+                        events.notify(&cancelled.id.to_string());
+                    }
+                    bus.publish_hint("tasks");
+                }
+                Ok(outcome.task)
             }
         },
     )
@@ -369,5 +397,132 @@ mod tests {
         assert_eq!(clamp_wait(1_000.0), MAX_WAIT_SECONDS);
         assert_eq!(clamp_wait(-3.0), 0.0);
         assert_eq!(clamp_wait(f64::NAN), 0.0);
+    }
+
+    #[tokio::test]
+    async fn next_task_cancels_unauthorized_task_wakes_waiters_and_audits() {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let _guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = crate::db::connect(&url, 4).await.expect("connect");
+        sqlx::query("DROP SCHEMA public CASCADE")
+            .execute(&pool)
+            .await
+            .expect("drop schema");
+        sqlx::query("CREATE SCHEMA public")
+            .execute(&pool)
+            .await
+            .expect("create schema");
+        crate::db::run_migrations(&pool).await.expect("migrations");
+
+        let config = crate::config::Config {
+            require_tls: false,
+            ..crate::config::Config::default()
+        };
+        let state = WorkerState::new(pool.clone(), config);
+        let app = router(state.clone());
+
+        let secret = "s3cret";
+        let mut vm_new =
+            crate::models::vm::VmNew::new("worker-cancel", crate::models::WorkerArch::Amd64);
+        vm_new.worker_secret_hash = Some(state.security.hash_secret(secret));
+        let vm = crate::models::vm::create(&pool, vm_new).await.expect("vm");
+        crate::models::vm::approve(&pool, vm.id, None)
+            .await
+            .expect("approve")
+            .expect("vm exists");
+        // The VM is in whitelist mode, so a queued free command must be
+        // cancelled at claim time.
+        let task = crate::models::task::create_command_task(
+            &pool,
+            crate::models::task::CommandTaskNew {
+                vm_id: vm.id,
+                command: "id".into(),
+                timeout_seconds: 60,
+                created_by: "system".into(),
+                idempotency_key: None,
+            },
+        )
+        .await
+        .expect("task");
+
+        let mut rx = state.bus.subscribe();
+
+        let events = state.events.clone();
+        let pool_wait = pool.clone();
+        let task_id = task.id;
+        let waiter = tokio::spawn(async move {
+            crate::routes::fleet::tasks::wait_for_task_row(
+                &events,
+                task_id,
+                Duration::from_secs(5),
+                move || {
+                    let pool = pool_wait.clone();
+                    async move {
+                        crate::models::task::get_by_id(&pool, task_id)
+                            .await
+                            .ok()
+                            .flatten()
+                    }
+                },
+                |t: &Task| t.status.is_terminal(),
+            )
+            .await
+        });
+        for _ in 0..200 {
+            if state.events.waiter_counts().0 > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            state.events.waiter_counts().0 > 0,
+            "waiter subscribed before the claim"
+        );
+
+        let request = axum::http::Request::builder()
+            .method("GET")
+            .uri("/api/worker/tasks/next?wait=0")
+            .header("x-forwarded-proto", "https")
+            .header("x-worker-id", vm.id.to_string())
+            .header("x-worker-secret", secret)
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_json(response).await, serde_json::json!(null));
+
+        let waited = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("wait_for_terminal finished")
+            .unwrap()
+            .expect("task row");
+        assert_eq!(waited.status, crate::models::TaskStatus::Cancelled);
+        assert!(waited
+            .error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("cancelled: ")));
+        assert!(waited.finished_at.is_some());
+
+        let (actor_type, vm_id, detail): (String, Option<Uuid>, serde_json::Value) =
+            sqlx::query_as(
+                "SELECT actor_type::text, vm_id, detail FROM audit_log \
+             WHERE event_type = 'task_cancelled'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(actor_type, "system");
+        assert_eq!(vm_id, Some(vm.id));
+        assert_eq!(detail["task_id"], task.id.to_string());
+        assert!(detail["reason"].as_str().is_some_and(|r| !r.is_empty()));
+
+        let hint = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("dashboard hint published")
+            .unwrap();
+        assert_eq!(hint, serde_json::json!({"type": "tasks"}));
     }
 }

@@ -14,7 +14,32 @@ use uuid::Uuid;
 
 use crate::db::DbError;
 
-use super::enums::{TaskStatus, TaskType};
+use super::enums::{ExecMode, TaskStatus, TaskType, UserRole, VMState};
+
+/// Internal task authors allowed without a user row.
+pub const INTERNAL_TASK_AUTHORS: &[&str] = &[
+    "hermes",
+    "system",
+    "system:auto-enroll",
+    "system:auto-approve",
+    "system:post-approve",
+    "auto-update",
+];
+
+/// A queued task cancelled at claim time because its authorization changed.
+#[derive(Debug, Clone)]
+pub struct CancelledTask {
+    pub id: Uuid,
+    pub reason: String,
+}
+
+/// Result of a claim: the task handed to the worker (if any) and the tasks
+/// cancelled while looking for one.
+#[derive(Debug, Clone, Default)]
+pub struct ClaimResult {
+    pub task: Option<Task>,
+    pub cancelled: Vec<CancelledTask>,
+}
 
 const COLUMNS: &str = "id, vm_id, type, action_name, payload, status, stdout, stderr, exit_code, \
                       error, retries, created_by, idempotency_key, dispatched_at, started_at, \
@@ -666,35 +691,199 @@ pub async fn create_uninstall_task(
     .await
 }
 
+/// Re-check a queued task against the current VM, action, tag and author
+/// state. Returns `None` when it may run, or a short refusal reason.
+async fn task_still_authorized(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    vm_id: Uuid,
+    exec_mode: ExecMode,
+    browser_enabled: bool,
+    task: &Task,
+) -> Result<Option<String>, DbError> {
+    let admin_only = matches!(
+        task.task_type,
+        TaskType::BrowserInstall | TaskType::Uninstall
+    );
+    match task.task_type {
+        TaskType::Command => {
+            if exec_mode != ExecMode::Unrestricted {
+                return Ok(Some("exec_mode is not unrestricted".into()));
+            }
+        }
+        TaskType::Action => {
+            let name = task
+                .action_name
+                .as_deref()
+                .or_else(|| task.payload.get("action").and_then(|v| v.as_str()))
+                .unwrap_or("");
+            if crate::routes::fleet::tasks::action_spec(name).is_none() {
+                let row: Option<(Uuid, bool, serde_json::Value)> = sqlx::query_as(
+                    "SELECT id, enabled, commands FROM custom_actions WHERE name = $1",
+                )
+                .bind(name)
+                .fetch_optional(&mut **tx)
+                .await?;
+                let Some((action_id, enabled, commands)) = row else {
+                    return Ok(Some("custom action not found".into()));
+                };
+                if !enabled {
+                    return Ok(Some("custom action disabled".into()));
+                }
+                if !matches!(exec_mode, ExecMode::Custom | ExecMode::Unrestricted) {
+                    return Ok(Some("exec_mode does not allow custom actions".into()));
+                }
+                let (allowed,): (bool,) = sqlx::query_as(
+                    "SELECT EXISTS (SELECT 1 FROM custom_action_tags cat \
+                     JOIN vm_tags vt ON vt.tag_id = cat.tag_id \
+                     WHERE cat.action_id = $1 AND vt.vm_id = $2)",
+                )
+                .bind(action_id)
+                .bind(vm_id)
+                .fetch_one(&mut **tx)
+                .await?;
+                if !allowed {
+                    return Ok(Some("custom action tags not allowed on this VM".into()));
+                }
+                if task.payload.get("commands") != Some(&commands) {
+                    return Ok(Some("custom action commands changed".into()));
+                }
+            }
+        }
+        TaskType::Browser => {
+            if !browser_enabled {
+                return Ok(Some("browser automation disabled on this VM".into()));
+            }
+        }
+        TaskType::BrowserInstall | TaskType::Update | TaskType::Uninstall => {}
+    }
+
+    let author = task.created_by.as_str();
+    if INTERNAL_TASK_AUTHORS.contains(&author) {
+        return Ok(None);
+    }
+    if let Some(schedule_id) = author.strip_prefix("schedule:") {
+        let Ok(schedule_id) = Uuid::parse_str(schedule_id) else {
+            return Ok(Some("invalid schedule author".into()));
+        };
+        let row: Option<(bool,)> =
+            sqlx::query_as("SELECT enabled FROM scheduled_commands WHERE id = $1")
+                .bind(schedule_id)
+                .fetch_optional(&mut **tx)
+                .await?;
+        return match row {
+            Some((true,)) => Ok(None),
+            Some((false,)) => Ok(Some("schedule disabled".into())),
+            None => Ok(Some("schedule not found".into())),
+        };
+    }
+    let Ok(user_id) = Uuid::parse_str(author) else {
+        return Ok(Some("unknown task author".into()));
+    };
+    let row: Option<(bool, UserRole)> =
+        sqlx::query_as("SELECT is_active, role FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let Some((is_active, role)) = row else {
+        return Ok(Some("author not found".into()));
+    };
+    if !is_active {
+        return Ok(Some("author inactive".into()));
+    }
+    if admin_only && role != UserRole::Admin {
+        return Ok(Some("author is not an admin".into()));
+    }
+    if !matches!(role, UserRole::Admin | UserRole::Operator) {
+        return Ok(Some("author role cannot run tasks".into()));
+    }
+    if role != UserRole::Admin {
+        let (has_access,): (bool,) = sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM user_vm_access WHERE user_id = $1 AND vm_id = $2)",
+        )
+        .bind(user_id)
+        .bind(vm_id)
+        .fetch_one(&mut **tx)
+        .await?;
+        if !has_access {
+            return Ok(Some("author has no access to this VM".into()));
+        }
+    }
+    Ok(None)
+}
+
 /// Atomically hand the oldest PENDING task for this VM to the worker:
 /// `SELECT ... FOR UPDATE SKIP LOCKED` + status → dispatched (parity with
-/// `tasks_service.claim_next_task`).
-pub async fn claim_next_task(pool: &PgPool, vm_id: Uuid) -> Result<Option<Task>, DbError> {
+/// `tasks_service.claim_next_task`). Lock the VM row first (same order as
+/// revocation), then re-authorize each candidate task; refused tasks are
+/// cancelled and the next one is considered in the same transaction.
+pub async fn claim_next_task(pool: &PgPool, vm_id: Uuid) -> Result<ClaimResult, DbError> {
     let mut tx = pool.begin().await?;
-    let row = sqlx::query_as::<_, Task>(&format!(
-        "SELECT {COLUMNS} FROM tasks \
-         WHERE vm_id = $1 AND status = 'pending'::task_status \
-         ORDER BY created_at ASC LIMIT 1 \
-         FOR UPDATE SKIP LOCKED"
-    ))
-    .bind(vm_id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some(task) = row else {
+    let vm_row: Option<(VMState, ExecMode, bool)> =
+        sqlx::query_as("SELECT state, exec_mode, browser_enabled FROM vms WHERE id = $1 FOR SHARE")
+            .bind(vm_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((state, exec_mode, browser_enabled)) = vm_row else {
         tx.commit().await?;
-        return Ok(None);
+        return Ok(ClaimResult::default());
     };
-    let now = Utc::now();
-    let task = sqlx::query_as::<_, Task>(&format!(
-        "UPDATE tasks SET status = 'dispatched'::task_status, dispatched_at = $2, updated_at = $2 \
-         WHERE id = $1 RETURNING {COLUMNS}"
-    ))
-    .bind(task.id)
-    .bind(now)
-    .fetch_one(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(Some(task))
+    if !matches!(state, VMState::Active | VMState::Offline) {
+        tx.commit().await?;
+        return Ok(ClaimResult::default());
+    }
+
+    let mut cancelled = Vec::new();
+    loop {
+        let row = sqlx::query_as::<_, Task>(&format!(
+            "SELECT {COLUMNS} FROM tasks \
+             WHERE vm_id = $1 AND status = 'pending'::task_status \
+             ORDER BY created_at ASC LIMIT 1 \
+             FOR UPDATE SKIP LOCKED"
+        ))
+        .bind(vm_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(task) = row else {
+            tx.commit().await?;
+            return Ok(ClaimResult {
+                task: None,
+                cancelled,
+            });
+        };
+        let now = Utc::now();
+        if let Some(reason) =
+            task_still_authorized(&mut tx, vm_id, exec_mode, browser_enabled, &task).await?
+        {
+            let error = format!("cancelled: {reason}");
+            sqlx::query(
+                "UPDATE tasks SET status = 'cancelled'::task_status, finished_at = $2, \
+                 updated_at = $2, error = $3 WHERE id = $1",
+            )
+            .bind(task.id)
+            .bind(now)
+            .bind(&error)
+            .execute(&mut *tx)
+            .await?;
+            cancelled.push(CancelledTask {
+                id: task.id,
+                reason,
+            });
+            continue;
+        }
+        let task = sqlx::query_as::<_, Task>(&format!(
+            "UPDATE tasks SET status = 'dispatched'::task_status, dispatched_at = $2, \
+             updated_at = $2 WHERE id = $1 RETURNING {COLUMNS}"
+        ))
+        .bind(task.id)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        return Ok(ClaimResult {
+            task: Some(task),
+            cancelled,
+        });
+    }
 }
 
 /// Truncate an output field to `limit` bytes (UTF-8 boundary safe), mirroring
@@ -1230,7 +1419,7 @@ mod tests {
             vm_id: Uuid::new_v4(),
             version: version.into(),
             sha256,
-            created_by: "test".into(),
+            created_by: "system".into(),
         };
         // A traversal-ish version is refused before any DB access.
         let err = create_browser_install_task(

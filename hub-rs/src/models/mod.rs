@@ -305,14 +305,18 @@ mod live_tests {
         .unwrap();
 
         // --- tasks -------------------------------------------------------
+        vm::set_exec_mode(&pool, v.id, ExecMode::Unrestricted)
+            .await
+            .unwrap();
+        let author = admin.id.to_string();
         let a1 = task::create_action_task(
             &pool,
             task::ActionTaskNew {
                 vm_id: v.id,
-                action_name: format!("restart-{k}"),
+                action_name: "status".into(),
                 params: serde_json::json!({"x": "1"}),
                 timeout_seconds: 60,
-                created_by: "user:admin".into(),
+                created_by: author.clone(),
                 idempotency_key: Some(format!("key-{k}")),
             },
         )
@@ -323,10 +327,10 @@ mod live_tests {
             &pool,
             task::ActionTaskNew {
                 vm_id: v.id,
-                action_name: format!("restart-{k}"),
+                action_name: "status".into(),
                 params: serde_json::json!({}),
                 timeout_seconds: 60,
-                created_by: "user:admin".into(),
+                created_by: author.clone(),
                 idempotency_key: Some(format!("key-{k}")),
             },
         )
@@ -344,7 +348,7 @@ mod live_tests {
                 vm_id: v.id,
                 command: "ls -la".into(),
                 timeout_seconds: 30,
-                created_by: "user:admin".into(),
+                created_by: author,
                 idempotency_key: None,
             },
         )
@@ -367,10 +371,18 @@ mod live_tests {
         assert!(task::has_inflight_update(&pool, v.id).await.unwrap());
 
         // claim: oldest pending first, status → dispatched
-        let c1 = task::claim_next_task(&pool, v.id).await.unwrap().unwrap();
+        let c1 = task::claim_next_task(&pool, v.id)
+            .await
+            .unwrap()
+            .task
+            .unwrap();
         assert_eq!(c1.status, TaskStatus::Dispatched);
         assert_eq!(c1.id, a1.id);
-        let c2 = task::claim_next_task(&pool, v.id).await.unwrap().unwrap();
+        let c2 = task::claim_next_task(&pool, v.id)
+            .await
+            .unwrap()
+            .task
+            .unwrap();
         assert_ne!(c2.id, c1.id);
 
         // result: truncated outputs, idempotent on duplicates
@@ -784,7 +796,7 @@ mod live_tests {
         let vm = vm::create(&pool, vm::VmNew::new("worker-result", WorkerArch::Amd64))
             .await
             .unwrap();
-        let created = task::create_uninstall_task(&pool, vm.id, "test")
+        let created = task::create_uninstall_task(&pool, vm.id, "system")
             .await
             .unwrap();
         let failed = task::SubmitResult {
@@ -828,5 +840,615 @@ mod live_tests {
         .await
         .unwrap();
         assert!(foreign.is_none(), "a task of another VM must be invisible");
+    }
+}
+
+#[cfg(test)]
+mod claim_reauthorize_tests {
+    //! Claim-time re-authorization against a live PostgreSQL (skipped unless
+    //! `HUGINN_TEST_DATABASE_URL` is set).
+
+    use serde_json::json;
+    use sqlx::PgPool;
+    use uuid::Uuid;
+
+    use crate::db::{connect, run_migrations, LIVE_DB_GUARD};
+
+    use super::enums::*;
+    use super::task::{
+        ActionTaskNew, BrowserInstallTaskNew, BrowserTaskNew, CommandTaskNew, TaskNew,
+        UpdateTaskNew,
+    };
+    use super::{custom_action, scheduled_command, tag, task, user, vm};
+
+    async fn fresh_pool() -> Option<(PgPool, tokio::sync::MutexGuard<'static, ()>)> {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return None;
+        };
+        let guard = LIVE_DB_GUARD.lock().await;
+        let pool = connect(&url, 8).await.expect("connect");
+        sqlx::query("DROP SCHEMA public CASCADE")
+            .execute(&pool)
+            .await
+            .expect("drop schema");
+        sqlx::query("CREATE SCHEMA public")
+            .execute(&pool)
+            .await
+            .expect("create schema");
+        run_migrations(&pool).await.expect("migrations");
+        Some((pool, guard))
+    }
+
+    async fn active_vm(pool: &PgPool, name: &str) -> vm::VM {
+        let created = vm::create(pool, vm::VmNew::new(name, WorkerArch::Amd64))
+            .await
+            .unwrap();
+        vm::approve(pool, created.id, None).await.unwrap().unwrap()
+    }
+
+    async fn make_older(pool: &PgPool, id: Uuid) {
+        sqlx::query("UPDATE tasks SET created_at = now() - interval '1 minute' WHERE id = $1")
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    async fn action_task(pool: &PgPool, vm_id: Uuid, action: &str, created_by: &str) -> task::Task {
+        task::create_action_task(
+            pool,
+            ActionTaskNew {
+                vm_id,
+                action_name: action.to_owned(),
+                params: json!({}),
+                timeout_seconds: 60,
+                created_by: created_by.to_owned(),
+                idempotency_key: None,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn command_task(
+        pool: &PgPool,
+        vm_id: Uuid,
+        command: &str,
+        created_by: &str,
+    ) -> task::Task {
+        task::create_command_task(
+            pool,
+            CommandTaskNew {
+                vm_id,
+                command: command.to_owned(),
+                timeout_seconds: 60,
+                created_by: created_by.to_owned(),
+                idempotency_key: None,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn browser_task(pool: &PgPool, vm_id: Uuid, created_by: &str) -> task::Task {
+        task::create_browser_task(
+            pool,
+            BrowserTaskNew {
+                vm_id,
+                steps: json!([{"action": "get_text"}]),
+                timeout_seconds: 60,
+                created_by: created_by.to_owned(),
+                idempotency_key: None,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn browser_install_task(pool: &PgPool, vm_id: Uuid, created_by: &str) -> task::Task {
+        task::create_browser_install_task(
+            pool,
+            BrowserInstallTaskNew {
+                vm_id,
+                version: "v0.2.4".into(),
+                sha256: json!({"amd64": "a".repeat(64)}),
+                created_by: created_by.to_owned(),
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn custom_action_on_vm(
+        pool: &PgPool,
+        vm_id: Uuid,
+        name: &str,
+    ) -> custom_action::CustomAction {
+        let tag = tag::create_tag(pool, &format!("{name}-tag"), "#46d39a")
+            .await
+            .unwrap();
+        tag::set_vm_tags(pool, vm_id, &[tag.id]).await.unwrap();
+        custom_action::create(
+            pool,
+            custom_action::CustomActionNew {
+                name: name.to_owned(),
+                description: String::new(),
+                commands: vec![vec!["echo".into(), "hello".into()]],
+                created_by: Some("admin".into()),
+                tag_ids: vec![tag.id],
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn custom_task(
+        pool: &PgPool,
+        vm_id: Uuid,
+        action: &custom_action::CustomAction,
+        created_by: &str,
+    ) -> task::Task {
+        task::insert_idempotent(
+            pool,
+            TaskNew {
+                vm_id,
+                task_type: TaskType::Action,
+                action_name: Some(action.name.clone()),
+                payload: json!({
+                    "action": action.name,
+                    "commands": action.commands,
+                    "timeout": 60,
+                }),
+                created_by: created_by.to_owned(),
+                idempotency_key: None,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn operator_with_access(pool: &PgPool, name: &str, vm_id: Uuid) -> user::User {
+        let user = user::create(
+            pool,
+            user::UserNew {
+                username: name.into(),
+                password_hash: Some("h".into()),
+                role: UserRole::Operator,
+                is_active: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        user::replace_vm_access(pool, user.id, &[vm_id])
+            .await
+            .unwrap();
+        user
+    }
+
+    async fn admin_user(pool: &PgPool, name: &str) -> user::User {
+        user::create(
+            pool,
+            user::UserNew {
+                username: name.into(),
+                password_hash: Some("h".into()),
+                role: UserRole::Admin,
+                is_active: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn assert_cancelled_then_valid(
+        pool: &PgPool,
+        vm_id: Uuid,
+        refused_id: Uuid,
+        valid_id: Uuid,
+    ) -> task::ClaimResult {
+        let outcome = task::claim_next_task(pool, vm_id).await.unwrap();
+        assert_eq!(
+            outcome.task.as_ref().map(|t| t.id),
+            Some(valid_id),
+            "the valid task behind the refused one must be handed out"
+        );
+        assert_eq!(outcome.cancelled.len(), 1, "exactly one task refused");
+        assert_eq!(outcome.cancelled[0].id, refused_id);
+        assert!(!outcome.cancelled[0].reason.is_empty());
+
+        let refused = task::get_by_id(pool, refused_id).await.unwrap().unwrap();
+        assert_eq!(refused.status, TaskStatus::Cancelled);
+        let expected_error = format!("cancelled: {}", outcome.cancelled[0].reason);
+        assert_eq!(refused.error.as_deref(), Some(expected_error.as_str()));
+        assert!(refused.finished_at.is_some());
+        assert!(refused.updated_at >= refused.finished_at.unwrap());
+
+        let valid = task::get_by_id(pool, valid_id).await.unwrap().unwrap();
+        assert_eq!(valid.status, TaskStatus::Dispatched);
+        assert_eq!(
+            outcome.task.as_ref().unwrap().status,
+            TaskStatus::Dispatched
+        );
+        outcome
+    }
+
+    async fn assert_claimed(pool: &PgPool, vm_id: Uuid, expected_id: Uuid) {
+        let outcome = task::claim_next_task(pool, vm_id).await.unwrap();
+        assert!(outcome.cancelled.is_empty(), "no task should be refused");
+        assert_eq!(outcome.task.map(|t| t.id), Some(expected_id));
+    }
+
+    #[tokio::test]
+    async fn lowered_exec_mode_cancels_queued_command_and_gives_the_next_task() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let vm = active_vm(&pool, "vm-exec").await;
+        vm::set_exec_mode(&pool, vm.id, ExecMode::Unrestricted)
+            .await
+            .unwrap();
+        let refused = command_task(&pool, vm.id, "id", "system").await;
+        make_older(&pool, refused.id).await;
+        vm::set_exec_mode(&pool, vm.id, ExecMode::Whitelist)
+            .await
+            .unwrap();
+        let valid = action_task(&pool, vm.id, "status", "system").await;
+        assert_cancelled_then_valid(&pool, vm.id, refused.id, valid.id).await;
+    }
+
+    #[tokio::test]
+    async fn disabled_browser_cancels_queued_browser_task_and_gives_the_next_task() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let vm = active_vm(&pool, "vm-browser").await;
+        vm::set_browser_enabled(&pool, vm.id, true).await.unwrap();
+        let refused = browser_task(&pool, vm.id, "system").await;
+        make_older(&pool, refused.id).await;
+        vm::set_browser_enabled(&pool, vm.id, false).await.unwrap();
+        let valid = action_task(&pool, vm.id, "status", "system").await;
+        assert_cancelled_then_valid(&pool, vm.id, refused.id, valid.id).await;
+    }
+
+    #[tokio::test]
+    async fn disabled_custom_action_cancels_queued_task_and_gives_the_next_task() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let vm = active_vm(&pool, "vm-custom-disabled").await;
+        vm::set_exec_mode(&pool, vm.id, ExecMode::Custom)
+            .await
+            .unwrap();
+        let action = custom_action_on_vm(&pool, vm.id, "restart-nginx").await;
+        let refused = custom_task(&pool, vm.id, &action, "system").await;
+        make_older(&pool, refused.id).await;
+        custom_action::update(
+            &pool,
+            action.id,
+            custom_action::CustomActionPatch {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let valid = action_task(&pool, vm.id, "status", "system").await;
+        assert_cancelled_then_valid(&pool, vm.id, refused.id, valid.id).await;
+    }
+
+    #[tokio::test]
+    async fn modified_custom_action_cancels_queued_task_and_gives_the_next_task() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let vm = active_vm(&pool, "vm-custom-modified").await;
+        vm::set_exec_mode(&pool, vm.id, ExecMode::Custom)
+            .await
+            .unwrap();
+        let action = custom_action_on_vm(&pool, vm.id, "restart-nginx").await;
+        let refused = custom_task(&pool, vm.id, &action, "system").await;
+        make_older(&pool, refused.id).await;
+        custom_action::update(
+            &pool,
+            action.id,
+            custom_action::CustomActionPatch {
+                commands: Some(vec![vec!["echo".into(), "changed".into()]]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let valid = action_task(&pool, vm.id, "status", "system").await;
+        assert_cancelled_then_valid(&pool, vm.id, refused.id, valid.id).await;
+    }
+
+    #[tokio::test]
+    async fn removed_tag_cancels_queued_custom_task_and_gives_the_next_task() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let vm = active_vm(&pool, "vm-custom-tag").await;
+        vm::set_exec_mode(&pool, vm.id, ExecMode::Custom)
+            .await
+            .unwrap();
+        let action = custom_action_on_vm(&pool, vm.id, "restart-nginx").await;
+        let refused = custom_task(&pool, vm.id, &action, "system").await;
+        make_older(&pool, refused.id).await;
+        tag::set_vm_tags(&pool, vm.id, &[]).await.unwrap();
+        let valid = action_task(&pool, vm.id, "status", "system").await;
+        assert_cancelled_then_valid(&pool, vm.id, refused.id, valid.id).await;
+    }
+
+    #[tokio::test]
+    async fn disabled_author_cancels_queued_task_and_gives_the_next_task() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let vm = active_vm(&pool, "vm-author-disabled").await;
+        let operator = operator_with_access(&pool, "alice", vm.id).await;
+        let refused = action_task(&pool, vm.id, "status", &operator.id.to_string()).await;
+        make_older(&pool, refused.id).await;
+        user::update(
+            &pool,
+            operator.id,
+            user::UserPatch {
+                is_active: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let valid = action_task(&pool, vm.id, "status", "system").await;
+        assert_cancelled_then_valid(&pool, vm.id, refused.id, valid.id).await;
+    }
+
+    #[tokio::test]
+    async fn downgraded_author_cancels_queued_task_and_gives_the_next_task() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let vm = active_vm(&pool, "vm-author-readonly").await;
+        let operator = operator_with_access(&pool, "alice", vm.id).await;
+        let refused = action_task(&pool, vm.id, "status", &operator.id.to_string()).await;
+        make_older(&pool, refused.id).await;
+        user::update(
+            &pool,
+            operator.id,
+            user::UserPatch {
+                role: Some(UserRole::Readonly),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let valid = action_task(&pool, vm.id, "status", "system").await;
+        assert_cancelled_then_valid(&pool, vm.id, refused.id, valid.id).await;
+    }
+
+    #[tokio::test]
+    async fn removed_vm_access_cancels_queued_task_and_gives_the_next_task() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let vm = active_vm(&pool, "vm-author-access").await;
+        let operator = operator_with_access(&pool, "alice", vm.id).await;
+        let refused = action_task(&pool, vm.id, "status", &operator.id.to_string()).await;
+        make_older(&pool, refused.id).await;
+        user::replace_vm_access(&pool, operator.id, &[])
+            .await
+            .unwrap();
+        let valid = action_task(&pool, vm.id, "status", "system").await;
+        assert_cancelled_then_valid(&pool, vm.id, refused.id, valid.id).await;
+    }
+
+    #[tokio::test]
+    async fn disabled_schedule_cancels_queued_task_and_gives_the_next_task() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let vm = active_vm(&pool, "vm-schedule").await;
+        let schedule = scheduled_command::create(
+            &pool,
+            scheduled_command::ScheduledCommandNew {
+                name: "nightly".into(),
+                enabled: true,
+                target_kind: "vm".into(),
+                target_vm_id: Some(vm.id),
+                target_tag_id: None,
+                task_kind: "action".into(),
+                action_name: Some("status".into()),
+                params: json!({}),
+                command: None,
+                cron_expression: "0 3 * * *".into(),
+                created_by: None,
+            },
+        )
+        .await
+        .unwrap();
+        let author = format!("schedule:{}", schedule.id);
+        let refused = action_task(&pool, vm.id, "status", &author).await;
+        make_older(&pool, refused.id).await;
+        scheduled_command::update(
+            &pool,
+            schedule.id,
+            scheduled_command::ScheduledCommandPatch {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let valid = action_task(&pool, vm.id, "status", "system").await;
+        assert_cancelled_then_valid(&pool, vm.id, refused.id, valid.id).await;
+    }
+
+    #[tokio::test]
+    async fn revoked_vm_gets_nothing_and_nothing_is_modified() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let vm = active_vm(&pool, "vm-revoked").await;
+        let pending = action_task(&pool, vm.id, "status", "system").await;
+        vm::set_state(&pool, vm.id, VMState::Revoked).await.unwrap();
+        let outcome = task::claim_next_task(&pool, vm.id).await.unwrap();
+        assert!(outcome.task.is_none());
+        assert!(outcome.cancelled.is_empty());
+        let row = task::get_by_id(&pool, pending.id).await.unwrap().unwrap();
+        assert_eq!(row.status, TaskStatus::Pending);
+        assert!(row.error.is_none());
+        assert!(row.finished_at.is_none());
+        assert_eq!(row.retries, 0);
+    }
+
+    #[tokio::test]
+    async fn missing_vm_gets_nothing() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let outcome = task::claim_next_task(&pool, Uuid::new_v4()).await.unwrap();
+        assert!(outcome.task.is_none());
+        assert!(outcome.cancelled.is_empty());
+    }
+
+    #[tokio::test]
+    async fn every_task_type_is_claimed_when_authorized() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let vm = active_vm(&pool, "vm-positive").await;
+        vm::set_exec_mode(&pool, vm.id, ExecMode::Unrestricted)
+            .await
+            .unwrap();
+        let operator = operator_with_access(&pool, "alice", vm.id).await;
+        let admin = admin_user(&pool, "root").await;
+
+        let t = command_task(&pool, vm.id, "ls", "system").await;
+        assert_claimed(&pool, vm.id, t.id).await;
+
+        let t = action_task(&pool, vm.id, "status", &operator.id.to_string()).await;
+        assert_claimed(&pool, vm.id, t.id).await;
+
+        let action = custom_action_on_vm(&pool, vm.id, "custom-ok").await;
+        let t = custom_task(&pool, vm.id, &action, "system").await;
+        assert_claimed(&pool, vm.id, t.id).await;
+
+        vm::set_browser_enabled(&pool, vm.id, true).await.unwrap();
+        let t = browser_task(&pool, vm.id, &operator.id.to_string()).await;
+        assert_claimed(&pool, vm.id, t.id).await;
+
+        let t = browser_install_task(&pool, vm.id, &admin.id.to_string()).await;
+        assert_claimed(&pool, vm.id, t.id).await;
+
+        let t = task::create_update_task(
+            &pool,
+            UpdateTaskNew {
+                vm_id: vm.id,
+                target_version: "v1.0.0".into(),
+                urls: json!({"download_url": "https://example.com/worker"}),
+                created_by: "system".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_claimed(&pool, vm.id, t.id).await;
+
+        let t = task::create_uninstall_task(&pool, vm.id, admin.id.to_string())
+            .await
+            .unwrap();
+        assert_claimed(&pool, vm.id, t.id).await;
+    }
+
+    #[tokio::test]
+    async fn every_internal_author_is_accepted() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let expected = [
+            "hermes",
+            "system",
+            "system:auto-enroll",
+            "system:auto-approve",
+            "system:post-approve",
+            "auto-update",
+        ];
+        assert_eq!(task::INTERNAL_TASK_AUTHORS, &expected);
+        let vm = active_vm(&pool, "vm-internal").await;
+        for author in expected {
+            let t = action_task(&pool, vm.id, "status", author).await;
+            assert_claimed(&pool, vm.id, t.id).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn enabled_schedule_author_is_accepted() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let vm = active_vm(&pool, "vm-schedule-ok").await;
+        let schedule = scheduled_command::create(
+            &pool,
+            scheduled_command::ScheduledCommandNew {
+                name: "nightly-ok".into(),
+                enabled: true,
+                target_kind: "vm".into(),
+                target_vm_id: Some(vm.id),
+                target_tag_id: None,
+                task_kind: "action".into(),
+                action_name: Some("status".into()),
+                params: json!({}),
+                command: None,
+                cron_expression: "0 3 * * *".into(),
+                created_by: None,
+            },
+        )
+        .await
+        .unwrap();
+        let t = action_task(&pool, vm.id, "status", &format!("schedule:{}", schedule.id)).await;
+        assert_claimed(&pool, vm.id, t.id).await;
+    }
+
+    #[tokio::test]
+    async fn browser_install_and_uninstall_require_an_admin_author() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let vm = active_vm(&pool, "vm-admin-only").await;
+        let operator = operator_with_access(&pool, "alice", vm.id).await;
+        let admin = admin_user(&pool, "root").await;
+
+        let refused = browser_install_task(&pool, vm.id, &operator.id.to_string()).await;
+        make_older(&pool, refused.id).await;
+        let valid = browser_install_task(&pool, vm.id, &admin.id.to_string()).await;
+        assert_cancelled_then_valid(&pool, vm.id, refused.id, valid.id).await;
+
+        let refused = task::create_uninstall_task(&pool, vm.id, operator.id.to_string())
+            .await
+            .unwrap();
+        make_older(&pool, refused.id).await;
+        let valid = task::create_uninstall_task(&pool, vm.id, admin.id.to_string())
+            .await
+            .unwrap();
+        assert_cancelled_then_valid(&pool, vm.id, refused.id, valid.id).await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_claims_never_double_deliver() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let vm = active_vm(&pool, "vm-concurrent").await;
+        let t = action_task(&pool, vm.id, "status", "system").await;
+        let (a, b) = tokio::join!(
+            task::claim_next_task(&pool, vm.id),
+            task::claim_next_task(&pool, vm.id)
+        );
+        let handed: Vec<_> = [a.unwrap().task, b.unwrap().task]
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(handed.len(), 1, "exactly one worker receives the task");
+        assert_eq!(handed[0].id, t.id);
     }
 }
