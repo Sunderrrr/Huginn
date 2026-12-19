@@ -7,6 +7,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Security
+- **The hub and MCP container images now pick up Debian security fixes.**
+  The runtime images are pinned by digest, so they kept outdated `apt`,
+  `libc6`, `libzstd1` and `zlib1g` packages flagged as high severity by Trivy.
+  The runtime build now runs `apt-get upgrade` before installing
+  `ca-certificates`, still from the same pinned base digest.
 - **An empty MCP service token can no longer authenticate admin or auth API
   calls.** When `HUGINN_MCP_SERVICE_TOKEN` was unset, an empty
   `x-mcp-service-token` header matched the empty configured value and

@@ -71,7 +71,6 @@ impl Agent {
 
     /// Test constructor: no hub client, small retry base.
     #[allow(dead_code)] // used by tests; kept public for parity tooling
-    #[allow(dead_code)]
     pub fn without_client(runner: Arc<dyn Runner>, shutdown: watch::Receiver<()>) -> Self {
         Self {
             client: None,

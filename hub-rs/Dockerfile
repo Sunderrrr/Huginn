@@ -18,7 +18,10 @@ RUN cargo build --release --locked
 # Runtime: debian slim + CA roots (OIDC/HTTPS outcalls). Runs unprivileged
 # like the Python hub did (uid 10001).
 FROM debian:stable-slim@sha256:a717a33469731894e77e912ea7d714e27c2dc38ee6554fd1a3102e92999cfc66
+# The digest pins the base image; upgrade picks up Debian security fixes
+# published since.
 RUN apt-get update \
+    && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 huginn
