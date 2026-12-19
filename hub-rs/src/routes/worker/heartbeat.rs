@@ -109,14 +109,35 @@ pub(super) async fn heartbeat(
     // Authenticate BEFORE parsing the payload: an unauthenticated caller
     // must get 401/403 whatever it sends, never a 400 that tells it the
     // endpoint is alive and which part of its body was wrong.
-    let vm = current_worker(&state, &headers).await?;
+    let mut vm = current_worker(&state, &headers).await?;
     let body = body.map_err(map_json_rejection)?.0;
     body.validate()?;
 
-    // Recover from OFFLINE on a fresh heartbeat.
-    let recovered = vm.state == VMState::Offline;
-    if recovered {
-        crate::services::notifications::notify_vm_recovered(&state.pool, &vm).await;
+    // Recover from OFFLINE on a fresh heartbeat. The conditional transition
+    // loses if the VM was revoked in the meantime or another heartbeat won the
+    // transition.
+    if vm.state == VMState::Offline {
+        match crate::models::vm::mark_recovered(&state.pool, vm.id)
+            .await
+            .map_err(db_err)?
+        {
+            Some(recovered) => {
+                vm = recovered;
+                crate::services::notifications::notify_vm_recovered(&state.pool, &vm).await;
+            }
+            None => {
+                let Some(current) = crate::models::vm::get_by_id(&state.pool, vm.id)
+                    .await
+                    .map_err(db_err)?
+                else {
+                    return Err(ApiError::forbidden("worker not approved"));
+                };
+                if !matches!(current.state, VMState::Active | VMState::Offline) {
+                    return Err(ApiError::forbidden("worker not approved"));
+                }
+                vm = current;
+            }
+        }
     }
 
     crate::models::vm::update_heartbeat(&state.pool, vm.id, Utc::now())
@@ -150,15 +171,6 @@ pub(super) async fn heartbeat(
         .await
         .map_err(db_err)?;
     }
-    if recovered {
-        crate::models::vm::set_state(&state.pool, vm.id, VMState::Active)
-            .await
-            .map_err(db_err)?;
-        // Python then commits and notifies "vm_recovered" (best-effort
-        // webhook); that notification module lands later — see
-        // INTEGRATION_NOTES.md.
-    }
-
     let row = crate::models::setting::get_settings_row(&state.pool)
         .await
         .map_err(db_err)?;
@@ -438,6 +450,243 @@ mod tests {
             )
             .is_err(),
             "empty allowlist rejects everything"
+        );
+    }
+
+    #[tokio::test]
+    async fn heartbeat_recovery_loses_to_a_concurrent_revocation() {
+        use axum::http::StatusCode;
+        use tower::ServiceExt;
+
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let _guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = crate::db::connect(&url, 4).await.expect("connect");
+        sqlx::query("DROP SCHEMA public CASCADE")
+            .execute(&pool)
+            .await
+            .expect("drop schema");
+        sqlx::query("CREATE SCHEMA public")
+            .execute(&pool)
+            .await
+            .expect("create schema");
+        crate::db::run_migrations(&pool).await.expect("migrations");
+
+        let server = crate::services::notifications::testing::MockWebhook::start();
+        crate::models::setting::upsert(
+            &pool,
+            crate::models::setting::SettingValues {
+                notifications_enabled: true,
+                generic_webhook_url: Some(server.url("/hook")),
+                notify_vm_recovered: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("settings");
+
+        let config = crate::config::Config {
+            require_tls: false,
+            ..crate::config::Config::default()
+        };
+        let state = WorkerState::new(pool.clone(), config);
+        let app = crate::routes::worker::router(state.clone());
+
+        let secret = "s3cret";
+        let mut new = crate::models::vm::VmNew::new("worker-1", WorkerArch::Amd64);
+        new.worker_secret_hash = Some(state.security.hash_secret(secret));
+        let vm = crate::models::vm::create(&pool, new).await.expect("vm");
+        crate::models::vm::approve(&pool, vm.id, None)
+            .await
+            .expect("approve")
+            .expect("vm exists");
+        crate::models::vm::set_state(&pool, vm.id, VMState::Offline)
+            .await
+            .expect("offline")
+            .expect("vm exists");
+
+        // Hold the VM row so the heartbeat blocks after authenticating with
+        // the still-offline row. Then revoke before releasing the lock.
+        let mut tx = pool.begin().await.expect("tx");
+        sqlx::query("SELECT id FROM vms WHERE id = $1 FOR UPDATE")
+            .bind(vm.id)
+            .execute(&mut *tx)
+            .await
+            .expect("lock vm");
+
+        let mut request = crate::routes::worker::testing::json_request(
+            "POST",
+            "/api/worker/heartbeat",
+            serde_json::json!({}),
+        );
+        request
+            .headers_mut()
+            .insert("x-worker-id", vm.id.to_string().parse().unwrap());
+        request
+            .headers_mut()
+            .insert("x-worker-secret", secret.parse().unwrap());
+        let handle = tokio::spawn(async move { app.oneshot(request).await.unwrap() });
+
+        // Wait until the heartbeat connection is blocked on the row lock.
+        let mut blocked = false;
+        for _ in 0..500 {
+            let count: (i64,) = sqlx::query_as(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("pg_stat_activity");
+            if count.0 > 0 {
+                blocked = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(blocked, "heartbeat must block on the locked VM row");
+
+        sqlx::query("UPDATE vms SET state = 'revoked'::vm_state WHERE id = $1")
+            .bind(vm.id)
+            .execute(&mut *tx)
+            .await
+            .expect("revoke");
+        tx.commit().await.expect("commit");
+
+        let response = handle.await.expect("heartbeat task");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = crate::routes::worker::testing::body_json(response).await;
+        assert_eq!(body["detail"], "worker not approved");
+        let after = crate::models::vm::get_by_id(&pool, vm.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.state, VMState::Revoked);
+        assert!(
+            server.requests().is_empty(),
+            "a revoked VM must not emit a recovery notification"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_heartbeats_both_recover_an_offline_vm_once() {
+        use axum::http::StatusCode;
+        use tower::ServiceExt;
+
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let _guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = crate::db::connect(&url, 4).await.expect("connect");
+        sqlx::query("DROP SCHEMA public CASCADE")
+            .execute(&pool)
+            .await
+            .expect("drop schema");
+        sqlx::query("CREATE SCHEMA public")
+            .execute(&pool)
+            .await
+            .expect("create schema");
+        crate::db::run_migrations(&pool).await.expect("migrations");
+
+        let server = crate::services::notifications::testing::MockWebhook::start();
+        crate::models::setting::upsert(
+            &pool,
+            crate::models::setting::SettingValues {
+                notifications_enabled: true,
+                generic_webhook_url: Some(server.url("/hook")),
+                notify_vm_recovered: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("settings");
+
+        let config = crate::config::Config {
+            require_tls: false,
+            ..crate::config::Config::default()
+        };
+        let state = WorkerState::new(pool.clone(), config);
+        let app = crate::routes::worker::router(state.clone());
+
+        let secret = "s3cret";
+        let mut new = crate::models::vm::VmNew::new("worker-1", WorkerArch::Amd64);
+        new.worker_secret_hash = Some(state.security.hash_secret(secret));
+        let vm = crate::models::vm::create(&pool, new).await.expect("vm");
+        crate::models::vm::approve(&pool, vm.id, None)
+            .await
+            .expect("approve")
+            .expect("vm exists");
+        crate::models::vm::set_state(&pool, vm.id, VMState::Offline)
+            .await
+            .expect("offline")
+            .expect("vm exists");
+
+        let make_request = |vm_id: uuid::Uuid, secret: &str| {
+            let mut request = crate::routes::worker::testing::json_request(
+                "POST",
+                "/api/worker/heartbeat",
+                serde_json::json!({}),
+            );
+            request
+                .headers_mut()
+                .insert("x-worker-id", vm_id.to_string().parse().unwrap());
+            request
+                .headers_mut()
+                .insert("x-worker-secret", secret.parse().unwrap());
+            request
+        };
+        let request1 = make_request(vm.id, secret);
+        let request2 = make_request(vm.id, secret);
+
+        // Hold the VM row so both heartbeats authenticate with the still-offline
+        // row and block on the recovery UPDATE.
+        let mut tx = pool.begin().await.expect("tx");
+        sqlx::query("SELECT id FROM vms WHERE id = $1 FOR UPDATE")
+            .bind(vm.id)
+            .execute(&mut *tx)
+            .await
+            .expect("lock vm");
+
+        let app1 = app.clone();
+        let app2 = app;
+        let handle1 = tokio::spawn(async move { app1.oneshot(request1).await.unwrap() });
+        let handle2 = tokio::spawn(async move { app2.oneshot(request2).await.unwrap() });
+
+        let mut blocked = false;
+        for _ in 0..500 {
+            let count: (i64,) = sqlx::query_as(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("pg_stat_activity");
+            if count.0 >= 2 {
+                blocked = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(blocked, "both heartbeats must block on the locked VM row");
+
+        tx.commit().await.expect("commit");
+
+        let response1 = handle1.await.expect("heartbeat task 1");
+        let response2 = handle2.await.expect("heartbeat task 2");
+        assert_eq!(response1.status(), StatusCode::OK);
+        assert_eq!(response2.status(), StatusCode::OK);
+        let after = crate::models::vm::get_by_id(&pool, vm.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.state, VMState::Active);
+        let requests = server.requests();
+        assert_eq!(
+            requests.len(),
+            1,
+            "only the transition winner emits the recovery notification"
         );
     }
 }
