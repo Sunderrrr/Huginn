@@ -61,6 +61,8 @@ pub struct SettingsOut {
     pub backup_s3_access_key: String,
     pub backup_s3_secret_key_configured: bool,
     pub backup_s3_retention_days: i32,
+    pub backup_age_recipient: String,
+    pub backup_allow_unencrypted: bool,
     pub enrollment_base_url: String,
 
     // Browser automation (migrations/0005): the pinned Obscura engine
@@ -117,6 +119,8 @@ impl SettingsOut {
             backup_s3_access_key: row.backup_s3_access_key.clone(),
             backup_s3_secret_key_configured: row.backup_s3_secret_configured(),
             backup_s3_retention_days: row.backup_s3_retention_days,
+            backup_age_recipient: row.backup_age_recipient.clone(),
+            backup_allow_unencrypted: row.backup_allow_unencrypted,
             enrollment_base_url: row.enrollment_base_url.clone(),
             browser_engine_version: row.browser_engine_version.clone(),
             browser_engine_sha256_amd64: row.browser_engine_sha256_amd64.clone(),
@@ -206,6 +210,8 @@ pub struct SettingsUpdate {
     pub backup_s3_access_key: Option<String>,
     pub backup_s3_secret_key: Option<String>,
     pub backup_s3_retention_days: Option<i32>,
+    pub backup_age_recipient: Option<String>,
+    pub backup_allow_unencrypted: Option<bool>,
 
     /// Fleet enrollment (`migrations/0003`): the base URL of the install
     /// command shown in the "Add VM" modal. Empty = dashboard origin.
@@ -290,6 +296,21 @@ impl SettingsUpdate {
                 ));
             }
         }
+        // Backup encryption recipient: empty or a valid age public key. A
+        // private key gets its own message and is never echoed back.
+        if let Some(recipient) = &self.backup_age_recipient {
+            let value = recipient.trim();
+            if crate::services::backup::is_age_private_key(value) {
+                return Err(RouteError::bad_request(
+                    "backup_age_recipient must be an age public key (age1…), not a private key",
+                ));
+            }
+            if !value.is_empty() && !crate::services::backup::is_valid_age_recipient(value) {
+                return Err(RouteError::bad_request(
+                    "backup_age_recipient must be empty or a valid age public key (age1…)",
+                ));
+            }
+        }
         // The enrollment base URL: empty (= dashboard origin) or an
         // absolute http(s):// URL — the workers trust it for enrollment.
         if let Some(url) = &self.enrollment_base_url {
@@ -352,6 +373,10 @@ impl SettingsUpdate {
         let mut detail = serde_json::Map::new();
         let mut push = |key: &str, value: serde_json::Value| {
             let value = if secret_keys.contains(&key)
+                || (key == "backup_age_recipient"
+                    && value
+                        .as_str()
+                        .is_some_and(crate::services::backup::is_age_private_key))
                 || (webhook_keys.contains(&key) && value.as_str().is_some_and(|v| !v.is_empty()))
             {
                 serde_json::json!("***")
@@ -474,6 +499,12 @@ impl SettingsUpdate {
         if let Some(v) = self.backup_s3_retention_days {
             push("backup_s3_retention_days", v.into());
         }
+        if let Some(v) = &self.backup_age_recipient {
+            push("backup_age_recipient", v.clone().into());
+        }
+        if let Some(v) = self.backup_allow_unencrypted {
+            push("backup_allow_unencrypted", v.into());
+        }
         // Post-parity hub extensions (migrations 0003/0005) — none of these
         // are secrets: the enrollment URL is fleet-wide and the browser
         // engine coordinates ride in the `browser_install` task payloads.
@@ -543,6 +574,8 @@ pub fn values_from(row: &Setting) -> SettingValues {
         backup_s3_access_key: row.backup_s3_access_key.clone(),
         backup_s3_secret_key: row.backup_s3_secret_key.clone(),
         backup_s3_retention_days: row.backup_s3_retention_days,
+        backup_age_recipient: row.backup_age_recipient.clone(),
+        backup_allow_unencrypted: row.backup_allow_unencrypted,
         enrollment_base_url: row.enrollment_base_url.clone(),
         browser_engine_version: row.browser_engine_version.clone(),
         browser_engine_sha256_amd64: row.browser_engine_sha256_amd64.clone(),
@@ -599,6 +632,8 @@ pub fn setting_row(values: SettingValues, updated_at: DateTime<Utc>) -> Setting 
         backup_s3_access_key: values.backup_s3_access_key,
         backup_s3_secret_key: values.backup_s3_secret_key,
         backup_s3_retention_days: values.backup_s3_retention_days,
+        backup_age_recipient: values.backup_age_recipient,
+        backup_allow_unencrypted: values.backup_allow_unencrypted,
         enrollment_base_url: values.enrollment_base_url.clone(),
         browser_engine_version: values.browser_engine_version.clone(),
         browser_engine_sha256_amd64: values.browser_engine_sha256_amd64.clone(),

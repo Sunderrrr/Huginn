@@ -32,6 +32,8 @@ export function BackupsPage() {
   const [accessKey, setAccessKey] = useState("");
   const [secretKey, setSecretKey] = useState("");
   const [retention, setRetention] = useState("");
+  const [ageRecipient, setAgeRecipient] = useState("");
+  const [allowUnencrypted, setAllowUnencrypted] = useState(false);
   const [secretSet, setSecretSet] = useState(false);
 
   // Result of the last "Back up now" run.
@@ -50,6 +52,8 @@ export function BackupsPage() {
         ? ""
         : String(settings.backup_s3_retention_days),
     );
+    setAgeRecipient(settings.backup_age_recipient ?? "");
+    setAllowUnencrypted(settings.backup_allow_unencrypted ?? false);
     // The secret is write-only: the API only tells us whether one is stored.
     setSecretSet(
       settings.backup_s3_secret_key_configured ?? !!settings.backup_s3_secret_key,
@@ -78,6 +82,8 @@ export function BackupsPage() {
         // Write-only: omit when blank so the stored secret stays unchanged.
         backup_s3_secret_key: secretKey || undefined,
         backup_s3_retention_days: days,
+        backup_age_recipient: ageRecipient.trim(),
+        backup_allow_unencrypted: allowUnencrypted,
       } as Partial<Settings>);
       setSecretKey("");
       if (secretKey) setSecretSet(true);
@@ -109,6 +115,8 @@ export function BackupsPage() {
   }
 
   const s3Configured = backups?.configured ?? false;
+  const missingAgeEncryption =
+    s3Configured && settings !== undefined && !ageRecipient.trim() && !allowUnencrypted;
 
   return (
     <div>
@@ -123,6 +131,22 @@ export function BackupsPage() {
       </p>
 
       <div className="stack" style={{ gap: 24, maxWidth: 760 }}>
+        {missingAgeEncryption && (
+          <div
+            role="alert"
+            style={{
+              padding: "12px 16px",
+              border: "1px solid var(--blood)",
+              background: "rgba(255, 77, 77, 0.08)",
+              fontSize: 13,
+              lineHeight: 1.5,
+            }}
+          >
+            Backups are configured without an Age public key. Add one below or enable{" "}
+            <b>Allow unencrypted backups</b>; otherwise backups will fail.
+          </div>
+        )}
+
         {/* S3 target config */}
         <motion.div
           className="panel panel--bracket"
@@ -221,6 +245,40 @@ export function BackupsPage() {
               />
               <Hint>Backups older than this are pruned on every run.</Hint>
             </Field>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 14 }}>
+              <Field label="Age public key">
+                <input
+                  className="field"
+                  aria-label="Age public key"
+                  value={ageRecipient}
+                  onChange={(e) => setAgeRecipient(e.target.value)}
+                  disabled={!isAdmin}
+                  placeholder="age1…"
+                />
+                <Hint>
+                  The dump is encrypted to this age public key before upload. Generate the key
+                  pair with <b>age-keygen</b> and keep the private key off the hub.
+                </Hint>
+              </Field>
+              <div>
+                <label
+                  className="row"
+                  style={{ gap: 8, cursor: isAdmin ? "pointer" : "default", marginTop: 8 }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={allowUnencrypted}
+                    onChange={(e) => setAllowUnencrypted(e.target.checked)}
+                    disabled={!isAdmin}
+                  />
+                  <span style={{ fontSize: 13 }}>Allow unencrypted backups</span>
+                </label>
+                <Hint>
+                  Off by default: with no Age public key, backups are refused until this is
+                  enabled.
+                </Hint>
+              </div>
+            </div>
           </div>
 
           {isAdmin ? (

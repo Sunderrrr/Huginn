@@ -81,6 +81,30 @@ Let's Encrypt certificates.
 Upgrades: re-run the same `docker compose … up -d --build` (the hub re-applies
 migrations on start).
 
+## Backup encryption
+
+Database backups are encrypted with [age](https://age-encryption.org) before
+they are uploaded to S3. Create a key pair **on your own machine** — never on
+the hub host — and keep the private key off the hub:
+
+```bash
+age-keygen -o huginn-backup.key
+age-keygen -y huginn-backup.key   # prints the public key: age1…
+```
+
+In the dashboard's **Backups** page (or `PUT /api/settings`), paste the `age1…`
+public key into **Age public key** and save. Nightly and manual backups are then
+stored as `huginn-db-<timestamp>.sql.gz.age`. Until a key is configured,
+backups are refused; the **Allow unencrypted backups** checkbox is an explicit,
+off-by-default opt-in for storing plain `.sql.gz` dumps.
+
+Restore on a trusted machine that holds the private key (`key.txt` is the
+`age-keygen` output):
+
+```bash
+age -d -i key.txt huginn-db-<timestamp>.sql.gz.age | gunzip | psql "$DATABASE_URL"
+```
+
 ### Keeping the stack up
 
 Some hosts stop containers on their own (a supervisor, a maintenance script).

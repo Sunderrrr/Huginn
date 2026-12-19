@@ -32,7 +32,8 @@ const COLUMNS: &str = "id, target_worker_version, target_release_repo, allowed_r
                       browser_engine_version, browser_engine_sha256_amd64, \
                       browser_engine_sha256_arm64, browser_engine_auto_update, \
                       browser_engine_check_time, browser_engine_last_check_at, \
-                      browser_engine_last_check_result";
+                      browser_engine_last_check_result, backup_age_recipient, \
+                      backup_allow_unencrypted";
 
 /// Fleet-wide configuration (one row).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, sqlx::FromRow)]
@@ -94,6 +95,12 @@ pub struct Setting {
     /// Delete backup objects older than this many days (0 = keep forever).
     #[serde(default = "default_backup_retention_days")]
     pub backup_s3_retention_days: i32,
+    /// Age public key (`age1…`) the dump is encrypted to before upload.
+    #[serde(default)]
+    pub backup_age_recipient: String,
+    /// Allow unencrypted uploads when no recipient is configured.
+    #[serde(default)]
+    pub backup_allow_unencrypted: bool,
     /// Base URL for the install command in the "Add VM" modal. Empty = dashboard origin.
     pub enrollment_base_url: String,
     /// Browser automation (migrations/0005): the pinned Obscura engine
@@ -184,6 +191,8 @@ pub struct SettingValues {
     pub backup_s3_access_key: String,
     pub backup_s3_secret_key: Option<String>,
     pub backup_s3_retention_days: i32,
+    pub backup_age_recipient: String,
+    pub backup_allow_unencrypted: bool,
     /// The base URL used in the "Add VM" install command. Empty = dashboard origin.
     pub enrollment_base_url: String,
     /// Browser automation: the pinned engine release (see `Setting`).
@@ -240,6 +249,8 @@ impl Default for SettingValues {
             backup_s3_access_key: String::new(),
             backup_s3_secret_key: None,
             backup_s3_retention_days: 30,
+            backup_age_recipient: String::new(),
+            backup_allow_unencrypted: false,
             enrollment_base_url: String::new(),
             browser_engine_version: String::new(),
             browser_engine_sha256_amd64: String::new(),
@@ -305,6 +316,8 @@ pub fn values_from(row: &Setting) -> SettingValues {
         backup_s3_access_key: row.backup_s3_access_key.clone(),
         backup_s3_secret_key: row.backup_s3_secret_key.clone(),
         backup_s3_retention_days: row.backup_s3_retention_days,
+        backup_age_recipient: row.backup_age_recipient.clone(),
+        backup_allow_unencrypted: row.backup_allow_unencrypted,
         enrollment_base_url: row.enrollment_base_url.clone(),
         browser_engine_version: row.browser_engine_version.clone(),
         browser_engine_sha256_amd64: row.browser_engine_sha256_amd64.clone(),
@@ -333,10 +346,10 @@ pub async fn upsert(pool: &PgPool, values: SettingValues) -> Result<Setting, DbE
          enrollment_base_url, browser_engine_version, browser_engine_sha256_amd64, \
          browser_engine_sha256_arm64, browser_engine_auto_update, \
          browser_engine_check_time, browser_engine_last_check_at, \
-         browser_engine_last_check_result) \
+         browser_engine_last_check_result, backup_age_recipient, backup_allow_unencrypted) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, \
          $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, \
-         $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49) \
+         $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51) \
          ON CONFLICT (id) DO UPDATE SET \
          target_worker_version = EXCLUDED.target_worker_version, \
          target_release_repo = EXCLUDED.target_release_repo, \
@@ -385,7 +398,9 @@ pub async fn upsert(pool: &PgPool, values: SettingValues) -> Result<Setting, DbE
          browser_engine_auto_update = EXCLUDED.browser_engine_auto_update, \
          browser_engine_check_time = EXCLUDED.browser_engine_check_time, \
          browser_engine_last_check_at = EXCLUDED.browser_engine_last_check_at, \
-         browser_engine_last_check_result = EXCLUDED.browser_engine_last_check_result \
+         browser_engine_last_check_result = EXCLUDED.browser_engine_last_check_result, \
+         backup_age_recipient = EXCLUDED.backup_age_recipient, \
+         backup_allow_unencrypted = EXCLUDED.backup_allow_unencrypted \
          RETURNING {COLUMNS}"
     ))
     .bind(SETTINGS_SINGLETON_ID)
@@ -437,6 +452,8 @@ pub async fn upsert(pool: &PgPool, values: SettingValues) -> Result<Setting, DbE
     .bind(&values.browser_engine_check_time)
     .bind(values.browser_engine_last_check_at)
     .bind(&values.browser_engine_last_check_result)
+    .bind(&values.backup_age_recipient)
+    .bind(values.backup_allow_unencrypted)
     .fetch_one(pool)
     .await?;
     Ok(row)
@@ -461,6 +478,8 @@ mod tests {
         assert!(!d.backup_s3_enabled);
         assert_eq!(d.backup_s3_retention_days, 30);
         assert!(d.backup_s3_secret_key.is_none());
+        assert_eq!(d.backup_age_recipient, "");
+        assert!(!d.backup_allow_unencrypted);
     }
 
     #[test]
@@ -510,6 +529,8 @@ mod tests {
             backup_s3_access_key: String::new(),
             backup_s3_secret_key: None,
             backup_s3_retention_days: 30,
+            backup_age_recipient: String::new(),
+            backup_allow_unencrypted: false,
             enrollment_base_url: String::new(),
             browser_engine_version: String::new(),
             browser_engine_sha256_amd64: String::new(),
@@ -558,6 +579,9 @@ mod tests {
             browser_engine_sha256_amd64: "a".repeat(64),
             browser_engine_sha256_arm64: "b".repeat(64),
             notify_vm_offline: false,
+            backup_age_recipient: "age1t7rxyev2z3rw82stdlrrepyc39nvn86l5078zqkf5uasdy86jp6svpy7pa"
+                .into(),
+            backup_allow_unencrypted: false,
             ..SettingValues::default()
         };
 
@@ -568,14 +592,23 @@ mod tests {
         assert_eq!(row.browser_engine_version, "v0.2.5");
         assert_eq!(row.browser_engine_sha256_amd64, "a".repeat(64));
         assert_eq!(row.browser_engine_sha256_arm64, "b".repeat(64));
+        assert_eq!(
+            row.backup_age_recipient,
+            "age1t7rxyev2z3rw82stdlrrepyc39nvn86l5078zqkf5uasdy86jp6svpy7pa"
+        );
+        assert!(!row.backup_allow_unencrypted);
         assert!(!row.notify_vm_offline);
 
         // ON CONFLICT path — the previously-broken update branch.
         values.enrollment_base_url = "https://example.com".into();
         values.browser_engine_version = "v0.3.0".into();
+        values.backup_age_recipient = String::new();
+        values.backup_allow_unencrypted = true;
         let row = upsert(&pool, values).await.expect("conflict upsert");
         assert_eq!(row.enrollment_base_url, "https://example.com");
         assert_eq!(row.browser_engine_version, "v0.3.0");
+        assert_eq!(row.backup_age_recipient, "");
+        assert!(row.backup_allow_unencrypted);
 
         drop(guard);
     }

@@ -47,7 +47,7 @@ interface RecordedCall {
   body?: unknown;
 }
 
-function stubApi(list: unknown = LIST): RecordedCall[] {
+function stubApi(list: unknown = LIST, settingsOverride: Record<string, unknown> = {}): RecordedCall[] {
   const calls: RecordedCall[] = [];
   vi.stubGlobal(
     "fetch",
@@ -63,7 +63,7 @@ function stubApi(list: unknown = LIST): RecordedCall[] {
           }),
         );
       if (url.includes("/api/auth/me")) return json(ADMIN);
-      if (url.includes("/api/settings")) return json(SETTINGS);
+      if (url.includes("/api/settings")) return json({ ...SETTINGS, ...settingsOverride });
       if (url.includes("/api/backups")) {
         if (method === "POST") {
           return json({ name: "huginn-20261015-040000.sql.gz", size: 2048, duration_ms: 1500 }, 201);
@@ -161,6 +161,71 @@ describe("BackupsPage", () => {
       ).toBe(true),
     );
     confirmSpy.mockRestore();
+  });
+
+  it("saves the Age public key and the allow-unencrypted opt-in", async () => {
+    const calls = stubApi();
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText("huginn-20261015-030000.sql.gz");
+    const keyInput = await screen.findByLabelText(/age public key/i);
+    const allow = screen.getByRole("checkbox", { name: /allow unencrypted backups/i });
+    expect(allow).not.toBeChecked();
+    const recipient = "age1t7rxyev2z3rw82stdlrrepyc39nvn86l5078zqkf5uasdy86jp6svpy7pa";
+    await user.type(keyInput, recipient);
+    await user.click(allow);
+    await user.click(screen.getByRole("button", { name: /save target/i }));
+    await waitFor(() =>
+      expect(
+        calls.some(
+          (c) =>
+            c.method === "PUT" &&
+            c.url.includes("/api/settings") &&
+            (c.body as Record<string, unknown>).backup_age_recipient === recipient &&
+            (c.body as Record<string, unknown>).backup_allow_unencrypted === true,
+        ),
+      ).toBe(true),
+    );
+  });
+
+  it("pre-fills the stored Age public key and opt-in", async () => {
+    const recipient = "age1t7rxyev2z3rw82stdlrrepyc39nvn86l5078zqkf5uasdy86jp6svpy7pa";
+    stubApi(LIST, { backup_age_recipient: recipient, backup_allow_unencrypted: true });
+    renderPage();
+    expect(await screen.findByDisplayValue(recipient)).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: /allow unencrypted backups/i })).toBeChecked();
+  });
+
+  it("warns when backups are configured without a key or unencrypted opt-in", async () => {
+    stubApi(LIST, { backup_age_recipient: "", backup_allow_unencrypted: false });
+    renderPage();
+    expect(await screen.findByText(/without an age public key/i)).toBeInTheDocument();
+    expect(screen.getByText(/add one below/i)).toBeInTheDocument();
+  });
+
+  it("hides the unencrypted-backup warning when a key is configured", async () => {
+    stubApi(LIST, {
+      backup_age_recipient: "age1t7rxyev2z3rw82stdlrrepyc39nvn86l5078zqkf5uasdy86jp6svpy7pa",
+      backup_allow_unencrypted: false,
+    });
+    renderPage();
+    await screen.findByText("huginn-20261015-030000.sql.gz");
+    await screen.findByDisplayValue(
+      "age1t7rxyev2z3rw82stdlrrepyc39nvn86l5078zqkf5uasdy86jp6svpy7pa",
+    );
+    expect(screen.queryByText(/without an age public key/i)).not.toBeInTheDocument();
+  });
+
+  it("hides the unencrypted-backup warning when unencrypted uploads are allowed", async () => {
+    stubApi(LIST, { backup_age_recipient: "", backup_allow_unencrypted: true });
+    renderPage();
+    await screen.findByText("huginn-20261015-030000.sql.gz");
+    await waitFor(() =>
+      expect(
+        screen.getByRole("checkbox", { name: /allow unencrypted backups/i }),
+      ).toBeChecked(),
+    );
+    expect(screen.queryByText(/without an age public key/i)).not.toBeInTheDocument();
   });
 
   it("shows a clear empty state when S3 is not configured", async () => {

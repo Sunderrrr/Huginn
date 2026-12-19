@@ -221,6 +221,9 @@ export interface Settings {
   backup_s3_secret_key?: string | null;
   backup_s3_secret_key_configured?: boolean;
   backup_s3_retention_days?: number | null;
+  // age backup encryption: public recipient key + explicit unencrypted opt-in.
+  backup_age_recipient?: string | null;
+  backup_allow_unencrypted?: boolean;
   enrollment_base_url?: string | null;
   // Browser automation: the pinned Obscura engine release `browser_install`
   // tasks download (admin-only read; workers get it via the task payload).

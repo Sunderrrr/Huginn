@@ -52,6 +52,10 @@ pub struct S3Config {
     pub prefix: String,
     pub access_key: String,
     pub secret_key: String,
+    /// Age public key the dump is encrypted to (`""` = no encryption key).
+    pub age_recipient: String,
+    /// Explicit opt-in to unencrypted uploads when no recipient is set.
+    pub allow_unencrypted: bool,
 }
 
 /// `Debug` that never prints the secret key.
@@ -64,6 +68,8 @@ impl fmt::Debug for S3Config {
             .field("prefix", &self.prefix)
             .field("access_key", &self.access_key)
             .field("secret_key", &"***")
+            .field("age_recipient", &self.age_recipient)
+            .field("allow_unencrypted", &self.allow_unencrypted)
             .finish()
     }
 }
@@ -101,6 +107,8 @@ impl S3Config {
                 .unwrap_or_default()
                 .trim()
                 .to_owned(),
+            age_recipient: row.backup_age_recipient.trim().to_owned(),
+            allow_unencrypted: row.backup_allow_unencrypted,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -387,7 +395,7 @@ impl S3Client {
                 let Some(name) = key.strip_prefix(prefix.as_str()) else {
                     continue;
                 };
-                if name.is_empty() || name.contains('/') || !name.ends_with(".sql.gz") {
+                if name.is_empty() || name.contains('/') || !super::has_backup_extension(name) {
                     continue;
                 }
                 objects.push(BackupObject {
@@ -513,6 +521,8 @@ impl crate::models::setting::SettingValues {
             backup_s3_access_key: self.backup_s3_access_key,
             backup_s3_secret_key: self.backup_s3_secret_key,
             backup_s3_retention_days: self.backup_s3_retention_days,
+            backup_age_recipient: self.backup_age_recipient,
+            backup_allow_unencrypted: self.backup_allow_unencrypted,
             enrollment_base_url: String::new(),
             browser_engine_version: String::new(),
             browser_engine_sha256_amd64: String::new(),
@@ -539,6 +549,8 @@ mod tests {
             prefix: "db".to_owned(),
             access_key: "AKIDEXAMPLE".to_owned(),
             secret_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".to_owned(),
+            age_recipient: String::new(),
+            allow_unencrypted: false,
         }
     }
 
@@ -674,6 +686,28 @@ mod tests {
         // would have re-sent the signed Authorization header).
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn list_includes_encrypted_backups() {
+        let server = MockServer::start().await;
+        let endpoint = format!("http://{}", server.address());
+        let client = S3Client::new(config_for(&endpoint)).unwrap();
+
+        let xml = r#"<ListBucketResult>
+          <IsTruncated>false</IsTruncated>
+          <Contents><Key>db/huginn-db-20260101T031500Z.sql.gz</Key><LastModified>2026-01-01T03:15:00Z</LastModified><Size>4</Size></Contents>
+          <Contents><Key>db/huginn-db-20260102T031500Z.sql.gz.age</Key><LastModified>2026-01-02T03:15:00Z</LastModified><Size>8</Size></Contents>
+          <Contents><Key>db/notes.txt</Key><LastModified>2026-01-02T03:15:00Z</LastModified><Size>1</Size></Contents>
+        </ListBucketResult>"#;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(xml, "application/xml"))
+            .mount(&server)
+            .await;
+        let objects = client.list_objects().await.unwrap();
+        assert_eq!(objects.len(), 2, "{objects:?}");
+        assert_eq!(objects[0].name, "huginn-db-20260101T031500Z.sql.gz");
+        assert_eq!(objects[1].name, "huginn-db-20260102T031500Z.sql.gz.age");
     }
 
     /// PUT / HEAD / LIST / DELETE against a fake S3 (wiremock), including the
