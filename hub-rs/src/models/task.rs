@@ -475,6 +475,13 @@ pub async fn create_browser_install_task(
     .await
 }
 
+/// Outcome of `submit_result`: the task row and whether it actually changed.
+#[derive(Debug, Clone)]
+pub struct SubmitOutcome {
+    pub task: Task,
+    pub changed: bool,
+}
+
 /// Inputs for `submit_result`.
 #[derive(Debug, Clone)]
 pub struct SubmitResult {
@@ -706,10 +713,13 @@ pub fn truncate_output(text: Option<&str>, limit: usize) -> Option<String> {
 }
 
 /// Record a worker result. Idempotent: duplicate results for an already
-/// terminal task are ignored and the row returned unchanged. Returns `None`
-/// when the task doesn't exist or belongs to another VM (parity with
-/// `tasks_service.submit_result`).
-pub async fn submit_result(pool: &PgPool, res: SubmitResult) -> Result<Option<Task>, DbError> {
+/// terminal task are ignored and the row returned unchanged with
+/// `changed = false`. Returns `None` when the task doesn't exist or belongs to
+/// another VM (parity with `tasks_service.submit_result`).
+pub async fn submit_result(
+    pool: &PgPool,
+    res: SubmitResult,
+) -> Result<Option<SubmitOutcome>, DbError> {
     let mut tx = pool.begin().await?;
     let row = sqlx::query_as::<_, Task>(&format!(
         "SELECT {COLUMNS} FROM tasks WHERE id = $1 AND vm_id = $2 FOR UPDATE"
@@ -724,7 +734,10 @@ pub async fn submit_result(pool: &PgPool, res: SubmitResult) -> Result<Option<Ta
     };
     if task.status.is_terminal() {
         tx.commit().await?;
-        return Ok(Some(task));
+        return Ok(Some(SubmitOutcome {
+            task,
+            changed: false,
+        }));
     }
     let cap = res.output_cap_bytes;
     let stdout = truncate_output(res.stdout.as_deref(), cap);
@@ -746,7 +759,10 @@ pub async fn submit_result(pool: &PgPool, res: SubmitResult) -> Result<Option<Ta
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(Some(task))
+    Ok(Some(SubmitOutcome {
+        task,
+        changed: true,
+    }))
 }
 
 /// Wait until the task reaches a terminal state or `timeout` elapses.
