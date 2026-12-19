@@ -121,6 +121,12 @@ proxy trust (`HUGINN_TRUST_FORWARDED_FOR`), bootstrap admin, and the target
 worker version. The hub refuses to boot in `HUGINN_ENV=prod` with placeholder
 secrets.
 
+If another reverse proxy (Traefik, nginx…) sits in front of Caddy, set
+`HUGINN_EDGE_TRUSTED_PROXIES` to its exact `/32` address(es), space-separated;
+it must send `X-Forwarded-For`. Unset or empty keeps loopback only. Never add
+private or container ranges: Caddy may see the bridge gateway as the peer of
+every client, and any of them could then forge its IP.
+
 ## Day-2 operations
 
 ### Keeping the stack up (watchdog)
