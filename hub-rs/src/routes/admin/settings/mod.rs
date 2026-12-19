@@ -600,6 +600,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn put_settings_masks_webhook_urls_in_the_audit_log() {
+        let (store, state, admin) = setup();
+        let discord_url = "https://discord.com/api/webhooks/123456/discord-token-secret";
+        let generic_url = "https://hooks.example.com/services/generic-token-secret";
+        let app = router(state.clone());
+        let request = json_request_with(
+            "PUT",
+            "/api/settings",
+            json!({
+                "discord_webhook_url": discord_url,
+                "generic_webhook_url": generic_url,
+            }),
+            &[(
+                "authorization",
+                format!("Bearer {}", bearer(&state, &admin)),
+            )],
+        );
+        let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        {
+            let db = store.db.lock().unwrap();
+            let entry = db.audit.last().unwrap();
+            assert_eq!(entry.event_type, "settings_update");
+            assert_eq!(entry.detail["discord_webhook_url"], json!("***"));
+            assert_eq!(entry.detail["generic_webhook_url"], json!("***"));
+            let rendered = serde_json::to_string(entry).unwrap();
+            assert!(!rendered.contains("discord-token-secret"), "{rendered}");
+            assert!(!rendered.contains("generic-token-secret"), "{rendered}");
+            // The real URLs are still what gets stored.
+            let row = db.settings.as_ref().expect("saved settings");
+            assert_eq!(row.discord_webhook_url.as_deref(), Some(discord_url));
+            assert_eq!(row.generic_webhook_url.as_deref(), Some(generic_url));
+        }
+
+        // Clearing a webhook logs the empty value, and absent fields stay absent.
+        let app = router(state.clone());
+        let request = json_request_with(
+            "PUT",
+            "/api/settings",
+            json!({"discord_webhook_url": ""}),
+            &[(
+                "authorization",
+                format!("Bearer {}", bearer(&state, &admin)),
+            )],
+        );
+        let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let db = store.db.lock().unwrap();
+        let entry = db.audit.last().unwrap();
+        assert_eq!(entry.detail["discord_webhook_url"], json!(""));
+        assert!(entry.detail.get("generic_webhook_url").is_none());
+        let row = db.settings.as_ref().expect("saved settings");
+        assert_eq!(row.discord_webhook_url.as_deref(), Some(""));
+    }
+
+    #[tokio::test]
     async fn put_settings_is_admin_only() {
         let (store, state, admin) = setup();
         let ro = seed_user(&store, make_user("ro", UserRole::Readonly));
