@@ -7,6 +7,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Security
+- **Operators can no longer read audit entries for VMs outside their scope.**
+  `GET /api/audit` returned the whole fleet's command history to any operator.
+  It now filters in SQL to the caller's accessible VMs (plus their own non-VM
+  entries) and answers 403 `access to this VM denied` when `?vm_id` targets a
+  VM they cannot access; admins and unrestricted service agents keep the full
+  view.
 - **The hub and MCP container images now pick up Debian security fixes.**
   The runtime images are pinned by digest, so they kept outdated `apt`,
   `libc6`, `libzstd1` and `zlib1g` packages flagged as high severity by Trivy.

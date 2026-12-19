@@ -158,20 +158,40 @@ async fn list_audit(
     query: Result<Query<ListAuditQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Result<impl IntoResponse, RouteError> {
     let ip = client_ip(&headers, &state.config, super::peer_addr(peer));
-    let _principal = require_operator(&state, &headers, ip.as_deref()).await?;
+    let principal = require_operator(&state, &headers, ip.as_deref()).await?;
     let Query(query) = query.map_err(map_path_rejection)?;
     if !(1..=1000).contains(&query.limit) {
         return Err(ApiError::unprocessable_entity("limit must be between 1 and 1000").into());
     }
 
-    let rows = audit::list_filtered(
-        &state.pool,
-        query.vm_id,
-        query.event_type.as_deref(),
-        query.limit,
-    )
-    .await
-    .map_err(db_err)?;
+    let allowed = super::accessible_vm_ids(&state.pool, &principal)
+        .await
+        .map_err(db_err)?;
+    let rows = match allowed.as_deref() {
+        None => audit::list_filtered(
+            &state.pool,
+            query.vm_id,
+            query.event_type.as_deref(),
+            query.limit,
+        )
+        .await
+        .map_err(db_err)?,
+        Some(ids) => {
+            if let Some(vm_id) = query.vm_id {
+                super::execution::require_vm_access(&state, &principal, vm_id).await?;
+            }
+            audit::list_filtered_scoped(
+                &state.pool,
+                query.vm_id,
+                query.event_type.as_deref(),
+                query.limit,
+                Some(ids),
+                Some(&principal.actor_id),
+            )
+            .await
+            .map_err(db_err)?
+        }
+    };
 
     // Resolve user actor_ids to usernames. Agent rows whose actor_id is a UUID
     // are MCP-on-behalf-of actions — resolved too, so the label can show
@@ -265,6 +285,293 @@ mod tests {
                 entry
             })
             .collect()
+    }
+
+    async fn record_entry(
+        pool: &sqlx::PgPool,
+        actor_type: ActorType,
+        actor_id: &str,
+        event_type: &str,
+        vm_id: Option<Uuid>,
+    ) {
+        let mut new = entry(actor_type, actor_id, event_type);
+        new.vm_id = vm_id;
+        record(pool, new).await.unwrap();
+    }
+
+    /// End-to-end exercise of the C7 audit-list VM scope against a live
+    /// PostgreSQL (skipped unless `HUGINN_TEST_DATABASE_URL` is set, like the
+    /// execution live test).
+    #[tokio::test]
+    async fn audit_list_is_scoped_to_accessible_vms() {
+        use axum::body::Body;
+        use axum::http::StatusCode;
+        use serde_json::json;
+
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = crate::db::connect(&url, 4).await.expect("connect");
+        sqlx::query("DROP SCHEMA public CASCADE")
+            .execute(&pool)
+            .await
+            .expect("drop schema");
+        sqlx::query("CREATE SCHEMA public")
+            .execute(&pool)
+            .await
+            .expect("create schema");
+        crate::db::run_migrations(&pool).await.expect("migrations");
+
+        let state = FleetState::new(
+            pool.clone(),
+            crate::config::Config {
+                mcp_service_token: "mcp-service-token".into(),
+                ..crate::config::Config::default()
+            },
+        );
+        let app = crate::routes::fleet::router(state.clone());
+        let body_json = super::super::testing::body_json;
+
+        let vm_a = crate::models::vm::create(
+            &pool,
+            crate::models::vm::VmNew::new("vm-a", crate::models::WorkerArch::Amd64),
+        )
+        .await
+        .unwrap();
+        crate::models::vm::approve(&pool, vm_a.id, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let vm_b = crate::models::vm::create(
+            &pool,
+            crate::models::vm::VmNew::new("vm-b", crate::models::WorkerArch::Amd64),
+        )
+        .await
+        .unwrap();
+        crate::models::vm::approve(&pool, vm_b.id, None)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let make_user =
+            |username: &str, role: crate::models::UserRole| crate::models::user::UserNew {
+                username: username.into(),
+                password_hash: Some("h".into()),
+                role,
+                is_active: true,
+                ..Default::default()
+            };
+        let operator = crate::models::user::create(
+            &pool,
+            make_user("limited-op", crate::models::UserRole::Operator),
+        )
+        .await
+        .unwrap();
+        let admin = crate::models::user::create(
+            &pool,
+            make_user("admin-op", crate::models::UserRole::Admin),
+        )
+        .await
+        .unwrap();
+        crate::models::user::replace_vm_access(&pool, operator.id, &[vm_a.id])
+            .await
+            .unwrap();
+
+        // Entries in insertion order (newest = last).
+        let op_id = operator.id.to_string();
+        record_entry(&pool, ActorType::User, &op_id, "login", None).await;
+        record_entry(
+            &pool,
+            ActorType::User,
+            &admin.id.to_string(),
+            "settings_update",
+            None,
+        )
+        .await;
+        record_entry(&pool, ActorType::System, &op_id, "login_failed", None).await;
+        record_entry(&pool, ActorType::Agent, &op_id, "mcp_execute", None).await;
+        record_entry(
+            &pool,
+            ActorType::User,
+            &admin.id.to_string(),
+            "vm_a_action",
+            Some(vm_a.id),
+        )
+        .await;
+        record_entry(
+            &pool,
+            ActorType::User,
+            &admin.id.to_string(),
+            "vm_b_action",
+            Some(vm_b.id),
+        )
+        .await;
+        record_entry(
+            &pool,
+            ActorType::User,
+            &admin.id.to_string(),
+            "old_action_a",
+            Some(vm_a.id),
+        )
+        .await;
+        record_entry(
+            &pool,
+            ActorType::User,
+            &admin.id.to_string(),
+            "new_action_b",
+            Some(vm_b.id),
+        )
+        .await;
+
+        let token = |user: &crate::models::user::User| {
+            state
+                .security
+                .jwt()
+                .create_access_token(
+                    &user.id.to_string(),
+                    user.role.as_str(),
+                    60,
+                    user.session_epoch,
+                )
+                .unwrap()
+        };
+        let get = |uri: String, token: &str| {
+            axum::http::Request::builder()
+                .uri(uri)
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+
+        // 1. A limited operator sees VM A entries and their own non-VM entries
+        //    (user or MCP agent), never VM B or another user's non-VM entries.
+        let op_token = token(&operator);
+        let response = tower::ServiceExt::oneshot(app.clone(), get("/api/audit".into(), &op_token))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let op_list = body_json(response).await;
+        let events: Vec<&str> = op_list
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["event_type"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            events,
+            vec!["old_action_a", "vm_a_action", "mcp_execute", "login"]
+        );
+        assert!(
+            op_list
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["vm_id"].is_null() || row["vm_id"] == json!(vm_a.id.to_string())),
+            "only VM A (and own non-VM entries) may be listed"
+        );
+
+        // 2. ?vm_id=B is 403, ?vm_id=A is 200.
+        let response = tower::ServiceExt::oneshot(
+            app.clone(),
+            get(format!("/api/audit?vm_id={}", vm_b.id), &op_token),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            body_json(response).await,
+            json!({"detail": "access to this VM denied"})
+        );
+        let response = tower::ServiceExt::oneshot(
+            app.clone(),
+            get(format!("/api/audit?vm_id={}", vm_a.id), &op_token),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let vm_a_list = body_json(response).await;
+        let vm_a_events: Vec<&str> = vm_a_list
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["event_type"].as_str().unwrap())
+            .collect();
+        assert_eq!(vm_a_events, vec!["old_action_a", "vm_a_action"]);
+
+        // 3. limit=1 with a newer VM B row and an older VM A row returns A:
+        //    the scope filter runs in SQL before LIMIT.
+        let response =
+            tower::ServiceExt::oneshot(app.clone(), get("/api/audit?limit=1".into(), &op_token))
+                .await
+                .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let limited = body_json(response).await;
+        assert_eq!(limited.as_array().unwrap().len(), 1);
+        assert_eq!(limited[0]["event_type"], "old_action_a");
+        assert_eq!(limited[0]["vm_id"], vm_a.id.to_string());
+
+        // 4. A human admin sees everything; an MCP token on behalf of the
+        //    limited operator gets the same filtered list.
+        let admin_token = token(&admin);
+        let response =
+            tower::ServiceExt::oneshot(app.clone(), get("/api/audit".into(), &admin_token))
+                .await
+                .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let admin_list = body_json(response).await;
+        assert_eq!(admin_list.as_array().unwrap().len(), 8);
+        let admin_events: Vec<&str> = admin_list
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["event_type"].as_str().unwrap())
+            .collect();
+        assert!(admin_events.contains(&"settings_update"));
+        assert!(admin_events.contains(&"new_action_b"));
+        let response = tower::ServiceExt::oneshot(
+            app.clone(),
+            get(format!("/api/audit?vm_id={}", vm_b.id), &admin_token),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let plaintext = "operator-mcp-token";
+        crate::models::mcp_token::create(
+            &pool,
+            crate::models::mcp_token::McpTokenNew {
+                user_id: operator.id,
+                token_hash: state.security.hash_secret(plaintext),
+                name: "audit-scope".into(),
+                allowed_ip: None,
+            },
+        )
+        .await
+        .unwrap();
+        let mcp_get = |uri: String| {
+            axum::http::Request::builder()
+                .uri(uri)
+                .header("x-mcp-service-token", "mcp-service-token")
+                .header("x-mcp-on-behalf-of", plaintext)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let response = tower::ServiceExt::oneshot(app.clone(), mcp_get("/api/audit".into()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_json(response).await, op_list);
+        let response = tower::ServiceExt::oneshot(
+            app.clone(),
+            mcp_get(format!("/api/audit?vm_id={}", vm_b.id)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        drop(guard);
     }
 
     #[test]
