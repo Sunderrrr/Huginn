@@ -28,9 +28,11 @@ interface AuthValue {
   setupToken: string | null;
   finishSetup: (accessToken: string) => Promise<void>;
   passkeyLogin: (username?: string) => Promise<void>;
-  logout: () => void;
+  logout: () => Promise<void>;
   oidcLogin: () => Promise<void>;
 }
+
+const LOGOUT_TIMEOUT_MS = 3000;
 
 const AuthContext = createContext<AuthValue | null>(null);
 
@@ -106,10 +108,24 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     [adopt],
   );
 
-  const logout = useCallback(() => {
-    setToken(null);
-    qc.clear();
-    window.location.href = "/login";
+  const logout = useCallback(async () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, LOGOUT_TIMEOUT_MS);
+    });
+    try {
+      // Revoke the session server-side (bumps the epoch), but never block the
+      // local sign-out on a slow or unreachable hub.
+      await Promise.race([
+        api.post<void>("/api/auth/logout").catch(() => undefined),
+        timeout,
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      setToken(null);
+      qc.clear();
+      window.location.href = "/login";
+    }
   }, [qc]);
 
   const oidcLogin = useCallback(async () => {

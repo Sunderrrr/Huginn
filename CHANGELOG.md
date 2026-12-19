@@ -7,6 +7,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Security
+- **Signing out now revokes the session on the hub.** The dashboard logout only
+  cleared local storage, so after "Sign out" a stolen access token stayed
+  valid until it expired. Logout now calls `POST /api/auth/logout` to bump the
+  session epoch, waits at most 3 seconds for the hub, and always clears the
+  token, the cache and redirects to `/login` — even if the hub is unreachable.
 - **A password alone no longer opens an account that has a passkey.** The
   password login (local or LDAP) used to return an access token even when a
   passkey was registered, so the passkey protected nothing. It now answers
