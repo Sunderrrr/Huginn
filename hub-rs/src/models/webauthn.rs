@@ -262,7 +262,9 @@ pub async fn delete_credential(pool: &PgPool, id: Uuid, user_id: Uuid) -> Result
 /// evaluated on the post-lock state. That closes the TOCTOU window where two
 /// concurrent deletes each observed "more than one key" and both went through,
 /// leaving a passwordless, TOTP-less user locked out. Returns false when the
-/// guard refused (or the credential no longer exists).
+/// guard refused (or the credential no longer exists). A successful delete also
+/// bumps the owner's session epoch in the same statement, revoking every token
+/// issued before the passkey was removed.
 pub async fn delete_credential_guarded(
     pool: &PgPool,
     id: Uuid,
@@ -276,14 +278,19 @@ pub async fn delete_credential_guarded(
             SELECT count(*) FILTER (WHERE id <> $1)::int AS others FROM locked \
          ), locked_user AS ( \
             SELECT password_hash, totp_enabled FROM users WHERE id = $2 FOR UPDATE \
+         ), deleted AS ( \
+            DELETE FROM webauthn_credentials c \
+            USING locked_user lu, guard g \
+            WHERE c.id = $1 AND c.user_id = $2 \
+              AND (lu.password_hash IS NOT NULL OR lu.totp_enabled OR g.others > 0) \
+            RETURNING c.id \
          ) \
-         DELETE FROM webauthn_credentials c \
-         USING locked_user lu, guard g \
-         WHERE c.id = $1 AND c.user_id = $2 \
-           AND (lu.password_hash IS NOT NULL OR lu.totp_enabled OR g.others > 0)",
+         UPDATE users SET session_epoch = session_epoch + 1, updated_at = $3 \
+         WHERE id = $2 AND EXISTS (SELECT 1 FROM deleted)",
     )
     .bind(id)
     .bind(user_id)
+    .bind(Utc::now())
     .execute(pool)
     .await?;
     Ok(res.rows_affected() == 1)
@@ -441,6 +448,58 @@ mod live_tests {
         .unwrap()
     }
 
+    async fn session_epoch(pool: &PgPool, user_id: Uuid) -> i64 {
+        crate::models::user::get_by_id(pool, user_id)
+            .await
+            .unwrap()
+            .expect("user")
+            .session_epoch
+    }
+
+    #[tokio::test]
+    async fn guarded_delete_bumps_the_session_epoch_only_on_success() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+
+        // Success: the password lifts the guard; deleting a passkey bumps the
+        // epoch by exactly one.
+        let with_password = make_user(&pool, "pw-epoch", Some("hash-of-password")).await;
+        let key = add_passkey(&pool, &with_password, "key").await;
+        assert_eq!(session_epoch(&pool, with_password.id).await, 0);
+        assert!(delete_credential_guarded(&pool, key.id, with_password.id)
+            .await
+            .unwrap());
+        assert_eq!(session_epoch(&pool, with_password.id).await, 1);
+
+        // Refused by the guard: the epoch is untouched.
+        let bare = make_user(&pool, "bare-epoch", None).await;
+        let only = add_passkey(&pool, &bare, "only").await;
+        assert!(!delete_credential_guarded(&pool, only.id, bare.id)
+            .await
+            .unwrap());
+        assert_eq!(session_epoch(&pool, bare.id).await, 0);
+
+        // Nonexistent credential: the epoch is untouched.
+        assert!(
+            !delete_credential_guarded(&pool, Uuid::new_v4(), with_password.id)
+                .await
+                .unwrap()
+        );
+        assert_eq!(session_epoch(&pool, with_password.id).await, 1);
+
+        // Another user's credential: neither epoch moves.
+        let other = make_user(&pool, "other-epoch", Some("hash-of-password")).await;
+        let other_key = add_passkey(&pool, &other, "other-key").await;
+        assert!(
+            !delete_credential_guarded(&pool, other_key.id, with_password.id)
+                .await
+                .unwrap()
+        );
+        assert_eq!(session_epoch(&pool, with_password.id).await, 1);
+        assert_eq!(session_epoch(&pool, other.id).await, 0);
+    }
+
     #[tokio::test]
     async fn guarded_delete_refuses_the_last_factor() {
         let Some((pool, _guard)) = fresh_pool().await else {
@@ -515,6 +574,11 @@ mod live_tests {
             count_credentials(&pool, user.id).await.unwrap(),
             1,
             "the user keeps exactly one passkey — no lockout"
+        );
+        assert_eq!(
+            session_epoch(&pool, user.id).await,
+            1,
+            "only the successful delete bumps the epoch, exactly once"
         );
     }
 }
