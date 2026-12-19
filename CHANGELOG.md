@@ -12,6 +12,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   valid until it expired. Logout now calls `POST /api/auth/logout` to bump the
   session epoch, waits at most 3 seconds for the hub, and always clears the
   token, the cache and redirects to `/login` — even if the hub is unreachable.
+- **The Windows installer no longer installs an attacker's CA after a network
+  error.** A failed hub health check (timeout, 503, DNS failure) used to be
+  treated like an untrusted certificate, so the installer fetched the hub CA
+  without validating TLS and added it to the machine trust store. The CA is
+  now fetched only for a real certificate trust failure; any other error stops
+  the installation.
 - **A password alone no longer opens an account that has a passkey.** The
   password login (local or LDAP) used to return an access token even when a
   passkey was registered, so the passkey protected nothing. It now answers

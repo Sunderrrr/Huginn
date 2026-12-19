@@ -96,3 +96,7 @@ jobs:
         shell: pwsh
         run: |
           ./scripts/tests/install-powershell.test.ps1
+      - name: Run hub CA trust tests
+        shell: pwsh
+        run: |
+          ./scripts/tests/install-hub-trust.test.ps1

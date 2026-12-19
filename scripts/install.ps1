@@ -312,6 +312,27 @@ if (-not (Test-Path $StateDir)) {
 }
 Protect-Path -Path $StateDir -What "the state directory $StateDir"
 
+# True only when the exception chain carries a TLS certificate validation
+# failure. Message text is localized, so never inspect it.
+function Test-IsCertificateTrustError {
+    param($ErrorRecordOrException)
+
+    $exception = $ErrorRecordOrException
+    if ($exception -is [System.Management.Automation.ErrorRecord]) {
+        $exception = $exception.Exception
+    }
+    while ($exception) {
+        if ($exception -is [System.Net.WebException] -and $exception.Status -eq [System.Net.WebExceptionStatus]::TrustFailure) {
+            return $true
+        }
+        if ($exception -is [System.Security.Authentication.AuthenticationException]) {
+            return $true
+        }
+        $exception = $exception.InnerException
+    }
+    return $false
+}
+
 # --- TLS trust (trust-on-first-use for a hub behind a private CA) ---
 function Ensure-HubTrust {
     if ($HUB_URL -match '^http://') { return }
@@ -321,6 +342,9 @@ function Ensure-HubTrust {
         return
     }
     catch {
+        if (-not (Test-IsCertificateTrustError $_)) {
+            Fail "could not reach the hub at $HUB_URL/healthz : $($_.Exception.Message) ; not a certificate trust error, so the CA is not fetched"
+        }
         $healthCheckError = $_.Exception.Message
     }
 
