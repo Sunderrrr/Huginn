@@ -154,6 +154,11 @@ services:
       # Exact addresses of reverse proxies in front of Caddy (space-separated),
       # whose X-Forwarded-For is trusted. Unset or empty -> loopback only.
       HUGINN_EDGE_TRUSTED_PROXIES: ${HUGINN_EDGE_TRUSTED_PROXIES:-127.0.0.1/32}
+      # TCP peer addresses (space-separated IPs/CIDRs) allowed to scrape
+      # /metrics. Unset or empty -> loopback only. Do not add a front proxy
+      # here: every client behind it would then read the metrics. Scrape
+      # http://hub:8000/metrics from the internal network instead.
+      HUGINN_METRICS_ALLOWED_CIDRS: ${HUGINN_METRICS_ALLOWED_CIDRS:-127.0.0.1/32}
       # "internal" (self-signed, for IP/LAN) or your email (Let's Encrypt, domain).
       HUGINN_TLS_INTERNAL: ${HUGINN_TLS_INTERNAL:-internal}
     volumes:

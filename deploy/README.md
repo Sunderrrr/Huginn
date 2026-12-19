@@ -127,6 +127,9 @@ it must send `X-Forwarded-For`. Unset or empty keeps loopback only. Never add
 private or container ranges: Caddy may see the bridge gateway as the peer of
 every client, and any of them could then forge its IP.
 
+`/metrics` only accepts TCP peers in `HUGINN_METRICS_ALLOWED_CIDRS` (loopback
+by default); scrape `http://hub:8000/metrics` from the internal network.
+
 ## Day-2 operations
 
 ### Keeping the stack up (watchdog)
