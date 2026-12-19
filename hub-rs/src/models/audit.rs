@@ -207,17 +207,65 @@ pub async fn list_filtered(
     event_type: Option<&str>,
     limit: i64,
 ) -> Result<Vec<AuditLog>, DbError> {
-    let rows = sqlx::query_as::<_, AuditLog>(&format!(
-        "SELECT {COLUMNS} FROM audit_log \
-         WHERE ($1::uuid IS NULL OR vm_id = $1) \
-           AND ($2::text IS NULL OR event_type = $2) \
-         ORDER BY id DESC LIMIT $3"
-    ))
-    .bind(vm_id)
-    .bind(event_type)
-    .bind(limit)
-    .fetch_all(pool)
-    .await?;
+    list_filtered_scoped(pool, vm_id, event_type, limit, None, None).await
+}
+
+/// Filtered listing restricted to `allowed_vm_ids` (`None` = unrestricted).
+///
+/// A scoped caller only sees rows for their accessible VMs; without an
+/// explicit `vm_id`, their own non-VM rows (actor type user or agent) are
+/// included as well.
+pub async fn list_filtered_scoped(
+    pool: &PgPool,
+    vm_id: Option<Uuid>,
+    event_type: Option<&str>,
+    limit: i64,
+    allowed_vm_ids: Option<&[Uuid]>,
+    actor_id: Option<&str>,
+) -> Result<Vec<AuditLog>, DbError> {
+    let Some(allowed_vm_ids) = allowed_vm_ids else {
+        let rows = sqlx::query_as::<_, AuditLog>(&format!(
+            "SELECT {COLUMNS} FROM audit_log \
+             WHERE ($1::uuid IS NULL OR vm_id = $1) \
+               AND ($2::text IS NULL OR event_type = $2) \
+             ORDER BY id DESC LIMIT $3"
+        ))
+        .bind(vm_id)
+        .bind(event_type)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?;
+        return Ok(rows);
+    };
+
+    let rows = if let Some(vm_id) = vm_id {
+        sqlx::query_as::<_, AuditLog>(&format!(
+            "SELECT {COLUMNS} FROM audit_log \
+             WHERE vm_id = $1 AND vm_id = ANY($2) \
+               AND ($3::text IS NULL OR event_type = $3) \
+             ORDER BY id DESC LIMIT $4"
+        ))
+        .bind(vm_id)
+        .bind(allowed_vm_ids.to_vec())
+        .bind(event_type)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?
+    } else {
+        sqlx::query_as::<_, AuditLog>(&format!(
+            "SELECT {COLUMNS} FROM audit_log \
+             WHERE (vm_id = ANY($1) \
+                    OR (vm_id IS NULL AND actor_type IN ('user', 'agent') AND actor_id = $2)) \
+               AND ($3::text IS NULL OR event_type = $3) \
+             ORDER BY id DESC LIMIT $4"
+        ))
+        .bind(allowed_vm_ids.to_vec())
+        .bind(actor_id)
+        .bind(event_type)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?
+    };
     Ok(rows)
 }
 
