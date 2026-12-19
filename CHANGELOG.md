@@ -7,6 +7,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Security
+- **The dashboard now ships with a patched React Router.** `react-router-dom`
+  moved from 6.30.6 to 7.18.8 to close a high-severity denial of service
+  (ReDoS in route matching) and open redirect issues; routing behaviour is
+  unchanged.
 - **Signing out now revokes the session on the hub.** The dashboard logout only
   cleared local storage, so after "Sign out" a stolen access token stayed
   valid until it expired. Logout now calls `POST /api/auth/logout` to bump the
