@@ -79,7 +79,11 @@ jobs:
           # hub never performs; the verification path it uses is constant-time.
           # Kept in both places because audit-check resolves the config from
           # the workspace root.
-          ignore: RUSTSEC-2023-0071
+          # RUSTSEC-2026-0459 — lockfile only, never compiled (sqlx 0.8 optional
+          # feature never enabled; `cargo tree --manifest-path
+          # hub-rs/Cargo.toml -i libsqlite3-sys --target all` prints nothing).
+          # Remove when moving to sqlx 0.9.
+          ignore: RUSTSEC-2023-0071,RUSTSEC-2026-0459
 
   # The browser end-to-end test: a REAL Obscura release is downloaded,
   # installed (SHA-256 verified), driven through every step action against a

@@ -119,7 +119,11 @@ jobs:
           # RUSTSEC-2023-0071 (unpatched) — rationale in audit.toml at the
           # repo root: `rsa` only enters hub-rs's lockfile through sqlx's
           # unused mysql feature.
-          ignore: RUSTSEC-2023-0071
+          # RUSTSEC-2026-0459 — lockfile only, never compiled (sqlx 0.8 optional
+          # feature never enabled; `cargo tree --manifest-path
+          # hub-rs/Cargo.toml -i libsqlite3-sys --target all` prints nothing).
+          # Remove when moving to sqlx 0.9.
+          ignore: RUSTSEC-2023-0071,RUSTSEC-2026-0459
 
   image:
     name: container image scan (trivy)
