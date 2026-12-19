@@ -24,13 +24,15 @@ use uuid::Uuid;
 use crate::error::ApiError;
 use crate::models::task::Task;
 use crate::models::vm;
+use crate::services::rate_limit::CounterKind;
 
 use super::audit::{entry, record};
 use super::principal::Principal;
 use super::tasks::{self, ExecError, TaskOut};
 use super::{
-    client_ip, db_err, enforce_body_size, load_vm, map_json_rejection, map_path_rejection,
-    peer_addr, principal_can_access_vm, rate_limit_exec, FleetState, Peer, RouteError,
+    client_ip, consume_exec_rate, db_err, enforce_body_size, load_vm, map_json_rejection,
+    map_path_rejection, peer_addr, principal_can_access_vm, require_operator, FleetState, Peer,
+    RouteError,
 };
 
 /// How long `wait=true` blocks for a terminal result (`execution._WAIT_MAX_SECONDS`).
@@ -205,14 +207,15 @@ async fn run_action(
     body: Result<Json<ActionRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<impl IntoResponse, RouteError> {
     let ip = client_ip(&headers, &state.config, peer_addr(peer));
-    let principal = rate_limit_exec(&state, &headers, ip.as_deref()).await?;
+    let principal = require_operator(&state, &headers, ip.as_deref()).await?;
     enforce_body_size(&headers, state.config.max_body_bytes)?;
     let Path(vm_id) = path.map_err(map_path_rejection)?;
     let body = body.map_err(map_json_rejection)?.0;
     body.validate()?;
     // Authorization before existence: an operator without the grant gets the
-    // same 403 whether the VM exists or not.
+    // same 403 whether the VM exists or not, and cannot spend the VM's bucket.
     require_vm_access(&state, &principal, vm_id).await?;
+    consume_exec_rate(&state, &principal, CounterKind::Action, &[vm_id], 1, 1)?;
     let vm = load_vm(&state, vm_id).await?;
 
     let task = tasks::create_action_task(
@@ -245,13 +248,14 @@ async fn run_command(
     body: Result<Json<CommandRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<impl IntoResponse, RouteError> {
     let ip = client_ip(&headers, &state.config, peer_addr(peer));
-    let principal = rate_limit_exec(&state, &headers, ip.as_deref()).await?;
+    let principal = require_operator(&state, &headers, ip.as_deref()).await?;
     enforce_body_size(&headers, state.config.max_body_bytes)?;
     let Path(vm_id) = path.map_err(map_path_rejection)?;
     let body = body.map_err(map_json_rejection)?.0;
     body.validate()?;
     // Authorization before existence (no VM-existence oracle).
     require_vm_access(&state, &principal, vm_id).await?;
+    consume_exec_rate(&state, &principal, CounterKind::Command, &[vm_id], 1, 1)?;
     let vm = load_vm(&state, vm_id).await?;
 
     let task = tasks::create_command_task(
@@ -285,12 +289,14 @@ async fn trigger_update(
 ) -> Result<impl IntoResponse, RouteError> {
     let ip = client_ip(&headers, &state.config, peer_addr(peer));
     // Same guard chain as the other execution endpoints: operator RBAC plus
-    // the shared per-principal execution throttle (an update task makes the
-    // worker download the release binary, so it must not be free to flood).
-    let principal = rate_limit_exec(&state, &headers, ip.as_deref()).await?;
+    // the shared execution throttle (an update task makes the worker download
+    // the release binary, so it must not be free to flood). Updates count as
+    // action tokens.
+    let principal = require_operator(&state, &headers, ip.as_deref()).await?;
     let Path(vm_id) = path.map_err(map_path_rejection)?;
     // Authorization before existence (no VM-existence oracle).
     require_vm_access(&state, &principal, vm_id).await?;
+    consume_exec_rate(&state, &principal, CounterKind::Action, &[vm_id], 1, 1)?;
     let vm = load_vm(&state, vm_id).await?;
 
     let row = crate::models::setting::get_settings_row(&state.pool)
@@ -328,7 +334,7 @@ async fn run_bulk_action(
     body: Result<Json<BulkActionRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<impl IntoResponse, RouteError> {
     let ip = client_ip(&headers, &state.config, peer_addr(peer));
-    let principal = rate_limit_exec(&state, &headers, ip.as_deref()).await?;
+    let principal = require_operator(&state, &headers, ip.as_deref()).await?;
     enforce_body_size(&headers, state.config.max_body_bytes)?;
     let body = body.map_err(map_json_rejection)?.0;
     body.validate()?;
@@ -357,6 +363,46 @@ async fn run_bulk_action(
             ordered_ids.push(vm_id);
         }
     }
+
+    // Only VMs the caller can access count toward the limit and spend
+    // VM-bucket tokens; an ungranted caller must not be able to drain someone
+    // else's VM bucket or learn how many VMs a tag carries from a 422.
+    let accessible_targets: Vec<Uuid> = ordered_ids
+        .iter()
+        .copied()
+        .filter(|vm_id| {
+            allowed_set
+                .as_ref()
+                .is_none_or(|allowed| allowed.contains(vm_id))
+        })
+        .collect();
+    let human_session = principal.token_id.is_none();
+    let profile_limit = if human_session {
+        500
+    } else {
+        principal.rate_profile.limits(CounterKind::Action).1 as usize
+    };
+    let max_targets = profile_limit.min(state.config.rate_limit_global_per_minute as usize);
+    if accessible_targets.len() > max_targets {
+        return Err(ApiError::unprocessable_entity(format!(
+            "bulk action exceeds the maximum of {max_targets} VMs"
+        ))
+        .into());
+    }
+    let vm_count = accessible_targets.len() as u32;
+    let (profile_cost, global_cost) = if human_session {
+        (1, vm_count)
+    } else {
+        (vm_count, vm_count)
+    };
+    consume_exec_rate(
+        &state,
+        &principal,
+        CounterKind::Action,
+        &accessible_targets,
+        profile_cost,
+        global_cost,
+    )?;
 
     let mut results = Vec::with_capacity(ordered_ids.len());
     for vm_id in ordered_ids {
@@ -621,7 +667,7 @@ mod tests {
         let throttled = crate::routes::fleet::router(crate::routes::fleet::FleetState::new(
             pool.clone(),
             crate::config::Config {
-                rate_limit_exec_per_minute: 1,
+                rate_limit_global_per_minute: 1,
                 ..crate::config::Config::default()
             },
         ));
@@ -646,6 +692,806 @@ mod tests {
             StatusCode::TOO_MANY_REQUESTS,
             "the update endpoint must be rate limited"
         );
+
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn token_profile_counters_are_separate_and_independent() {
+        use crate::models::enums::ExecMode;
+        use crate::models::mcp_token::{self, McpTokenNew, RateProfile};
+        use crate::models::{user, vm, UserRole};
+        use crate::services::rate_limit::{ExecutionRateLimiter, ManualClock};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = crate::db::connect(&url, 4).await.expect("connect");
+        sqlx::query("DROP SCHEMA public CASCADE")
+            .execute(&pool)
+            .await
+            .expect("drop schema");
+        sqlx::query("CREATE SCHEMA public")
+            .execute(&pool)
+            .await
+            .expect("create schema");
+        crate::db::run_migrations(&pool).await.expect("migrations");
+
+        let clock = Arc::new(ManualClock::new(Instant::now()));
+        let mut state = FleetState::new(
+            pool.clone(),
+            crate::config::Config {
+                mcp_service_token: "test-service-token".into(),
+                ..crate::config::Config::default()
+            },
+        );
+        state.rate_limiter = ExecutionRateLimiter::with_clock(60, 600, clock.clone());
+        let app = crate::routes::fleet::router(state.clone());
+
+        let owner = user::create(
+            &pool,
+            user::UserNew {
+                username: "owner".into(),
+                password_hash: Some("test-hash".into()),
+                role: UserRole::Admin,
+                is_active: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        for plaintext in ["token-a", "token-b"] {
+            let token = mcp_token::create(
+                &pool,
+                McpTokenNew {
+                    user_id: owner.id,
+                    token_hash: state.security.hash_secret(plaintext),
+                    name: plaintext.into(),
+                    allowed_ip: None,
+                    expires_in_days: 90,
+                },
+            )
+            .await
+            .unwrap();
+            mcp_token::set_rate_profile(&pool, token.id, RateProfile::Human)
+                .await
+                .unwrap();
+        }
+        let vm = vm::create(
+            &pool,
+            crate::models::vm::VmNew::new("vm-1", crate::models::WorkerArch::Amd64),
+        )
+        .await
+        .unwrap();
+        vm::approve(&pool, vm.id, None).await.unwrap().unwrap();
+        vm::set_exec_mode(&pool, vm.id, ExecMode::Unrestricted)
+            .await
+            .unwrap();
+
+        let post = |uri: String, body: serde_json::Value, token: &str| {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .header("x-mcp-service-token", "test-service-token")
+                .header("x-mcp-on-behalf-of", token)
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap()
+        };
+        let action_uri = format!("/api/vms/{}/actions", vm.id);
+        let command_uri = format!("/api/vms/{}/commands", vm.id);
+
+        // Human profile action burst is 10; the next request is throttled and
+        // Retry-After matches the 2 s refill.
+        for i in 0..10 {
+            let response = tower::ServiceExt::oneshot(
+                app.clone(),
+                post(action_uri.clone(), json!({"action": "status"}), "token-a"),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED, "burst {i}");
+        }
+        let response = tower::ServiceExt::oneshot(
+            app.clone(),
+            post(action_uri.clone(), json!({"action": "status"}), "token-a"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers().get("retry-after").unwrap(), "2");
+        clock.advance(Duration::from_secs(2));
+        let response = tower::ServiceExt::oneshot(
+            app.clone(),
+            post(action_uri.clone(), json!({"action": "status"}), "token-a"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED, "refilled");
+
+        // A second token has its own profile bucket.
+        let response = tower::ServiceExt::oneshot(
+            app.clone(),
+            post(action_uri.clone(), json!({"action": "status"}), "token-b"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+
+        // Command has its own counter: exhausting it leaves action usable.
+        for i in 0..3 {
+            let response = tower::ServiceExt::oneshot(
+                app.clone(),
+                post(command_uri.clone(), json!({"command": "ls"}), "token-b"),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED, "command {i}");
+        }
+        let response = tower::ServiceExt::oneshot(
+            app.clone(),
+            post(command_uri, json!({"command": "ls"}), "token-b"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let response = tower::ServiceExt::oneshot(
+            app.clone(),
+            post(action_uri, json!({"action": "status"}), "token-b"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn vm_cap_global_cap_and_bulk_are_enforced() {
+        use crate::models::mcp_token::{self, McpTokenNew, RateProfile};
+        use crate::models::{user, vm, UserRole};
+        use crate::routes::fleet::testing::body_json;
+        use crate::services::rate_limit::{ExecutionRateLimiter, ManualClock};
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = crate::db::connect(&url, 4).await.expect("connect");
+        sqlx::query("DROP SCHEMA public CASCADE")
+            .execute(&pool)
+            .await
+            .expect("drop schema");
+        sqlx::query("CREATE SCHEMA public")
+            .execute(&pool)
+            .await
+            .expect("create schema");
+        crate::db::run_migrations(&pool).await.expect("migrations");
+
+        let clock = Arc::new(ManualClock::new(Instant::now()));
+        let mut state = FleetState::new(
+            pool.clone(),
+            crate::config::Config {
+                mcp_service_token: "test-service-token".into(),
+                ..crate::config::Config::default()
+            },
+        );
+        state.rate_limiter = ExecutionRateLimiter::with_clock(1, 600, clock.clone());
+        let app = crate::routes::fleet::router(state.clone());
+
+        let make_user = |name: &str, role: UserRole| user::UserNew {
+            username: name.into(),
+            password_hash: Some("h".into()),
+            role,
+            is_active: true,
+            ..Default::default()
+        };
+        let admin = user::create(&pool, make_user("admin", UserRole::Admin))
+            .await
+            .unwrap();
+        let granted = user::create(&pool, make_user("granted", UserRole::Operator))
+            .await
+            .unwrap();
+        let ungranted = user::create(&pool, make_user("ungranted", UserRole::Operator))
+            .await
+            .unwrap();
+        let vm1 = vm::create(
+            &pool,
+            crate::models::vm::VmNew::new("vm-1", crate::models::WorkerArch::Amd64),
+        )
+        .await
+        .unwrap();
+        vm::approve(&pool, vm1.id, None).await.unwrap().unwrap();
+        let vm2 = vm::create(
+            &pool,
+            crate::models::vm::VmNew::new("vm-2", crate::models::WorkerArch::Amd64),
+        )
+        .await
+        .unwrap();
+        vm::approve(&pool, vm2.id, None).await.unwrap().unwrap();
+        user::replace_vm_access(&pool, granted.id, &[vm1.id, vm2.id])
+            .await
+            .unwrap();
+
+        let jwt = |user: &crate::models::user::User| {
+            state
+                .security
+                .jwt()
+                .create_access_token(
+                    &user.id.to_string(),
+                    user.role.as_str(),
+                    60,
+                    user.session_epoch,
+                )
+                .unwrap()
+        };
+        let post_jwt = |uri: String, body: serde_json::Value, token: &str| {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap()
+        };
+
+        // The ungranted operator gets the same 403 as before and does not
+        // spend the VM bucket: the granted operator still gets the first slot.
+        let action_uri = format!("/api/vms/{}/actions", vm1.id);
+        let response = tower::ServiceExt::oneshot(
+            app.clone(),
+            post_jwt(
+                action_uri.clone(),
+                json!({"action": "status"}),
+                &jwt(&ungranted),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response = tower::ServiceExt::oneshot(
+            app.clone(),
+            post_jwt(
+                action_uri.clone(),
+                json!({"action": "status"}),
+                &jwt(&granted),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let response = tower::ServiceExt::oneshot(
+            app.clone(),
+            post_jwt(action_uri, json!({"action": "status"}), &jwt(&granted)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers().get("retry-after").unwrap(), "60");
+
+        // Global cap (1/min) is lower than the batch burst (100): it wins.
+        state.rate_limiter = ExecutionRateLimiter::with_clock(60, 1, clock.clone());
+        let app = crate::routes::fleet::router(state.clone());
+        let batch = mcp_token::create(
+            &pool,
+            McpTokenNew {
+                user_id: admin.id,
+                token_hash: state.security.hash_secret("token-batch"),
+                name: "batch".into(),
+                allowed_ip: None,
+                expires_in_days: 90,
+            },
+        )
+        .await
+        .unwrap();
+        mcp_token::set_rate_profile(&pool, batch.id, RateProfile::Batch)
+            .await
+            .unwrap();
+        let mcp_post = |uri: String, body: serde_json::Value| {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .header("x-mcp-service-token", "test-service-token")
+                .header("x-mcp-on-behalf-of", "token-batch")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap()
+        };
+        let response = tower::ServiceExt::oneshot(
+            app.clone(),
+            mcp_post(
+                format!("/api/vms/{}/actions", vm1.id),
+                json!({"action": "status"}),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let response = tower::ServiceExt::oneshot(
+            app.clone(),
+            mcp_post(
+                format!("/api/vms/{}/actions", vm1.id),
+                json!({"action": "status"}),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers().get("retry-after").unwrap(), "60");
+
+        // Bulk over the profile burst for an MCP agent token is 422 with the
+        // maximum (agent action burst is 30) and queues nothing.
+        state.rate_limiter = ExecutionRateLimiter::with_clock(60, 600, clock.clone());
+        let app = crate::routes::fleet::router(state.clone());
+        let agent = mcp_token::create(
+            &pool,
+            McpTokenNew {
+                user_id: admin.id,
+                token_hash: state.security.hash_secret("token-agent"),
+                name: "agent".into(),
+                allowed_ip: None,
+                expires_in_days: 90,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(agent.rate_profile, RateProfile::Agent);
+        let agent_post = |uri: String, body: serde_json::Value| {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .header("x-mcp-service-token", "test-service-token")
+                .header("x-mcp-on-behalf-of", "token-agent")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap()
+        };
+        let before: (i64,) = sqlx::query_as("SELECT count(*) FROM tasks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let too_many: Vec<Uuid> = (0..31).map(|_| Uuid::new_v4()).collect();
+        let response = tower::ServiceExt::oneshot(
+            app.clone(),
+            agent_post(
+                "/api/vms/bulk/actions".into(),
+                json!({"vm_ids": too_many, "action": "status"}),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(body_json(response).await["detail"]
+            .as_str()
+            .unwrap()
+            .contains("30"));
+        let after: (i64,) = sqlx::query_as("SELECT count(*) FROM tasks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(before, after);
+
+        // A bulk that cannot pay its global tokens is 429 and creates nothing.
+        state.rate_limiter = ExecutionRateLimiter::with_clock(60, 1, clock.clone());
+        let app = crate::routes::fleet::router(state.clone());
+        let response = tower::ServiceExt::oneshot(
+            app,
+            post_jwt(
+                "/api/vms/bulk/actions".into(),
+                json!({"vm_ids": [vm1.id, vm2.id], "action": "status"}),
+                &jwt(&admin),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let after_bulk: (i64,) = sqlx::query_as("SELECT count(*) FROM tasks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(before, after_bulk, "a refused bulk must create nothing");
+
+        drop(guard);
+    }
+
+    async fn fresh_test_pool() -> Option<(sqlx::PgPool, tokio::sync::MutexGuard<'static, ()>)> {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return None;
+        };
+        let guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = crate::db::connect(&url, 4).await.expect("connect");
+        sqlx::query("DROP SCHEMA public CASCADE")
+            .execute(&pool)
+            .await
+            .expect("drop schema");
+        sqlx::query("CREATE SCHEMA public")
+            .execute(&pool)
+            .await
+            .expect("create schema");
+        crate::db::run_migrations(&pool).await.expect("migrations");
+        Some((pool, guard))
+    }
+
+    fn jwt_for(state: &FleetState, user: &crate::models::user::User) -> String {
+        state
+            .security
+            .jwt()
+            .create_access_token(
+                &user.id.to_string(),
+                user.role.as_str(),
+                60,
+                user.session_epoch,
+            )
+            .unwrap()
+    }
+
+    fn post_jwt(
+        uri: String,
+        body: serde_json::Value,
+        token: &str,
+    ) -> axum::http::Request<axum::body::Body> {
+        axum::http::Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    fn post_mcp(
+        uri: String,
+        body: serde_json::Value,
+        token: &str,
+    ) -> axum::http::Request<axum::body::Body> {
+        axum::http::Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .header("x-mcp-service-token", "test-service-token")
+            .header("x-mcp-on-behalf-of", token)
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn human_bulk_costs_one_profile_token_and_agent_bulk_is_capped_per_vm() {
+        use crate::models::mcp_token::{self, McpTokenNew, RateProfile};
+        use crate::models::{user, vm, UserRole};
+        use crate::services::rate_limit::{ExecutionRateLimiter, ManualClock};
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        let Some((pool, guard)) = fresh_test_pool().await else {
+            return;
+        };
+        let clock = Arc::new(ManualClock::new(Instant::now()));
+        let mut state = FleetState::new(
+            pool.clone(),
+            crate::config::Config {
+                mcp_service_token: "test-service-token".into(),
+                ..crate::config::Config::default()
+            },
+        );
+        state.rate_limiter = ExecutionRateLimiter::with_clock(60, 600, clock.clone());
+        let app = crate::routes::fleet::router(state.clone());
+
+        let admin = user::create(
+            &pool,
+            user::UserNew {
+                username: "admin".into(),
+                password_hash: Some("h".into()),
+                role: UserRole::Admin,
+                is_active: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut vms = Vec::new();
+        for i in 0..31 {
+            let v = vm::create(
+                &pool,
+                crate::models::vm::VmNew::new(format!("vm-{i}"), crate::models::WorkerArch::Amd64),
+            )
+            .await
+            .unwrap();
+            vm::approve(&pool, v.id, None).await.unwrap().unwrap();
+            vms.push(v);
+        }
+        let ids: Vec<Uuid> = vms.iter().map(|v| v.id).collect();
+        let token = jwt_for(&state, &admin);
+
+        // A human session can bulk 30 VMs (its profile burst is 10) because a
+        // bulk costs one profile token, while global and per-VM buckets pay
+        // one token per VM.
+        let response = tower::ServiceExt::oneshot(
+            app.clone(),
+            post_jwt(
+                "/api/vms/bulk/actions".into(),
+                json!({"vm_ids": ids[..30].to_vec(), "action": "status"}),
+                &token,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let (created,): (i64,) = sqlx::query_as("SELECT count(*) FROM tasks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(created, 30);
+
+        // The bulk spent only one human profile token: an action is still allowed.
+        let response = tower::ServiceExt::oneshot(
+            app.clone(),
+            post_jwt(
+                format!("/api/vms/{}/actions", vms[0].id),
+                json!({"action": "status"}),
+                &token,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+
+        // An MCP agent token spends one profile token per VM: its burst is 30,
+        // so 31 VMs is refused with 422 before anything is created.
+        let agent = mcp_token::create(
+            &pool,
+            McpTokenNew {
+                user_id: admin.id,
+                token_hash: state.security.hash_secret("agent-token"),
+                name: "agent".into(),
+                allowed_ip: None,
+                expires_in_days: 90,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(agent.rate_profile, RateProfile::Agent);
+        let before: (i64,) = sqlx::query_as("SELECT count(*) FROM tasks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let response = tower::ServiceExt::oneshot(
+            app.clone(),
+            post_mcp(
+                "/api/vms/bulk/actions".into(),
+                json!({"vm_ids": ids, "action": "status"}),
+                "agent-token",
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(super::super::testing::body_json(response).await["detail"]
+            .as_str()
+            .unwrap()
+            .contains("30"));
+        let after: (i64,) = sqlx::query_as("SELECT count(*) FROM tasks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(before, after, "a refused bulk must create nothing");
+
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn bulk_limit_counts_only_accessible_vms() {
+        use crate::models::{tag, user, vm, UserRole};
+
+        let Some((pool, guard)) = fresh_test_pool().await else {
+            return;
+        };
+        let state = FleetState::new(
+            pool.clone(),
+            crate::config::Config {
+                mcp_service_token: "test-service-token".into(),
+                ..crate::config::Config::default()
+            },
+        );
+        let app = crate::routes::fleet::router(state.clone());
+
+        let operator = user::create(
+            &pool,
+            user::UserNew {
+                username: "op".into(),
+                password_hash: Some("h".into()),
+                role: UserRole::Operator,
+                is_active: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let tag = tag::create_tag(&pool, "prod", "#46d39a").await.unwrap();
+        let mut ids = Vec::new();
+        for i in 0..11 {
+            let v = vm::create(
+                &pool,
+                crate::models::vm::VmNew::new(format!("vm-{i}"), crate::models::WorkerArch::Amd64),
+            )
+            .await
+            .unwrap();
+            vm::approve(&pool, v.id, None).await.unwrap().unwrap();
+            tag::set_vm_tags(&pool, v.id, &[tag.id]).await.unwrap();
+            ids.push(v.id);
+        }
+        user::replace_vm_access(&pool, operator.id, &[ids[0]])
+            .await
+            .unwrap();
+        let token = jwt_for(&state, &operator);
+
+        // The tag covers 11 VMs but only one is accessible: the 422 limit must
+        // not reveal or count the inaccessible ones.
+        let response = tower::ServiceExt::oneshot(
+            app.clone(),
+            post_jwt(
+                "/api/vms/bulk/actions".into(),
+                json!({"tag_ids": [tag.id], "action": "status"}),
+                &token,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let results = super::super::testing::body_json(response).await;
+        assert_eq!(results.as_array().unwrap().len(), 11);
+        let (created,): (i64,) = sqlx::query_as("SELECT count(*) FROM tasks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(created, 1, "only the accessible VM gets a task");
+
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn bulk_over_global_cap_is_422() {
+        use crate::models::{user, UserRole};
+
+        let Some((pool, guard)) = fresh_test_pool().await else {
+            return;
+        };
+        let state = FleetState::new(
+            pool.clone(),
+            crate::config::Config {
+                mcp_service_token: "test-service-token".into(),
+                rate_limit_global_per_minute: 5,
+                ..crate::config::Config::default()
+            },
+        );
+        let app = crate::routes::fleet::router(state.clone());
+        let admin = user::create(
+            &pool,
+            user::UserNew {
+                username: "admin".into(),
+                password_hash: Some("h".into()),
+                role: UserRole::Admin,
+                is_active: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let token = jwt_for(&state, &admin);
+        let ids: Vec<Uuid> = (0..6).map(|_| Uuid::new_v4()).collect();
+
+        let response = tower::ServiceExt::oneshot(
+            app.clone(),
+            post_jwt(
+                "/api/vms/bulk/actions".into(),
+                json!({"vm_ids": ids, "action": "status"}),
+                &token,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(super::super::testing::body_json(response).await["detail"]
+            .as_str()
+            .unwrap()
+            .contains("5"));
+        let (created,): (i64,) = sqlx::query_as("SELECT count(*) FROM tasks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(created, 0);
+
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn refused_bulk_when_global_bucket_is_nearly_empty_spends_no_profile_token() {
+        use crate::models::{user, vm, UserRole};
+        use crate::services::rate_limit::{ExecutionRateLimiter, ManualClock};
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        let Some((pool, guard)) = fresh_test_pool().await else {
+            return;
+        };
+        let clock = Arc::new(ManualClock::new(Instant::now()));
+        let mut state = FleetState::new(
+            pool.clone(),
+            crate::config::Config {
+                mcp_service_token: "test-service-token".into(),
+                ..crate::config::Config::default()
+            },
+        );
+        state.rate_limiter = ExecutionRateLimiter::with_clock(60, 10, clock.clone());
+        let app = crate::routes::fleet::router(state.clone());
+        let admin = user::create(
+            &pool,
+            user::UserNew {
+                username: "admin".into(),
+                password_hash: Some("h".into()),
+                role: UserRole::Admin,
+                is_active: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut ids = Vec::new();
+        for i in 0..2 {
+            let v = vm::create(
+                &pool,
+                crate::models::vm::VmNew::new(format!("vm-{i}"), crate::models::WorkerArch::Amd64),
+            )
+            .await
+            .unwrap();
+            vm::approve(&pool, v.id, None).await.unwrap().unwrap();
+            ids.push(v.id);
+        }
+        let token = jwt_for(&state, &admin);
+        // Burst 10: 9 actions leave one profile token and one global token.
+        for i in 0..9 {
+            let response = tower::ServiceExt::oneshot(
+                app.clone(),
+                post_jwt(
+                    format!("/api/vms/{}/actions", ids[0]),
+                    json!({"action": "status"}),
+                    &token,
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED, "action {i}");
+        }
+        let response = tower::ServiceExt::oneshot(
+            app.clone(),
+            post_jwt(
+                "/api/vms/bulk/actions".into(),
+                json!({"vm_ids": ids, "action": "status"}),
+                &token,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        // The refused bulk must not have spent the last profile token.
+        let response = tower::ServiceExt::oneshot(
+            app.clone(),
+            post_jwt(
+                format!("/api/vms/{}/actions", ids[0]),
+                json!({"action": "status"}),
+                &token,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
 
         drop(guard);
     }

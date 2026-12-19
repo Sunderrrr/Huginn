@@ -123,6 +123,9 @@ chain).
 | `HUGINN_MCP_USER_TOKEN` | per-user MCP token sent as `X-MCP-On-Behalf-Of` by the stdio MCP server (required in stdio, ignored in streamable-http) |
 | `HUGINN_REQUIRE_ADMIN_MFA` | force admins to enrol a second factor |
 | `HUGINN_TARGET_WORKER_VERSION` | version workers converge to |
+| `HUGINN_RATE_LIMIT_ENROLL_PER_MINUTE` | worker enrollments per client IP per minute (default 30) |
+| `HUGINN_RATE_LIMIT_VM_PER_MINUTE` | executions per VM per minute across all callers (default 60) |
+| `HUGINN_RATE_LIMIT_GLOBAL_PER_MINUTE` | executions across the hub per minute (default 600) |
 
 ## Development
 

@@ -13,7 +13,7 @@ use crate::db::DbError;
 use crate::models::audit::AuditNew;
 use crate::models::custom_action::{CustomAction, CustomActionNew, CustomActionPatch};
 use crate::models::enrollment::{EnrollmentToken, EnrollmentTokenNew};
-use crate::models::mcp_token::{McpToken, McpTokenCandidate, McpTokenNew};
+use crate::models::mcp_token::{McpToken, McpTokenCandidate, McpTokenNew, RateProfile};
 use crate::models::scheduled_command::{ScheduledCommand, ScheduledCommandNew};
 use crate::models::setting::{Setting, SettingValues};
 use crate::models::tag::{Tag, TagPatch};
@@ -75,12 +75,18 @@ pub trait AdminStore: Send + Sync {
 
     // mcp tokens
     fn list_mcp_tokens(&self, user_id: Uuid) -> StoreFuture<'_, Result<Vec<McpToken>, DbError>>;
+    fn list_all_mcp_tokens(&self) -> StoreFuture<'_, Result<Vec<(McpToken, User)>, DbError>>;
     fn create_mcp_token(&self, new: McpTokenNew) -> StoreFuture<'_, Result<McpToken, DbError>>;
     fn set_mcp_allowed_ip(
         &self,
         token_id: Uuid,
         user_id: Uuid,
         allowed_ip: Option<String>,
+    ) -> StoreFuture<'_, Result<Option<McpToken>, DbError>>;
+    fn set_mcp_rate_profile(
+        &self,
+        token_id: Uuid,
+        rate_profile: RateProfile,
     ) -> StoreFuture<'_, Result<Option<McpToken>, DbError>>;
     fn revoke_mcp_token(
         &self,
@@ -179,6 +185,12 @@ impl AdminStore for PgStore {
         )
     }
 
+    fn list_all_mcp_tokens(&self) -> StoreFuture<'_, Result<Vec<(McpToken, User)>, DbError>> {
+        Box::pin(
+            async move { crate::models::mcp_token::list_all_active_with_owners(&self.pool).await },
+        )
+    }
+
     fn create_mcp_token(&self, new: McpTokenNew) -> StoreFuture<'_, Result<McpToken, DbError>> {
         Box::pin(async move { crate::models::mcp_token::create(&self.pool, new).await })
     }
@@ -197,6 +209,16 @@ impl AdminStore for PgStore {
                 allowed_ip.as_deref(),
             )
             .await
+        })
+    }
+
+    fn set_mcp_rate_profile(
+        &self,
+        token_id: Uuid,
+        rate_profile: RateProfile,
+    ) -> StoreFuture<'_, Result<Option<McpToken>, DbError>> {
+        Box::pin(async move {
+            crate::models::mcp_token::set_rate_profile(&self.pool, token_id, rate_profile).await
         })
     }
 

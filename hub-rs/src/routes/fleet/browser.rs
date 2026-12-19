@@ -19,13 +19,14 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::error::ApiError;
+use crate::services::rate_limit::CounterKind;
 
 use super::audit::{entry, record};
 use super::execution::{maybe_wait, require_vm_access};
 use super::tasks::{self, ExecError, TaskOut};
 use super::{
-    client_ip, db_err, enforce_body_size, load_vm, map_json_rejection, map_path_rejection,
-    peer_addr, rate_limit_exec, require_admin, FleetState, Peer, RouteError,
+    client_ip, consume_exec_rate, db_err, enforce_body_size, load_vm, map_json_rejection,
+    map_path_rejection, peer_addr, require_admin, require_operator, FleetState, Peer, RouteError,
 };
 
 /// Upper bound for the whole-task timeout — the worker enforces the same cap
@@ -150,13 +151,14 @@ async fn run_browser(
     body: Result<Json<BrowserRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<impl IntoResponse, RouteError> {
     let ip = client_ip(&headers, &state.config, peer_addr(peer));
-    let principal = rate_limit_exec(&state, &headers, ip.as_deref()).await?;
+    let principal = require_operator(&state, &headers, ip.as_deref()).await?;
     enforce_body_size(&headers, state.config.max_body_bytes)?;
     let Path(vm_id) = path.map_err(map_path_rejection)?;
     let body = body.map_err(map_json_rejection)?.0;
     body.validate()?;
     // Authorization before existence (no VM-existence oracle).
     require_vm_access(&state, &principal, vm_id).await?;
+    consume_exec_rate(&state, &principal, CounterKind::Browser, &[vm_id], 1, 1)?;
     let vm = load_vm(&state, vm_id).await?;
 
     let (task, step_count) = tasks::create_browser_task(

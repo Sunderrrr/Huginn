@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ToastProvider } from "../components/Toast";
@@ -15,7 +15,10 @@ const TOKENS = [
   {
     id: "t-active",
     name: "laptop",
+    owner_id: "u-1",
+    owner_username: "alice",
     allowed_ip: null,
+    rate_profile: "agent",
     created_at: "2026-10-15T03:00:00Z",
     last_used_at: null,
     expires_at: ACTIVE_EXPIRES,
@@ -24,7 +27,10 @@ const TOKENS = [
   {
     id: "t-expired",
     name: "old-ci",
+    owner_id: "u-1",
+    owner_username: "alice",
     allowed_ip: null,
+    rate_profile: "agent",
     created_at: "2025-10-15T03:00:00Z",
     last_used_at: null,
     expires_at: EXPIRED_EXPIRES,
@@ -33,7 +39,10 @@ const TOKENS = [
   {
     id: "t-invalid",
     name: "rotated",
+    owner_id: "u-1",
+    owner_username: "alice",
     allowed_ip: null,
+    rate_profile: "agent",
     created_at: "2026-09-15T03:00:00Z",
     last_used_at: null,
     expires_at: INVALIDATED_EXPIRES,
@@ -47,7 +56,7 @@ interface RecordedCall {
   body?: unknown;
 }
 
-function stubApi(tokens: unknown[] = TOKENS): RecordedCall[] {
+function stubApi(tokens: unknown[] = TOKENS, role = "operator"): RecordedCall[] {
   const calls: RecordedCall[] = [];
   vi.stubGlobal(
     "fetch",
@@ -66,6 +75,9 @@ function stubApi(tokens: unknown[] = TOKENS): RecordedCall[] {
             headers: { "Content-Type": "application/json" },
           }),
         );
+      if (url.includes("/api/auth/me") && method === "GET") {
+        return json({ id: "u-1", username: "alice", role });
+      }
       if (url.includes("/api/mcp/tokens") && method === "GET") return json(tokens);
       if (url.includes("/api/mcp/tokens") && method === "POST") {
         return json(
@@ -73,11 +85,16 @@ function stubApi(tokens: unknown[] = TOKENS): RecordedCall[] {
             id: "t-created",
             name: "ci",
             allowed_ip: null,
+            rate_profile: "agent",
             token: "test-token-value",
             expires_at: "2027-01-01T00:00:00Z",
           },
           201,
         );
+      }
+      if (url.includes("/rate-profile") && method === "PUT") {
+        const body = JSON.parse(String(init?.body)) as { rate_profile: string };
+        return json({ ...(tokens[0] as Record<string, unknown>), rate_profile: body.rate_profile });
       }
       if (url.includes("/api/mcp/tokens/") && method === "DELETE") {
         return Promise.resolve(new Response("", { status: 204 }));
@@ -135,6 +152,46 @@ describe("AccessTokensPage", () => {
             c.method === "POST" &&
             c.url.includes("/api/mcp/tokens") &&
             (c.body as Record<string, unknown>).expires_in_days === 30,
+        ),
+      ).toBe(true),
+    );
+  });
+
+  it("shows edit-IP and revoke buttons only on the connected user's tokens", async () => {
+    const mixedOwners = [
+      { ...TOKENS[0], id: "t-own", name: "own-token", owner_id: "u-1", owner_username: "alice" },
+      { ...TOKENS[0], id: "t-other", name: "bob-token", owner_id: "u-2", owner_username: "bob" },
+    ];
+    stubApi(mixedOwners, "admin");
+    renderPage();
+
+    const ownRow = (await screen.findByText("own-token")).closest("tr")!;
+    const otherRow = screen.getByText("bob-token").closest("tr")!;
+    expect(within(ownRow).getByRole("button", { name: /revoke/i })).toBeInTheDocument();
+    expect(within(ownRow).getByTitle("Edit IP restriction")).toBeInTheDocument();
+    expect(
+      within(otherRow).queryByRole("button", { name: /revoke/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(otherRow).queryByTitle("Edit IP restriction"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("lets an admin see owners and change a token rate profile", async () => {
+    const calls = stubApi(TOKENS, "admin");
+    const user = userEvent.setup();
+    renderPage();
+    const select = await screen.findByLabelText(/rate profile for laptop/i);
+    expect(screen.getAllByText("alice").length).toBeGreaterThan(0);
+
+    await user.selectOptions(select, "batch");
+    await waitFor(() =>
+      expect(
+        calls.some(
+          (c) =>
+            c.method === "PUT" &&
+            c.url.includes("/api/mcp/tokens/t-active/rate-profile") &&
+            (c.body as Record<string, unknown>).rate_profile === "batch",
         ),
       ).toBe(true),
     );

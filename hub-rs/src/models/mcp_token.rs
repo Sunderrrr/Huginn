@@ -7,12 +7,13 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::db::DbError;
+pub use crate::services::rate_limit::RateProfile;
 
 use super::enums::UserRole;
 use super::user::User;
 
 const COLUMNS: &str = "id, user_id, token_hash, name, allowed_ip, last_used_at, revoked_at, \
-                       created_at, updated_at, credential_epoch, expires_at";
+                       created_at, updated_at, credential_epoch, expires_at, rate_profile";
 
 /// A named bearer token owned by one user.
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
@@ -31,6 +32,7 @@ pub struct McpToken {
     /// Owner's `credential_epoch` copied atomically when the token was minted.
     pub credential_epoch: i64,
     pub expires_at: DateTime<Utc>,
+    pub rate_profile: RateProfile,
 }
 
 impl McpToken {
@@ -90,6 +92,7 @@ struct CandidateRow {
     t_updated_at: DateTime<Utc>,
     credential_epoch: i64,
     expires_at: DateTime<Utc>,
+    rate_profile: RateProfile,
     not_expired: bool,
     u_id: Uuid,
     username: String,
@@ -109,6 +112,48 @@ struct CandidateRow {
     session_epoch: i64,
     u_credential_epoch: i64,
     epoch_matches: bool,
+}
+
+impl CandidateRow {
+    fn into_candidate(self) -> McpTokenCandidate {
+        McpTokenCandidate {
+            token: McpToken {
+                id: self.t_id,
+                user_id: self.t_user_id,
+                token_hash: self.token_hash,
+                name: self.name,
+                allowed_ip: self.allowed_ip,
+                last_used_at: self.last_used_at,
+                revoked_at: self.revoked_at,
+                created_at: self.t_created_at,
+                updated_at: self.t_updated_at,
+                credential_epoch: self.credential_epoch,
+                expires_at: self.expires_at,
+                rate_profile: self.rate_profile,
+            },
+            user: User {
+                id: self.u_id,
+                username: self.username,
+                email: self.u_email,
+                password_hash: self.password_hash,
+                oidc_subject: self.oidc_subject,
+                ldap_dn: self.ldap_dn,
+                role: self.u_role,
+                is_active: self.u_is_active,
+                last_login_at: self.last_login_at,
+                created_at: self.u_created_at,
+                updated_at: self.u_updated_at,
+                totp_secret_enc: self.totp_secret_enc,
+                totp_enabled: self.totp_enabled,
+                totp_confirmed_at: self.totp_confirmed_at,
+                totp_last_step: self.totp_last_step,
+                session_epoch: self.session_epoch,
+                credential_epoch: self.u_credential_epoch,
+            },
+            not_expired: self.not_expired,
+            epoch_matches: self.epoch_matches,
+        }
+    }
 }
 
 /// Create a token row, copying the owner's `credential_epoch` atomically in
@@ -161,7 +206,8 @@ pub async fn get_candidate_by_token_hash(
          t.name AS name, t.allowed_ip AS allowed_ip, t.last_used_at AS last_used_at, \
          t.revoked_at AS revoked_at, t.created_at AS t_created_at, \
          t.updated_at AS t_updated_at, t.credential_epoch AS credential_epoch, \
-         t.expires_at AS expires_at, (t.expires_at > $2) AS not_expired, \
+         t.expires_at AS expires_at, t.rate_profile AS rate_profile, \
+         (t.expires_at > $2) AS not_expired, \
          u.id AS u_id, u.username AS username, u.email AS u_email, \
          u.password_hash AS password_hash, u.oidc_subject AS oidc_subject, \
          u.ldap_dn AS ldap_dn, u.role AS u_role, u.is_active AS u_is_active, \
@@ -178,42 +224,7 @@ pub async fn get_candidate_by_token_hash(
     .bind(now)
     .fetch_optional(pool)
     .await?;
-    Ok(row.map(|r| McpTokenCandidate {
-        token: McpToken {
-            id: r.t_id,
-            user_id: r.t_user_id,
-            token_hash: r.token_hash,
-            name: r.name,
-            allowed_ip: r.allowed_ip,
-            last_used_at: r.last_used_at,
-            revoked_at: r.revoked_at,
-            created_at: r.t_created_at,
-            updated_at: r.t_updated_at,
-            credential_epoch: r.credential_epoch,
-            expires_at: r.expires_at,
-        },
-        user: User {
-            id: r.u_id,
-            username: r.username,
-            email: r.u_email,
-            password_hash: r.password_hash,
-            oidc_subject: r.oidc_subject,
-            ldap_dn: r.ldap_dn,
-            role: r.u_role,
-            is_active: r.u_is_active,
-            last_login_at: r.last_login_at,
-            created_at: r.u_created_at,
-            updated_at: r.u_updated_at,
-            totp_secret_enc: r.totp_secret_enc,
-            totp_enabled: r.totp_enabled,
-            totp_confirmed_at: r.totp_confirmed_at,
-            totp_last_step: r.totp_last_step,
-            session_epoch: r.session_epoch,
-            credential_epoch: r.u_credential_epoch,
-        },
-        not_expired: r.not_expired,
-        epoch_matches: r.epoch_matches,
-    }))
+    Ok(row.map(CandidateRow::into_candidate))
 }
 
 /// A user's tokens, oldest first. `active_only` skips revoked ones (the
@@ -233,6 +244,57 @@ pub async fn list_for_user(
     .fetch_all(pool)
     .await?;
     Ok(rows)
+}
+
+/// All non-revoked tokens across users with their owner, oldest first (admin
+/// listing), read in a single query.
+pub async fn list_all_active_with_owners(pool: &PgPool) -> Result<Vec<(McpToken, User)>, DbError> {
+    let rows = sqlx::query_as::<_, CandidateRow>(
+        "SELECT t.id AS t_id, t.user_id AS t_user_id, t.token_hash AS token_hash, \
+         t.name AS name, t.allowed_ip AS allowed_ip, t.last_used_at AS last_used_at, \
+         t.revoked_at AS revoked_at, t.created_at AS t_created_at, \
+         t.updated_at AS t_updated_at, t.credential_epoch AS credential_epoch, \
+         t.expires_at AS expires_at, t.rate_profile AS rate_profile, \
+         (t.expires_at > now()) AS not_expired, \
+         u.id AS u_id, u.username AS username, u.email AS u_email, \
+         u.password_hash AS password_hash, u.oidc_subject AS oidc_subject, \
+         u.ldap_dn AS ldap_dn, u.role AS u_role, u.is_active AS u_is_active, \
+         u.last_login_at AS last_login_at, u.created_at AS u_created_at, \
+         u.updated_at AS u_updated_at, u.totp_secret_enc AS totp_secret_enc, \
+         u.totp_enabled AS totp_enabled, u.totp_confirmed_at AS totp_confirmed_at, \
+         u.totp_last_step AS totp_last_step, u.session_epoch AS session_epoch, \
+         u.credential_epoch AS u_credential_epoch, \
+         (u.credential_epoch = t.credential_epoch) AS epoch_matches \
+         FROM mcp_tokens t JOIN users u ON u.id = t.user_id \
+         WHERE t.revoked_at IS NULL ORDER BY t.created_at ASC",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let candidate = row.into_candidate();
+            (candidate.token, candidate.user)
+        })
+        .collect())
+}
+
+/// Set the rate profile of any non-revoked token (admin action).
+pub async fn set_rate_profile(
+    pool: &PgPool,
+    token_id: Uuid,
+    rate_profile: RateProfile,
+) -> Result<Option<McpToken>, DbError> {
+    let row = sqlx::query_as::<_, McpToken>(&format!(
+        "UPDATE mcp_tokens SET rate_profile = $2, updated_at = $3 \
+         WHERE id = $1 AND revoked_at IS NULL RETURNING {COLUMNS}"
+    ))
+    .bind(token_id)
+    .bind(rate_profile)
+    .bind(Utc::now())
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
 }
 
 /// Revoke a token the caller owns. False when not found / not owned / already

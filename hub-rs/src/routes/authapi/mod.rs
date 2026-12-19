@@ -84,8 +84,6 @@ pub struct AuthState {
     pub webauthn_limiter: RateLimiter,
     /// Per-IP guard on the OIDC start/callback endpoints (10/minute — `auth._oidc_limiter`).
     pub oidc_limiter: RateLimiter,
-    /// Per-principal guard on execution endpoints (`deps._exec_limiter`).
-    pub exec_limiter: RateLimiter,
 }
 
 impl AuthState {
@@ -104,7 +102,6 @@ impl AuthState {
             verify_limiter: RateLimiter::new(10),
             webauthn_limiter: RateLimiter::new(20),
             oidc_limiter: RateLimiter::new(10),
-            exec_limiter: RateLimiter::new(config.rate_limit_exec_per_minute),
             pool,
             config,
             security,

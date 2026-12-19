@@ -271,11 +271,15 @@ export interface WebAuthnCredentialOut {
 }
 
 export type McpTokenStatus = "active" | "expired" | "invalidated";
+export type RateProfile = "human" | "agent" | "batch";
 
 export interface McpToken {
   id: string;
   name: string;
+  owner_id: string;
+  owner_username: string;
   allowed_ip: string | null;
+  rate_profile: RateProfile;
   created_at: string;
   last_used_at: string | null;
   expires_at: string;
@@ -286,6 +290,7 @@ export interface McpTokenCreated {
   id: string;
   name: string;
   allowed_ip: string | null;
+  rate_profile?: RateProfile;
   token: string; // plaintext, shown once
   expires_at: string;
 }

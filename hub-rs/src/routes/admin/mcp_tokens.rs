@@ -11,7 +11,7 @@
 use axum::extract::{ConnectInfo, Extension, Path, State};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -22,7 +22,7 @@ use super::{
     audit_record, authenticate, enforce_body_size, json_body, path_uuid, peer_addr, AdminState,
     RouteError,
 };
-use crate::models::mcp_token::{McpToken, McpTokenNew};
+use crate::models::mcp_token::{McpToken, McpTokenNew, RateProfile};
 use crate::models::user::User;
 use crate::models::UserRole;
 
@@ -53,7 +53,10 @@ pub struct McpTokenUpdate {
 pub struct McpTokenOut {
     pub id: Uuid,
     pub name: String,
+    pub owner_id: Uuid,
+    pub owner_username: String,
     pub allowed_ip: Option<String>,
+    pub rate_profile: RateProfile,
     pub created_at: chrono::DateTime<Utc>,
     pub last_used_at: Option<chrono::DateTime<Utc>>,
     pub expires_at: chrono::DateTime<Utc>,
@@ -65,7 +68,10 @@ impl McpTokenOut {
         Self {
             id: token.id,
             name: token.name.clone(),
+            owner_id: token.user_id,
+            owner_username: owner.username.clone(),
             allowed_ip: token.allowed_ip.clone(),
+            rate_profile: token.rate_profile,
             created_at: token.created_at,
             last_used_at: token.last_used_at,
             expires_at: token.expires_at,
@@ -74,12 +80,19 @@ impl McpTokenOut {
     }
 }
 
+/// Admin update of a token's rate profile.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RateProfileUpdate {
+    pub rate_profile: RateProfile,
+}
+
 /// `McpTokenCreated` — the plaintext token, shown once.
 #[derive(Debug, Clone, Serialize)]
 pub struct McpTokenCreated {
     pub id: Uuid,
     pub name: String,
     pub allowed_ip: Option<String>,
+    pub rate_profile: RateProfile,
     pub token: String,
     pub expires_at: chrono::DateTime<Utc>,
 }
@@ -191,6 +204,10 @@ pub fn routes() -> Router<AdminState> {
         .route("/api/mcp/tokens", post(create_token))
         .route("/api/mcp/tokens/{token_id}", patch(update_token))
         .route("/api/mcp/tokens/{token_id}", delete(revoke_token))
+        .route(
+            "/api/mcp/tokens/{token_id}/rate-profile",
+            put(set_rate_profile),
+        )
         .route("/api/mcp/whoami", get(whoami))
 }
 
@@ -203,9 +220,17 @@ async fn list_tokens(
 ) -> Result<impl IntoResponse, RouteError> {
     enforce_body_size(&headers, state.global_body_cap())?;
     let caller = authenticate(&state, &headers, peer_addr(peer)).await?;
+    let now = Utc::now();
+    if caller.principal.is_admin() {
+        let rows = state.store.list_all_mcp_tokens().await?;
+        return Ok(Json(
+            rows.iter()
+                .map(|(token, owner)| McpTokenOut::from_token(token, owner, now))
+                .collect::<Vec<_>>(),
+        ));
+    }
     let user = caller.require_user()?;
     let tokens = state.store.list_mcp_tokens(user.id).await?;
-    let now = Utc::now();
     Ok(Json(
         tokens
             .iter()
@@ -276,6 +301,7 @@ async fn create_token(
             id: token.id,
             name: token.name,
             allowed_ip,
+            rate_profile: token.rate_profile,
             token: plaintext,
             expires_at,
         }),
@@ -313,6 +339,45 @@ async fn update_token(
     )
     .await?;
     Ok(Json(McpTokenOut::from_token(&token, user, Utc::now())))
+}
+
+/// `PUT /api/mcp/tokens/{token_id}/rate-profile` — admin (human session)
+/// changes the rate profile of any non-revoked token.
+async fn set_rate_profile(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Path(token_id): Path<String>,
+    body: Result<Json<RateProfileUpdate>, axum::extract::rejection::JsonRejection>,
+) -> Result<impl IntoResponse, RouteError> {
+    enforce_body_size(&headers, state.global_body_cap())?;
+    let caller = authenticate(&state, &headers, peer_addr(peer)).await?;
+    caller.require_admin()?;
+    let token_id = path_uuid(&token_id, "token id")?;
+    let body = json_body(body)?;
+    let Some(token) = state
+        .store
+        .set_mcp_rate_profile(token_id, body.rate_profile)
+        .await?
+    else {
+        return Err(RouteError::not_found("token not found"));
+    };
+    let Some(owner) = state.store.get_user(token.user_id).await? else {
+        return Err(RouteError::not_found("token not found"));
+    };
+    audit_record(
+        &state,
+        &caller,
+        "mcp_token_profile",
+        serde_json::json!({
+            "token_id": token.id.to_string(),
+            "name": token.name,
+            "owner_id": token.user_id.to_string(),
+            "rate_profile": token.rate_profile,
+        }),
+    )
+    .await?;
+    Ok(Json(McpTokenOut::from_token(&token, &owner, Utc::now())))
 }
 
 /// `DELETE /api/mcp/tokens/{token_id}` — revoke a token the caller owns (204).
@@ -534,6 +599,138 @@ mod tests {
                 "mcp_token_updated",
                 "mcp_token_revoked"
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_lists_all_tokens_and_changes_profiles() {
+        let store = Arc::new(MockStore::default());
+        let state = test_state(store.clone());
+        let admin = seed_user(&store, make_user("admin", UserRole::Admin));
+        let owner = seed_user(&store, make_user("bob", UserRole::Operator));
+        let (bob_token, _) = seed_mcp_token(&state, &store, owner.id, "bob-cli", None).await;
+        let (admin_token, admin_plaintext) =
+            seed_mcp_token(&state, &store, admin.id, "admin-cli", None).await;
+
+        let admin_auth = (
+            "authorization",
+            format!("Bearer {}", bearer(&state, &admin)),
+        );
+        let app = router(state.clone());
+        let response = tower::ServiceExt::oneshot(
+            app,
+            json_request_with(
+                "GET",
+                "/api/mcp/tokens",
+                serde_json::Value::Null,
+                std::slice::from_ref(&admin_auth),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let listed = body_json(response).await;
+        let rows = listed.as_array().unwrap();
+        assert_eq!(rows.len(), 2, "admin sees every user's tokens");
+        let bob_row = rows
+            .iter()
+            .find(|row| row["name"] == json!("bob-cli"))
+            .expect("bob's token is listed");
+        assert_eq!(bob_row["owner_id"], json!(owner.id));
+        assert_eq!(bob_row["owner_username"], json!("bob"));
+        assert!(bob_row.get("owner").is_none(), "owner alias is removed");
+        assert_eq!(bob_row["rate_profile"], json!("agent"));
+        assert!(bob_row.get("token").is_none());
+        assert!(bob_row.get("token_hash").is_none());
+
+        let app = router(state.clone());
+        let response = tower::ServiceExt::oneshot(
+            app,
+            json_request_with(
+                "PUT",
+                &format!("/api/mcp/tokens/{}/rate-profile", bob_token.id),
+                json!({"profile": "batch"}),
+                std::slice::from_ref(&admin_auth),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "the profile alias is removed"
+        );
+
+        let app = router(state.clone());
+        let response = tower::ServiceExt::oneshot(
+            app,
+            json_request_with(
+                "PUT",
+                &format!("/api/mcp/tokens/{}/rate-profile", bob_token.id),
+                json!({"rate_profile": "batch"}),
+                std::slice::from_ref(&admin_auth),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_json(response).await["rate_profile"], json!("batch"));
+        assert_eq!(
+            store
+                .db
+                .lock()
+                .unwrap()
+                .mcp_tokens
+                .get(&bob_token.id)
+                .unwrap()
+                .rate_profile,
+            RateProfile::Batch
+        );
+        let events: Vec<String> = store
+            .db
+            .lock()
+            .unwrap()
+            .audit
+            .iter()
+            .map(|entry| entry.event_type.clone())
+            .collect();
+        assert!(events.contains(&"mcp_token_profile".to_owned()));
+
+        // An admin-owned MCP token is still not a human session.
+        let app = router(state.clone());
+        let response = tower::ServiceExt::oneshot(
+            app,
+            json_request_with(
+                "PUT",
+                &format!("/api/mcp/tokens/{}/rate-profile", admin_token.id),
+                json!({"rate_profile": "human"}),
+                &[
+                    (
+                        "x-mcp-service-token",
+                        state.config.mcp_service_token.clone(),
+                    ),
+                    ("x-mcp-on-behalf-of", admin_plaintext),
+                ],
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            body_json(response).await,
+            json!({"detail": "this operation requires a human session"})
+        );
+        assert_eq!(
+            store
+                .db
+                .lock()
+                .unwrap()
+                .mcp_tokens
+                .get(&admin_token.id)
+                .unwrap()
+                .rate_profile,
+            RateProfile::Agent,
+            "refused profile change must leave the value unchanged"
         );
     }
 

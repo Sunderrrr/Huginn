@@ -96,13 +96,13 @@ pub(super) async fn enroll(
     let peer = peer.map(|Extension(ConnectInfo(addr))| addr);
     let ip = client_ip(&headers, &state.config, peer);
     // Minimal rate limit on the unauthenticated token endpoint (per client IP).
-    if !state
-        .enroll_limiter
-        .allow(ip.as_deref().unwrap_or("unknown"))
-    {
-        return Err(ApiError::too_many_requests(
-            "rate limit exceeded; slow down",
-        ));
+    let rate_key = ip.as_deref().unwrap_or("unknown");
+    if !state.enroll_limiter.allow(rate_key) {
+        let retry_after = state.enroll_limiter.retry_after_seconds(rate_key);
+        return Err(
+            ApiError::too_many_requests("rate limit exceeded; slow down")
+                .with_retry_after(retry_after),
+        );
     }
     enforce_body_size(&headers, state.config.max_body_bytes)?;
     let body = body.map_err(map_json_rejection)?.0;
@@ -367,6 +367,7 @@ mod tests {
         );
         let response = app.oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(response.headers().get("retry-after").is_some());
         assert_eq!(
             body_json(response).await,
             json!({"detail": "rate limit exceeded; slow down"})

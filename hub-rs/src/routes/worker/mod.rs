@@ -96,7 +96,7 @@ impl WorkerState {
             &config.jwt_secret,
             &config.secret_hash_key,
         );
-        let enroll_limiter = RateLimiter::new(config.rate_limit_exec_per_minute);
+        let enroll_limiter = RateLimiter::new(config.rate_limit_enroll_per_minute);
         Self {
             pool,
             config,
