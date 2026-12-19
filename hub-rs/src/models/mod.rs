@@ -342,6 +342,19 @@ mod live_tests {
             .unwrap()
             .is_some());
 
+        let sweepable = task::create_action_task(
+            &pool,
+            task::ActionTaskNew {
+                vm_id: v.id,
+                action_name: "status".into(),
+                params: serde_json::json!({}),
+                timeout_seconds: 60,
+                created_by: "system".into(),
+                idempotency_key: None,
+            },
+        )
+        .await
+        .unwrap();
         task::create_command_task(
             &pool,
             task::CommandTaskNew {
@@ -384,6 +397,7 @@ mod live_tests {
             .task
             .unwrap();
         assert_ne!(c2.id, c1.id);
+        assert_eq!(c2.id, sweepable.id);
 
         // result: truncated outputs, idempotent on duplicates
         let done = task::submit_result(
@@ -1647,5 +1661,369 @@ mod claim_reauthorize_tests {
                 row.status
             );
         }
+    }
+
+    // ---- sweep_timeouts (N27) ---------------------------------------------
+
+    async fn dispatch_ago(pool: &PgPool, id: Uuid, seconds: i64) {
+        sqlx::query(
+            "UPDATE tasks SET status = 'dispatched'::task_status, \
+             dispatched_at = now() - make_interval(secs => $2), updated_at = now() \
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(seconds as f64)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    fn sweep_cfg(grace_seconds: i64, dead_letter_retries: i32) -> task::SweepConfig {
+        task::SweepConfig {
+            grace_seconds,
+            dead_letter_retries,
+        }
+    }
+
+    #[tokio::test]
+    async fn sweep_fails_stale_command_instead_of_redelivering_it() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let vm = active_vm(&pool, "vm-sweep-command").await;
+        vm::set_exec_mode(&pool, vm.id, ExecMode::Unrestricted)
+            .await
+            .unwrap();
+        let t = command_task(&pool, vm.id, "echo hi", "system").await;
+        let claimed = task::claim_next_task(&pool, vm.id)
+            .await
+            .unwrap()
+            .task
+            .unwrap();
+        assert_eq!(claimed.id, t.id);
+        dispatch_ago(&pool, t.id, 3600).await;
+
+        let sweep = task::sweep_timeouts(&pool, sweep_cfg(60, 3)).await.unwrap();
+        assert_eq!(sweep.swept, 1);
+        assert!(sweep.requeued_vm_ids.is_empty());
+        assert!(sweep.dead_lettered.is_empty());
+        assert_eq!(sweep.failed, vec![t.id]);
+        let row = task::get_by_id(&pool, t.id).await.unwrap().unwrap();
+        assert_eq!(row.status, TaskStatus::Failed);
+        assert_eq!(row.error.as_deref(), Some("worker lost, not retried"));
+        assert!(row.finished_at.is_some());
+        assert_eq!(row.retries, 0);
+
+        let again = task::claim_next_task(&pool, vm.id).await.unwrap();
+        assert!(
+            again.task.is_none(),
+            "a failed task must never be handed out again"
+        );
+    }
+
+    #[tokio::test]
+    async fn sweep_requeues_then_dead_letters_stale_idempotent_status_action() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let vm = active_vm(&pool, "vm-sweep-status").await;
+        let t = action_task(&pool, vm.id, "status", "system").await;
+        let claimed = task::claim_next_task(&pool, vm.id)
+            .await
+            .unwrap()
+            .task
+            .unwrap();
+        assert_eq!(claimed.id, t.id);
+        dispatch_ago(&pool, t.id, 3600).await;
+
+        let sweep = task::sweep_timeouts(&pool, sweep_cfg(60, 1)).await.unwrap();
+        assert_eq!(sweep.swept, 1);
+        assert_eq!(sweep.requeued_vm_ids, vec![vm.id]);
+        let row = task::get_by_id(&pool, t.id).await.unwrap().unwrap();
+        assert_eq!(row.status, TaskStatus::Pending);
+        assert_eq!(row.retries, 1);
+        assert!(row.dispatched_at.is_none());
+
+        dispatch_ago(&pool, t.id, 3600).await;
+        let sweep = task::sweep_timeouts(&pool, sweep_cfg(60, 1)).await.unwrap();
+        assert_eq!(sweep.swept, 1);
+        assert_eq!(sweep.dead_lettered, vec![t.id]);
+        let row = task::get_by_id(&pool, t.id).await.unwrap().unwrap();
+        assert_eq!(row.status, TaskStatus::DeadLetter);
+        assert_eq!(
+            row.error.as_deref(),
+            Some("exceeded retry budget (dead-lettered)")
+        );
+        assert!(row.finished_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn sweep_keeps_a_long_command_within_its_payload_timeout() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let vm = active_vm(&pool, "vm-sweep-long-command").await;
+        vm::set_exec_mode(&pool, vm.id, ExecMode::Unrestricted)
+            .await
+            .unwrap();
+        let t = task::create_command_task(
+            &pool,
+            CommandTaskNew {
+                vm_id: vm.id,
+                command: "sleep 3000".into(),
+                timeout_seconds: 3600,
+                created_by: "system".into(),
+                idempotency_key: None,
+            },
+        )
+        .await
+        .unwrap();
+        dispatch_ago(&pool, t.id, 600).await;
+
+        let sweep = task::sweep_timeouts(&pool, sweep_cfg(60, 3)).await.unwrap();
+        assert_eq!(sweep.swept, 0);
+        let row = task::get_by_id(&pool, t.id).await.unwrap().unwrap();
+        assert_eq!(row.status, TaskStatus::Dispatched);
+        assert_eq!(row.retries, 0);
+        assert!(row.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn sweep_keeps_a_browser_task_within_its_payload_timeout() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let vm = active_vm(&pool, "vm-sweep-browser").await;
+        vm::set_browser_enabled(&pool, vm.id, true).await.unwrap();
+        let t = task::create_browser_task(
+            &pool,
+            BrowserTaskNew {
+                vm_id: vm.id,
+                steps: json!([{"action": "get_text"}]),
+                timeout_seconds: 600,
+                created_by: "system".into(),
+                idempotency_key: None,
+            },
+        )
+        .await
+        .unwrap();
+        dispatch_ago(&pool, t.id, 300).await;
+
+        let sweep = task::sweep_timeouts(&pool, sweep_cfg(60, 3)).await.unwrap();
+        assert_eq!(sweep.swept, 0);
+        let row = task::get_by_id(&pool, t.id).await.unwrap().unwrap();
+        assert_eq!(row.status, TaskStatus::Dispatched);
+        assert_eq!(row.retries, 0);
+        assert!(row.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn sweep_gives_download_tasks_at_least_nine_hundred_seconds() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let vm = active_vm(&pool, "vm-sweep-downloads").await;
+        let update = task::create_update_task(
+            &pool,
+            UpdateTaskNew {
+                vm_id: vm.id,
+                target_version: "v1.0.0".into(),
+                urls: json!({"download_url": "https://example.com/worker"}),
+                created_by: "system".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let install = task::create_browser_install_task(
+            &pool,
+            BrowserInstallTaskNew {
+                vm_id: vm.id,
+                version: "v0.2.4".into(),
+                sha256: json!({"amd64": "a".repeat(64)}),
+                created_by: "system".into(),
+            },
+        )
+        .await
+        .unwrap();
+        dispatch_ago(&pool, update.id, 600).await;
+        dispatch_ago(&pool, install.id, 600).await;
+
+        let sweep = task::sweep_timeouts(&pool, sweep_cfg(60, 3)).await.unwrap();
+        assert_eq!(sweep.swept, 0);
+        for id in [update.id, install.id] {
+            let row = task::get_by_id(&pool, id).await.unwrap().unwrap();
+            assert_eq!(row.status, TaskStatus::Dispatched);
+            assert_eq!(row.retries, 0);
+            assert!(row.error.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn sweep_scales_custom_action_delay_by_command_count() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let vm = active_vm(&pool, "vm-sweep-custom").await;
+        vm::set_exec_mode(&pool, vm.id, ExecMode::Custom)
+            .await
+            .unwrap();
+        let tag = tag::create_tag(&pool, "sweep-custom-tag", "#46d39a")
+            .await
+            .unwrap();
+        tag::set_vm_tags(&pool, vm.id, &[tag.id]).await.unwrap();
+        let action = custom_action::create(
+            &pool,
+            custom_action::CustomActionNew {
+                name: "two-steps".into(),
+                description: String::new(),
+                commands: vec![
+                    vec!["echo".into(), "one".into()],
+                    vec!["echo".into(), "two".into()],
+                ],
+                created_by: Some("admin".into()),
+                tag_ids: vec![tag.id],
+            },
+        )
+        .await
+        .unwrap();
+        let t = task::insert_idempotent(
+            &pool,
+            TaskNew {
+                vm_id: vm.id,
+                task_type: TaskType::Action,
+                action_name: Some(action.name.clone()),
+                payload: json!({
+                    "action": action.name,
+                    "commands": action.commands,
+                    "timeout": 60,
+                }),
+                created_by: "system".into(),
+                idempotency_key: None,
+            },
+        )
+        .await
+        .unwrap();
+        dispatch_ago(&pool, t.id, 150).await;
+
+        // timeout 60 x 2 commands = 120 s expected, + 60 s grace = 180 s.
+        let sweep = task::sweep_timeouts(&pool, sweep_cfg(60, 3)).await.unwrap();
+        assert_eq!(sweep.swept, 0);
+        let row = task::get_by_id(&pool, t.id).await.unwrap().unwrap();
+        assert_eq!(row.status, TaskStatus::Dispatched);
+        assert_eq!(row.retries, 0);
+    }
+
+    #[tokio::test]
+    async fn sweep_treats_a_custom_action_named_status_as_non_idempotent() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let vm = active_vm(&pool, "vm-sweep-custom-status").await;
+        let tag = tag::create_tag(&pool, "sweep-status-tag", "#46d39a")
+            .await
+            .unwrap();
+        tag::set_vm_tags(&pool, vm.id, &[tag.id]).await.unwrap();
+        let action = custom_action::create(
+            &pool,
+            custom_action::CustomActionNew {
+                name: "status".into(),
+                description: String::new(),
+                commands: vec![vec!["echo".into(), "custom".into()]],
+                created_by: Some("admin".into()),
+                tag_ids: vec![tag.id],
+            },
+        )
+        .await
+        .unwrap();
+        let t = task::insert_idempotent(
+            &pool,
+            TaskNew {
+                vm_id: vm.id,
+                task_type: TaskType::Action,
+                action_name: Some(action.name.clone()),
+                payload: json!({
+                    "action": action.name,
+                    "commands": action.commands,
+                    "timeout": 60,
+                }),
+                created_by: "system".into(),
+                idempotency_key: None,
+            },
+        )
+        .await
+        .unwrap();
+        dispatch_ago(&pool, t.id, 3600).await;
+
+        let sweep = task::sweep_timeouts(&pool, sweep_cfg(60, 3)).await.unwrap();
+        assert_eq!(sweep.swept, 1);
+        let row = task::get_by_id(&pool, t.id).await.unwrap().unwrap();
+        assert_eq!(row.status, TaskStatus::Failed);
+        assert_eq!(row.error.as_deref(), Some("worker lost, not retried"));
+        assert_eq!(row.retries, 0);
+    }
+
+    #[tokio::test]
+    async fn sweep_fails_idempotent_action_on_a_revoked_vm() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let vm = active_vm(&pool, "vm-sweep-revoked").await;
+        let t = action_task(&pool, vm.id, "status", "system").await;
+        dispatch_ago(&pool, t.id, 3600).await;
+        vm::revoke(&pool, vm.id).await.unwrap();
+
+        let sweep = task::sweep_timeouts(&pool, sweep_cfg(60, 3)).await.unwrap();
+        assert_eq!(sweep.swept, 1);
+        let row = task::get_by_id(&pool, t.id).await.unwrap().unwrap();
+        assert_eq!(row.status, TaskStatus::Failed);
+        assert_eq!(row.error.as_deref(), Some("worker lost, not retried"));
+        assert_eq!(row.retries, 0);
+    }
+
+    #[tokio::test]
+    async fn sweep_handles_malformed_timeouts_without_failing_other_tasks() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let vm = active_vm(&pool, "vm-sweep-malformed").await;
+        let payloads = [
+            json!({"command": "echo absent"}),
+            json!({"command": "echo text", "timeout": "soon"}),
+            json!({"command": "echo negative", "timeout": -5}),
+            json!({"command": "echo huge", "timeout": 1e300}),
+        ];
+        let mut ids = Vec::new();
+        for payload in payloads {
+            let t = task::insert_idempotent(
+                &pool,
+                TaskNew {
+                    vm_id: vm.id,
+                    task_type: TaskType::Command,
+                    action_name: None,
+                    payload,
+                    created_by: "system".into(),
+                    idempotency_key: None,
+                },
+            )
+            .await
+            .unwrap();
+            dispatch_ago(&pool, t.id, 600).await;
+            ids.push(t.id);
+        }
+
+        let sweep = task::sweep_timeouts(&pool, sweep_cfg(60, 3))
+            .await
+            .expect("a malformed payload must not fail the sweep");
+        // absent / text / negative fall back to 60 s (delay 120 s) and are
+        // swept; the huge timeout clamps to 86_400 s and is left alone.
+        assert_eq!(sweep.swept, 3);
+        for id in &ids[..3] {
+            let row = task::get_by_id(&pool, *id).await.unwrap().unwrap();
+            assert_eq!(row.status, TaskStatus::Failed);
+            assert_eq!(row.error.as_deref(), Some("worker lost, not retried"));
+        }
+        let huge = task::get_by_id(&pool, ids[3]).await.unwrap().unwrap();
+        assert_eq!(huge.status, TaskStatus::Dispatched);
+        assert_eq!(huge.retries, 0);
     }
 }
