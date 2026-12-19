@@ -109,6 +109,22 @@ async fn me_status(state: &AuthState, token: &str) -> StatusCode {
     response.status()
 }
 
+/// `POST` an empty JSON body and return the status and decoded body.
+async fn post_empty(state: &AuthState, uri: &str, token: &str) -> (StatusCode, serde_json::Value) {
+    let app = crate::routes::authapi::router(state.clone());
+    let response = tower::ServiceExt::oneshot(app, request("POST", uri, json!({}), Some(token)))
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body = if body.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(&body).unwrap()
+    };
+    (status, body)
+}
+
 #[tokio::test]
 async fn a_token_works_until_the_session_is_revoked() {
     let Some((state, _guard)) = fresh_state().await else {
@@ -366,4 +382,67 @@ async fn an_account_with_totp_and_a_passkey_gets_a_challenge_never_a_token() {
     );
     assert_eq!(body["mfa_required"], json!(true));
     assert!(!body["challenge_token"].as_str().unwrap().is_empty());
+}
+
+/// Audit finding C1 (F-08): logout also revokes the right to start an MFA
+/// enrollment (passkey or TOTP), not only the business API.
+#[tokio::test]
+async fn a_logged_out_token_cannot_begin_mfa_enrollment() {
+    let Some((state, _guard)) = fresh_state().await else {
+        return;
+    };
+    make_admin(&state).await;
+    let token = login(&state).await;
+
+    // Before logout the token is accepted by both enrollment endpoints. The
+    // passkey endpoint answers 400 here (WebAuthn is not configured in this
+    // state), which is not an authentication refusal.
+    let (status, body) = post_empty(&state, "/api/auth/mfa/webauthn/register/begin", &token).await;
+    assert_ne!(status, StatusCode::UNAUTHORIZED, "before logout: {body}");
+    let (status, body) = post_empty(&state, "/api/auth/mfa/totp/enroll/begin", &token).await;
+    assert_eq!(status, StatusCode::OK, "before logout: {body}");
+
+    let app = crate::routes::authapi::router(state.clone());
+    let response = tower::ServiceExt::oneshot(
+        app,
+        request("POST", "/api/auth/logout", json!({}), Some(&token)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    for uri in [
+        "/api/auth/mfa/webauthn/register/begin",
+        "/api/auth/mfa/totp/enroll/begin",
+    ] {
+        let (status, body) = post_empty(&state, uri, &token).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}: {body}");
+        assert_eq!(body["detail"], json!("session revoked"), "{uri}: {body}");
+    }
+}
+
+/// Non-regression for C1: `mfa_setup` tokens carry no epoch yet (C15 adds
+/// it), so forced first-time setup must still work after an epoch bump.
+#[tokio::test]
+async fn an_mfa_setup_token_is_still_accepted_after_an_epoch_bump() {
+    let Some((state, _guard)) = fresh_state().await else {
+        return;
+    };
+    let user_id = make_admin(&state).await;
+    let epoch = crate::models::user::bump_session_epoch(&state.pool, user_id)
+        .await
+        .unwrap();
+    assert!(epoch >= 1);
+
+    let setup_token = state
+        .security
+        .jwt()
+        .create_mfa_challenge_token(
+            &user_id.to_string(),
+            crate::security::jwt::MFA_SETUP_SCOPE,
+            5,
+        )
+        .unwrap();
+    let (status, body) = post_empty(&state, "/api/auth/mfa/totp/enroll/begin", &setup_token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }
