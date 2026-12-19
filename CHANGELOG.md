@@ -7,6 +7,17 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Security
+- **Lost tasks are no longer silently re-run.** The timeout sweeper used to
+  return every dispatched or running task to the queue after a single
+  fleet-wide grace period, so a command whose worker died — or that simply ran
+  longer than that grace period — could be executed twice. The sweep now waits
+  for each task's own timeout budget (three attempts for the three read-only
+  idempotent actions, once per command for a custom action, and at least
+  900 seconds of expected run time for worker and browser-engine downloads),
+  and only re-queues or dead-letters idempotent actions whose VM is active or
+  offline; every other lost task is marked `failed` with `worker lost, not
+  retried`, keeps its retry count and is never re-dispatched. Waiters and the
+  dashboard are notified when a task fails or is dead-lettered.
 - **Queued tasks are now re-authorized before a worker receives them.** A task
   queued before a permission change could still run as root after the VM's
   `exec_mode` was lowered, browser automation was disabled, a custom action

@@ -238,8 +238,8 @@ async fn sweeper(pool: sqlx::PgPool, config: Config, events: Arc<TaskEvents>, bu
     loop {
         tick.tick().await;
 
-        // 1. Timed-out dispatched tasks → re-queue (retry budget left) or
-        // dead-letter; re-queued tasks become claimable again → wake their VM.
+        // 1. Timed-out dispatched tasks: idempotent actions are re-queued
+        // (retry budget left) or dead-lettered; any other lost task fails.
         let sweep_cfg = SweepConfig {
             grace_seconds: config.default_task_timeout_seconds as i64 * 2 + 30,
             dead_letter_retries: config.task_dead_letter_retries,
@@ -249,7 +249,13 @@ async fn sweeper(pool: sqlx::PgPool, config: Config, events: Arc<TaskEvents>, bu
                 for vm_id in &res.requeued_vm_ids {
                     events.notify_queue(&vm_id.to_string());
                 }
-                if !res.requeued_vm_ids.is_empty() || !res.dead_lettered.is_empty() {
+                for id in res.dead_lettered.iter().chain(res.failed.iter()) {
+                    events.notify(&id.to_string());
+                }
+                if !res.requeued_vm_ids.is_empty()
+                    || !res.dead_lettered.is_empty()
+                    || !res.failed.is_empty()
+                {
                     bus.publish_hint("tasks");
                 }
             }
