@@ -34,6 +34,9 @@ pub enum DbError {
     /// The operation is invalid for the row's current state.
     #[error("invalid: {0}")]
     Invalid(String),
+    /// The target VM is revoked; no task may be queued for it.
+    #[error("VM is revoked")]
+    VmRevoked,
 }
 
 impl DbError {
