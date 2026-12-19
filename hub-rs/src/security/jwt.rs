@@ -97,13 +97,15 @@ impl Jwt {
     }
 
     /// Short-lived token proving a completed first factor (or pending setup).
+    /// `epoch` is the user's session generation (see [`session_is_current`]).
     pub fn create_mfa_challenge_token(
         &self,
         user_id: &str,
         scope: &str,
         ttl_min: i64,
+        epoch: i64,
     ) -> Result<String, TokenError> {
-        create_mfa_challenge_token(&self.secret, user_id, scope, ttl_min)
+        create_mfa_challenge_token(&self.secret, user_id, scope, ttl_min, epoch)
     }
 
     /// [`Jwt::create_mfa_challenge_token`] with a fixed issuance time.
@@ -112,9 +114,10 @@ impl Jwt {
         user_id: &str,
         scope: &str,
         ttl_min: i64,
+        epoch: i64,
         now_unix: i64,
     ) -> Result<String, TokenError> {
-        create_mfa_challenge_token_at(&self.secret, user_id, scope, ttl_min, now_unix)
+        create_mfa_challenge_token_at(&self.secret, user_id, scope, ttl_min, epoch, now_unix)
     }
 
     /// Decode and require the exact MFA scope.
@@ -225,9 +228,14 @@ pub fn session_is_current(payload: &serde_json::Value, user_epoch: i64) -> bool 
 }
 
 /// MFA-challenge payload, compact, in PyJWT's claim order.
-fn challenge_payload(user_id: &str, scope: &str, iat: i64, exp: i64) -> String {
+///
+/// The `epoch` claim carries the user's session generation (audit finding
+/// C15): the hub compares it with `users.session_epoch`, so a logout, a
+/// password change or an MFA reset invalidates the challenge too. It is
+/// appended last, so the first four claims keep the reference layout.
+fn challenge_payload(user_id: &str, scope: &str, epoch: i64, iat: i64, exp: i64) -> String {
     format!(
-        r#"{{"sub":{},"scope":{},"iat":{iat},"exp":{exp}}}"#,
+        r#"{{"sub":{},"scope":{},"iat":{iat},"exp":{exp},"epoch":{epoch}}}"#,
         py_json_string(user_id),
         py_json_string(scope)
     )
@@ -259,14 +267,16 @@ pub fn create_access_token_at(
 }
 
 /// Create a short-lived MFA challenge token (`scope` must be [`MFA_SCOPE`] or
-/// [`MFA_SETUP_SCOPE`]), valid `ttl_min` minutes from now.
+/// [`MFA_SETUP_SCOPE`]), valid `ttl_min` minutes from now. `epoch` is the
+/// user's session generation (see [`session_is_current`]).
 pub fn create_mfa_challenge_token(
     secret: &str,
     user_id: &str,
     scope: &str,
     ttl_min: i64,
+    epoch: i64,
 ) -> Result<String, TokenError> {
-    create_mfa_challenge_token_at(secret, user_id, scope, ttl_min, now_unix())
+    create_mfa_challenge_token_at(secret, user_id, scope, ttl_min, epoch, now_unix())
 }
 
 /// Create an MFA challenge token issued at `now_unix`.
@@ -275,13 +285,17 @@ pub fn create_mfa_challenge_token_at(
     user_id: &str,
     scope: &str,
     ttl_min: i64,
+    epoch: i64,
     now_unix: i64,
 ) -> Result<String, TokenError> {
     if !MFA_SCOPES.contains(&scope) {
         return Err(TokenError::InvalidScope(scope.to_owned()));
     }
     let exp = now_unix + ttl_min * 60;
-    encode_hs256(secret, &challenge_payload(user_id, scope, now_unix, exp))
+    encode_hs256(
+        secret,
+        &challenge_payload(user_id, scope, epoch, now_unix, exp),
+    )
 }
 
 /// Decode and verify a token (signature, `exp`, `iat`) against the current time.
@@ -419,6 +433,22 @@ mod tests {
         assert_eq!(session_epoch_of(&legacy), 0);
         assert!(session_is_current(&legacy, 0));
         assert!(!session_is_current(&legacy, 1));
+
+        // MFA challenge tokens carry the same epoch claim.
+        let challenge =
+            create_mfa_challenge_token_at(secret, "u", MFA_SCOPE, 5, 7, 1_700_000_000).unwrap();
+        let payload =
+            decode_mfa_challenge_token_at(secret, &challenge, MFA_SCOPE, 1_700_000_000).unwrap();
+        assert_eq!(session_epoch_of(&payload), 7);
+        assert!(session_is_current(&payload, 7));
+        assert!(!session_is_current(&payload, 8));
+
+        let setup =
+            create_mfa_challenge_token_at(secret, "u", MFA_SETUP_SCOPE, 5, 3, 1_700_000_000)
+                .unwrap();
+        let payload =
+            decode_mfa_challenge_token_at(secret, &setup, MFA_SETUP_SCOPE, 1_700_000_000).unwrap();
+        assert_eq!(session_epoch_of(&payload), 3);
     }
 
     #[test]
@@ -437,13 +467,13 @@ mod tests {
     }
 
     /// The signature scheme stays byte-compatible with PyJWT: encoding the
-    /// reference claim set produces exactly PyJWT's token.
+    /// reference claim sets produces exactly PyJWT's tokens.
     ///
-    /// The claim SET itself now carries one extra claim — `epoch`, the
-    /// user's session generation (audit finding F-08) — so the minted token
-    /// is not byte-identical to the frozen reference any more. This is a
-    /// deliberate divergence from the retired Python hub (the endpoint-level
-    /// parity gate still passes: the harness normalizes JWTs to `<JWT>`).
+    /// The claim SETS now carry one extra claim — `epoch`, the user's session
+    /// generation (audit finding C15) — so the minted tokens are not
+    /// byte-identical to the frozen references any more. This is a deliberate
+    /// divergence from the retired Python hub (the endpoint-level parity gate
+    /// still passes: the harness normalizes JWTs to `<JWT>`).
     #[test]
     fn creates_python_identical_tokens() {
         let j = jwt_vectors();
@@ -452,8 +482,8 @@ mod tests {
         let now = j["access_payload"]["iat"].as_i64().unwrap();
         let ttl = (j["access_payload"]["exp"].as_i64().unwrap() - now) / 60;
 
-        // The encoder is unchanged: the reference claim set, in PyJWT's
-        // order, still yields PyJWT's exact token.
+        // The encoder is unchanged: the reference claim sets, in PyJWT's
+        // order, still yield PyJWT's exact tokens.
         let reference_payload = format!(
             r#"{{"sub":"{sub}","role":"admin","iat":{now},"exp":{}}}"#,
             now + ttl * 60
@@ -462,8 +492,17 @@ mod tests {
             encode_hs256(secret, &reference_payload).unwrap(),
             j["access_token"].as_str().unwrap()
         );
+        let challenge_scope = j["challenge_payload"]["scope"].as_str().unwrap();
+        let reference_challenge = format!(
+            r#"{{"sub":"{sub}","scope":"{challenge_scope}","iat":{now},"exp":{}}}"#,
+            now + ttl * 60
+        );
+        assert_eq!(
+            encode_hs256(secret, &reference_challenge).unwrap(),
+            j["challenge_token"].as_str().unwrap()
+        );
 
-        // The minted token additionally carries the session epoch.
+        // The minted tokens additionally carry the session epoch.
         let access = create_access_token_at(secret, sub, "admin", ttl, 0, now).unwrap();
         let decoded = decode_access_token_at(secret, &access, now).unwrap();
         assert_eq!(decoded["sub"], sub);
@@ -471,12 +510,13 @@ mod tests {
         assert_eq!(decoded["epoch"], 0);
 
         let challenge =
-            create_mfa_challenge_token_at(secret, sub, MFA_SETUP_SCOPE, ttl, now).unwrap();
-        assert_eq!(challenge, j["challenge_token"].as_str().unwrap());
-        assert_eq!(
-            decode_mfa_challenge_token_at(secret, &challenge, MFA_SETUP_SCOPE, now).unwrap(),
-            j["challenge_payload"]
-        );
+            create_mfa_challenge_token_at(secret, sub, MFA_SETUP_SCOPE, ttl, 0, now).unwrap();
+        assert_ne!(challenge, j["challenge_token"].as_str().unwrap());
+        let challenge_payload =
+            decode_mfa_challenge_token_at(secret, &challenge, MFA_SETUP_SCOPE, now).unwrap();
+        assert_eq!(challenge_payload["sub"], sub);
+        assert_eq!(challenge_payload["scope"], MFA_SETUP_SCOPE);
+        assert_eq!(challenge_payload["epoch"], 0);
 
         // The struct-based API produces the same bytes.
         let jwt = Jwt::new(secret);
@@ -616,7 +656,7 @@ mod tests {
     #[test]
     fn rejects_invalid_mfa_scope() {
         assert!(matches!(
-            create_mfa_challenge_token_at("s", "u", "admin", 5, 0),
+            create_mfa_challenge_token_at("s", "u", "admin", 5, 0, 0),
             Err(TokenError::InvalidScope(_))
         ));
     }

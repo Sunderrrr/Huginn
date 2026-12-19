@@ -486,6 +486,7 @@ async fn webauthn_setup_flow_logs_the_admin_in() {
             &user_id.to_string(),
             crate::security::jwt::MFA_SETUP_SCOPE,
             5,
+            0,
         )
         .unwrap();
 

@@ -13,6 +13,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a known password. Startup validation now rejects placeholder values and
   passwords shorter than 12 characters while naming the variable, without ever
   printing the value; an unset or empty value still disables the bootstrap.
+- **MFA challenge tokens no longer survive a session revocation.** A stolen
+  `mfa` or `mfa_setup` token stayed usable until it expired after a logout, a
+  password change or an admin MFA reset. Challenge tokens now carry the
+  session epoch and answer 401 `invalid challenge token` (`session revoked` on
+  enrollment) once it moves, so a stale challenge cannot verify a login or
+  enroll a factor.
 - **An invalid trusted-proxy network now stops the MCP at startup.** Entries in
   `HUGINN_MCP_TRUSTED_PROXY_CIDRS` that failed to parse were silently dropped,
   so a typo could leave the list empty and make the MCP trust client-IP headers
