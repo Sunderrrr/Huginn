@@ -13,6 +13,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   entries) and answers 403 `access to this VM denied` when `?vm_id` targets a
   VM they cannot access; admins and unrestricted service agents keep the full
   view.
+- **A TOTP code can no longer be replayed to strip MFA or steal backup codes.**
+  TOTP disable and backup-code regeneration only checked the code without
+  consuming its time step, so a code observed at login stayed valid for about
+  90 seconds to re-authenticate as a second factor. All TOTP checks — login,
+  enrollment, disabling and backup-code regeneration — now share the same
+  single-use step claim, so a code accepted once is refused everywhere else.
+  Backup codes and rate limiting are unchanged.
 - **The hub and MCP container images now pick up Debian security fixes.**
   The runtime images are pinned by digest, so they kept outdated `apt`,
   `libc6`, `libzstd1` and `zlib1g` packages flagged as high severity by Trivy.

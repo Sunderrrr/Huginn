@@ -371,6 +371,8 @@ mod live_tests {
 
         let now = chrono::Utc::now().timestamp().max(0) as u64;
         let code = crate::security::totp_code_at(&secret, now).unwrap();
+        // The enrollment code is consumed: login verification uses the next step.
+        let login_code = crate::security::totp_code_at(&secret, now + 30).unwrap();
 
         // A wrong code refuses and keeps the pending enrollment.
         let (status, resp) = send(
@@ -442,7 +444,7 @@ mod live_tests {
             request(
                 "POST",
                 "/api/auth/mfa/verify",
-                json!({"code": code}),
+                json!({"code": login_code}),
                 Some(&challenge),
             ),
         )
@@ -481,7 +483,7 @@ mod live_tests {
             request(
                 "POST",
                 "/api/auth/mfa/verify",
-                json!({"code": code}),
+                json!({"code": login_code}),
                 Some(&challenge),
             ),
         )
