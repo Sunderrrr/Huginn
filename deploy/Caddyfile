@@ -54,19 +54,22 @@
 	handle /healthz {
 		reverse_proxy hub:8000
 	}
-	# Prometheus scrape endpoint — not exposed on the public hostname (that is
-	# the externally reachable entry point), only on direct hosts (LAN/VPN IP,
-	# localhost). A local CDN tunnel cannot be distinguished by source IP, so
-	# the public hostname is what we gate on.
-	@metrics_public {
-		path /metrics
-		host {$HUGINN_DOMAIN}
+	# Prometheus scrape endpoint: allow only TCP peers in
+	# HUGINN_METRICS_ALLOWED_CIDRS. remote_ip is the direct peer address, never
+	# a forwarded header or the Host header.
+	@metrics_allowed {
+		path /metrics /metrics/*
+		remote_ip {$HUGINN_METRICS_ALLOWED_CIDRS:127.0.0.1/32}
 	}
-	handle @metrics_public {
-		respond 403
-	}
-	handle /metrics {
+	handle @metrics_allowed {
 		reverse_proxy hub:8000
+	}
+	@metrics_denied {
+		path /metrics /metrics/*
+		not remote_ip {$HUGINN_METRICS_ALLOWED_CIDRS:127.0.0.1/32}
+	}
+	handle @metrics_denied {
+		respond 403
 	}
 
 	# MCP server (streamable HTTP).

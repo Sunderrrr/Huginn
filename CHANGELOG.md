@@ -7,6 +7,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Security
+- **The `/metrics` endpoint is now gated on the TCP peer address instead of
+  the `Host` header.** Because the client chose `Host`, sending any other
+  hostname bypassed the Caddy filter and exposed Prometheus metrics without
+  authentication. Caddy now answers 403 on `/metrics` and `/metrics/*` unless
+  the direct peer matches `HUGINN_METRICS_ALLOWED_CIDRS` (loopback only by
+  default), ignoring `Host` and forwarded headers; scrape
+  `http://hub:8000/metrics` from the internal network rather than adding a
+  front proxy to the allow-list, which would expose the metrics to all its
+  clients.
 - **Clients behind a front proxy no longer share the proxy's IP in the hub and
   MCP.** The bundled Caddyfile overwrote `X-Forwarded-For` and `X-Real-IP`
   with the address of its direct peer, so behind another proxy such as Traefik

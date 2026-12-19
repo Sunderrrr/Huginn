@@ -142,6 +142,22 @@ fetch() {
     "https://localhost:$PORT$path"
 }
 
+METRICS_CODE=""
+METRICS_BODY=""
+metrics_response() {
+  local path="$1"
+  local host="$2"
+  local forged="$3"
+  local out="$WORK_DIR/metrics-body"
+  METRICS_CODE="$(curl -sS --noproxy '*' --cacert "$CERT" \
+    --resolve "localhost:$PORT:127.0.0.1" \
+    -H "Host: $host" \
+    -H "X-Forwarded-For: $forged" \
+    -o "$out" -w '%{http_code}' \
+    "https://localhost:$PORT$path")"
+  METRICS_BODY="$(<"$out")"
+}
+
 RESP_SERVICE=""
 RESP_XFF=""
 RESP_XRI=""
@@ -221,3 +237,36 @@ if [ "$RESP_XRI" != "203.0.113.9" ]; then
   fail "case 3: MCP received X-Real-IP '$RESP_XRI', expected 203.0.113.9 (never 198.51.100.1)"
 fi
 printf 'PASS: strict trusted proxies keep the rightmost untrusted IP (203.0.113.9, never 198.51.100.1)\n'
+
+# Case 4: /metrics is gated on the TCP peer address, never on Host or a
+# forwarded header. Unset HUGINN_METRICS_ALLOWED_CIDRS means loopback only,
+# and the test peer is not loopback (even though its X-Forwarded-For is now
+# trusted from case 2).
+metrics_response /metrics localhost 127.0.0.1
+if [ "$METRICS_CODE" != "403" ]; then
+  fail "case 4: /metrics with Host localhost returned $METRICS_CODE, expected 403"
+fi
+metrics_response /metrics example.test 127.0.0.1
+if [ "$METRICS_CODE" != "403" ]; then
+  fail "case 4: /metrics with another Host returned $METRICS_CODE, expected 403"
+fi
+metrics_response /metrics/foo example.test 127.0.0.1
+if [ "$METRICS_CODE" != "403" ]; then
+  fail "case 4: /metrics/foo with another Host returned $METRICS_CODE, expected 403"
+fi
+printf 'PASS: without HUGINN_METRICS_ALLOWED_CIDRS /metrics answers 403 regardless of Host or forged X-Forwarded-For\n'
+
+# Case 5: allow the observed peer address explicitly; /metrics reaches the hub.
+if ! "$ENGINE" exec -e "HUGINN_METRICS_ALLOWED_CIDRS=$PEER_IP/32" "$CADDY_CTR" \
+    caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null; then
+  fail "case 5: failed to reload Caddy with HUGINN_METRICS_ALLOWED_CIDRS=$PEER_IP/32"
+fi
+metrics_response /metrics localhost 203.0.113.9
+if [ "$METRICS_CODE" != "200" ] || [ "${METRICS_BODY%%|*}" != "hub" ]; then
+  fail "case 5: /metrics from allowed peer returned $METRICS_CODE ($METRICS_BODY), expected 200 from hub"
+fi
+metrics_response /metrics/foo example.test 203.0.113.9
+if [ "$METRICS_CODE" != "200" ] || [ "${METRICS_BODY%%|*}" != "hub" ]; then
+  fail "case 5: /metrics/foo with another Host from allowed peer returned $METRICS_CODE ($METRICS_BODY), expected 200 from hub"
+fi
+printf 'PASS: with HUGINN_METRICS_ALLOWED_CIDRS=%s/32 /metrics reaches the hub (200)\n' "$PEER_IP"
