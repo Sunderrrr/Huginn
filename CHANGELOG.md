@@ -13,6 +13,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   authenticated the caller as the automation agent. The admin and auth APIs
   now reject an empty configured or presented token with 401 `invalid service
   token`, matching the fleet API.
+- **Removing a passkey now revokes the sessions opened with it.** Deleting a
+  passkey did not advance the session epoch, so an access token stolen with a
+  compromised authenticator stayed valid until it expired. The delete now bumps
+  `session_epoch` atomically with the removal, so previously issued tokens
+  answer 401; a refused deletion leaves the sessions untouched.
 - **Production now refuses the shipped bootstrap admin password.** Copying
   `deploy/.env.prod.example` kept `HUGINN_BOOTSTRAP_ADMIN_PASSWORD` set to the
   public `CHANGE_ME_on_first_login` placeholder, creating an admin account with

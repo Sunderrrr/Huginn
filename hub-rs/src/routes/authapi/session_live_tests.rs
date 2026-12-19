@@ -300,7 +300,7 @@ async fn a_password_alone_does_not_open_an_account_that_has_a_passkey() {
 }
 
 /// Register a dummy passkey for `user_id` (the login only counts them).
-async fn add_passkey(state: &AuthState, user_id: Uuid, credential_id: &str) {
+async fn add_passkey(state: &AuthState, user_id: Uuid, credential_id: &str) -> Uuid {
     crate::models::webauthn::create_credential(
         &state.pool,
         crate::models::webauthn::CredentialNew {
@@ -314,7 +314,8 @@ async fn add_passkey(state: &AuthState, user_id: Uuid, credential_id: &str) {
         },
     )
     .await
-    .unwrap();
+    .unwrap()
+    .id
 }
 
 /// `POST /api/auth/login` and return the status and the raw body.
@@ -578,4 +579,67 @@ async fn forced_mfa_setup_completes_with_one_setup_token() {
         body["access_token"].is_string(),
         "setup flow logs the admin in: {body}"
     );
+}
+
+/// Audit C16: removing a passkey revokes the sessions opened with it, so a
+/// stolen token cannot outlive a compromised authenticator.
+#[tokio::test]
+async fn deleting_a_passkey_revokes_existing_sessions() {
+    let Some((state, _guard)) = fresh_state().await else {
+        return;
+    };
+    let user_id = make_admin(&state).await;
+    let token = login(&state).await;
+    assert_eq!(me_status(&state, &token).await, StatusCode::OK);
+    let cred_id = add_passkey(&state, user_id, "ZGVsZXRlLXN1Y2Nlc3M").await;
+
+    let app = crate::routes::authapi::router(state.clone());
+    let response = tower::ServiceExt::oneshot(
+        app,
+        request(
+            "DELETE",
+            &format!("/api/auth/mfa/webauthn/credentials/{cred_id}"),
+            json!({}),
+            Some(&token),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    assert_eq!(me_status(&state, &token).await, StatusCode::UNAUTHORIZED);
+}
+
+/// Audit C16: a delete refused by the lockout guard leaves the session alive.
+#[tokio::test]
+async fn a_refused_passkey_delete_keeps_the_session() {
+    let Some((state, _guard)) = fresh_state().await else {
+        return;
+    };
+    let user_id = make_admin(&state).await;
+    let token = login(&state).await;
+    let cred_id = add_passkey(&state, user_id, "ZGVsZXRlLXJlZnVzZWQ").await;
+    // Passwordless and TOTP-less with this passkey as the only factor, so the
+    // lockout guard refuses the delete.
+    sqlx::query("UPDATE users SET password_hash = NULL WHERE id = $1")
+        .bind(user_id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+    let app = crate::routes::authapi::router(state.clone());
+    let response = tower::ServiceExt::oneshot(
+        app,
+        request(
+            "DELETE",
+            &format!("/api/auth/mfa/webauthn/credentials/{cred_id}"),
+            json!({}),
+            Some(&token),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    assert_eq!(me_status(&state, &token).await, StatusCode::OK);
 }
