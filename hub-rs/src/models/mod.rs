@@ -390,6 +390,8 @@ mod live_tests {
         .await
         .unwrap()
         .unwrap();
+        assert!(done.changed, "first result changed the task state");
+        let done = done.task;
         assert_eq!(done.status, TaskStatus::Succeeded);
         assert!(done
             .stdout
@@ -413,6 +415,8 @@ mod live_tests {
         .await
         .unwrap()
         .unwrap();
+        assert!(!again.changed, "duplicate result did not change the task");
+        let again = again.task;
         assert_eq!(
             again.status,
             TaskStatus::Succeeded,
@@ -770,5 +774,59 @@ mod live_tests {
         // --- cleanup --------------------------------------------------------
         tag::delete_tag(&pool, t1.id).await.unwrap();
         custom_action::remove(&pool, action.id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn submit_result_reports_real_transitions_only() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let vm = vm::create(&pool, vm::VmNew::new("worker-result", WorkerArch::Amd64))
+            .await
+            .unwrap();
+        let created = task::create_uninstall_task(&pool, vm.id, "test")
+            .await
+            .unwrap();
+        let failed = task::SubmitResult {
+            task_id: created.id,
+            vm_id: vm.id,
+            status: TaskStatus::Failed,
+            exit_code: Some(1),
+            stdout: None,
+            stderr: None,
+            error: Some("boom".into()),
+            output_cap_bytes: 1024,
+        };
+        let first = task::submit_result(&pool, failed.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(first.changed, "first result must report a state change");
+        assert_eq!(first.task.status, TaskStatus::Failed);
+
+        let replay = task::submit_result(&pool, failed).await.unwrap().unwrap();
+        assert!(!replay.changed, "replayed result must report no change");
+        assert_eq!(
+            serde_json::to_value(&replay.task).unwrap(),
+            serde_json::to_value(&first.task).unwrap(),
+            "replayed result must return the row unchanged"
+        );
+
+        let foreign = task::submit_result(
+            &pool,
+            task::SubmitResult {
+                task_id: created.id,
+                vm_id: Uuid::new_v4(),
+                status: TaskStatus::Failed,
+                exit_code: None,
+                stdout: None,
+                stderr: None,
+                error: None,
+                output_cap_bytes: 1024,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(foreign.is_none(), "a task of another VM must be invisible");
     }
 }

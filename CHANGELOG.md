@@ -7,6 +7,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Security
+- **Replayed task results can no longer flood webhooks.** A worker retrying a
+  result for an already finished task was answered 204 but still triggered the
+  failure webhook and dashboard update every time. Notifications and dashboard
+  hints now fire only when the task state actually changes, while replays still
+  answer 204 so the worker can retry safely.
 - **Discord notifications can no longer be hijacked by a VM or worker field.**
   VM names, IPs, action names and task errors were dropped into Discord
   markdown verbatim, so a VM named `@everyone [x](http://e)` could mention the
