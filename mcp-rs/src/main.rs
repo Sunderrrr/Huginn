@@ -166,9 +166,18 @@ async fn mcp_post(
         header_value(&headers, "x-forwarded-for"),
         peer_ip.as_deref(),
     );
-    // The limiter is keyed by the *peer* (unforgeable), not by the forwarded
-    // IP, so a forged header cannot buy extra attempts.
-    let limit_key = peer_ip.as_deref().or(ip.as_deref()).unwrap_or("unknown");
+    // The limiter is keyed by the resolved client IP only when the headers
+    // come from an explicitly trusted proxy (trust_proxy on, non-empty proxy
+    // list, peer inside it); otherwise by the direct peer, so an untrusted
+    // caller cannot buy extra attempts by forging a forwarded IP.
+    let limit_key = auth::limiter_key(
+        state.trust_proxy,
+        &state.trusted_proxies,
+        header_value(&headers, "x-real-ip"),
+        header_value(&headers, "x-forwarded-for"),
+        peer_ip.as_deref(),
+    );
+    let limit_key = limit_key.as_deref().unwrap_or("unknown");
     if state.auth_limiter.blocked(limit_key).await {
         return Response::builder()
             .status(StatusCode::TOO_MANY_REQUESTS)
@@ -256,6 +265,12 @@ mod e2e_tests {
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
             .unwrap()
+    }
+
+    fn with_peer(mut req: Request<Body>, peer: &str) -> Request<Body> {
+        let addr: SocketAddr = format!("{peer}:12345").parse().unwrap();
+        req.extensions_mut().insert(ConnectInfo(addr));
+        req
     }
 
     #[tokio::test]
@@ -409,6 +424,86 @@ mod e2e_tests {
         let mut req = rpc(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
         req.headers_mut()
             .insert("authorization", "Bearer bad-token".parse().unwrap());
+        let resp = router(state).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn trusted_proxy_limiter_isolates_clients_by_forwarded_ip() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/mcp/whoami"))
+            .respond_with(wiremock::ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        let mut state = state_with_hub(server.uri());
+        {
+            let state = Arc::get_mut(&mut state).unwrap();
+            state.trusted_proxies = vec![config::parse_network("172.16.0.0/12").unwrap()];
+        }
+
+        for _ in 0..AUTH_FAILURES_PER_MINUTE {
+            let mut req = rpc(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
+            req.headers_mut()
+                .insert("authorization", "Bearer bad-token".parse().unwrap());
+            req.headers_mut()
+                .insert("x-real-ip", "203.0.113.1".parse().unwrap());
+            let req = with_peer(req, "172.18.0.5");
+            let resp = router(state.clone()).oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        let mut req = rpc(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
+        req.headers_mut()
+            .insert("authorization", "Bearer bad-token".parse().unwrap());
+        req.headers_mut()
+            .insert("x-real-ip", "203.0.113.1".parse().unwrap());
+        let req = with_peer(req, "172.18.0.5");
+        let resp = router(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Another client behind the same trusted proxy still gets a 401.
+        let mut req = rpc(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
+        req.headers_mut()
+            .insert("authorization", "Bearer bad-token".parse().unwrap());
+        req.headers_mut()
+            .insert("x-real-ip", "203.0.113.2".parse().unwrap());
+        let req = with_peer(req, "172.18.0.5");
+        let resp = router(state).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn empty_trusted_proxy_list_cannot_be_bypassed_with_x_forwarded_for() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/mcp/whoami"))
+            .respond_with(wiremock::ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        let mut state = state_with_hub(server.uri());
+        Arc::get_mut(&mut state).unwrap().auth_limiter = Arc::new(AuthLimiter::new(2));
+
+        for i in 0..2 {
+            let mut req = rpc(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
+            req.headers_mut()
+                .insert("authorization", "Bearer bad-token".parse().unwrap());
+            req.headers_mut().insert(
+                "x-forwarded-for",
+                format!("203.0.113.{}", i + 1).parse().unwrap(),
+            );
+            let req = with_peer(req, "172.18.0.5");
+            let resp = router(state.clone()).oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        // A fresh X-Forwarded-For value does not reset the limiter key.
+        let mut req = rpc(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
+        req.headers_mut()
+            .insert("authorization", "Bearer bad-token".parse().unwrap());
+        req.headers_mut()
+            .insert("x-forwarded-for", "203.0.113.99".parse().unwrap());
+        let req = with_peer(req, "172.18.0.5");
         let resp = router(state).oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
     }
