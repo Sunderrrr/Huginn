@@ -84,8 +84,8 @@ migrations on start).
 ## Backup encryption
 
 Database backups are encrypted with [age](https://age-encryption.org) before
-they are uploaded to S3. Create a key pair **on your own machine** — never on
-the hub host — and keep the private key off the hub:
+they are uploaded to S3. Create a key pair **on your own machine**, never on
+the hub host, and keep the private key off the hub:
 
 ```bash
 age-keygen -o huginn-backup.key
