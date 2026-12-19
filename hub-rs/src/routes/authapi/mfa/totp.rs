@@ -16,10 +16,10 @@ use crate::models::user::User;
 
 use super::backup_codes::store_backup_codes;
 use super::{
-    backup_code_hash, client_ip, db_err, decrypt_totp_secret, encrypt_totp_secret, enrolling_actor,
-    generate_backup_codes, map_json_rejection, mfa_throttle, now_unix, peer_addr, present,
-    record_audit, set_pending_totp_secret, token_response, validate_len, validate_optional_len,
-    AuthState,
+    backup_code_hash, claim_totp_code, client_ip, db_err, decrypt_totp_secret, encrypt_totp_secret,
+    enrolling_actor, generate_backup_codes, map_json_rejection, mfa_throttle, now_unix, peer_addr,
+    present, record_audit, set_pending_totp_secret, token_response, validate_len,
+    validate_optional_len, AuthState, TotpCodeClaim,
 };
 
 /// `TotpEnrollBeginResponse`.
@@ -122,12 +122,13 @@ pub(super) async fn totp_enroll_finish(
     };
     let secret = decrypt_totp_secret(&state, &secret_enc)
         .map_err(|_| ApiError::internal("cannot decrypt TOTP secret"))?;
-    if !crate::security::verify_totp_code(
-        &secret,
-        &body.code,
-        now_unix(),
-        crate::security::TOTP_VALID_WINDOW,
-    ) {
+    let Some(step) = crate::security::matched_step(&secret, &body.code, now_unix()) else {
+        return Err(ApiError::bad_request("invalid code"));
+    };
+    if !crate::models::user::claim_totp_step(&state.pool, user.id, step as i64)
+        .await
+        .map_err(db_err)?
+    {
         return Err(ApiError::bad_request("invalid code"));
     }
     crate::models::user::set_mfa(&state.pool, user.id, &secret_enc, Utc::now())
@@ -178,15 +179,10 @@ pub(super) async fn totp_disable(
     // unused backup code. A password alone is deliberately NOT sufficient: that
     // would let a stolen session + known password strip the second factor.
     let reauthed = if let Some(code) = present(&body.code) {
-        match decrypt_totp_secret(&state, user.totp_secret_enc.as_deref().unwrap_or("")) {
-            Ok(secret) => crate::security::verify_totp_code(
-                &secret,
-                code,
-                now_unix(),
-                crate::security::TOTP_VALID_WINDOW,
-            ),
-            Err(_) => false,
-        }
+        matches!(
+            claim_totp_code(&state, &user, code).await?,
+            TotpCodeClaim::Accepted
+        )
     } else if let Some(code) = present(&body.backup_code) {
         let hash = backup_code_hash(&state, code);
         crate::models::webauthn::consume_backup_code(&state.pool, user.id, &hash)

@@ -579,6 +579,238 @@ async fn webauthn_rejects_an_ip_rp_id() {
     );
 }
 
+async fn make_totp_user(state: &AuthState, username: &str) -> (Uuid, String) {
+    let user_id = make_user(state, username).await;
+    let secret = crate::security::generate_totp_secret();
+    let secret_enc = encrypt_totp_secret(state, &secret).unwrap();
+    crate::models::user::set_mfa(&state.pool, user_id, &secret_enc, chrono::Utc::now())
+        .await
+        .unwrap();
+    (user_id, secret)
+}
+
+fn totp_tokens(state: &AuthState, user_id: Uuid) -> (String, String) {
+    let access = state
+        .security
+        .jwt()
+        .create_access_token(&user_id.to_string(), "readonly", 5, 0)
+        .unwrap();
+    let challenge = state
+        .security
+        .jwt()
+        .create_mfa_challenge_token(&user_id.to_string(), super::MFA_SCOPE, 5, 0)
+        .unwrap();
+    (access, challenge)
+}
+
+#[tokio::test]
+async fn totp_code_used_at_verify_cannot_replay_for_regenerate_or_disable() {
+    let Some((state, _guard)) = fresh_state(Config::default()).await else {
+        return;
+    };
+    let (user_id, secret) = make_totp_user(&state, "totp-replay-verify").await;
+    let (access, challenge) = totp_tokens(&state, user_id);
+    let code = crate::security::totp_code_at(&secret, now_unix()).unwrap();
+
+    let (status, body) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/verify",
+            json!({"code": code}),
+            Some(&challenge),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/totp/backup-codes/regenerate",
+            json!({"code": code}),
+            Some(&access),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body, json!({"detail": "invalid code"}));
+
+    let (status, body) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/totp/disable",
+            json!({"code": code}),
+            Some(&access),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body, json!({"detail": "valid second factor required"}));
+
+    let user = crate::models::user::get_by_id(&state.pool, user_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(user.totp_enabled, "TOTP must stay enabled");
+}
+
+#[tokio::test]
+async fn totp_code_used_for_regenerate_cannot_replay() {
+    let Some((state, _guard)) = fresh_state(Config::default()).await else {
+        return;
+    };
+    let (user_id, secret) = make_totp_user(&state, "totp-replay-regenerate").await;
+    let (access, _challenge) = totp_tokens(&state, user_id);
+    // Use the next step so the code is fresh for the current test window.
+    let code = crate::security::totp_code_at(&secret, now_unix() + 30).unwrap();
+
+    let (status, body) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/totp/backup-codes/regenerate",
+            json!({"code": code}),
+            Some(&access),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["backup_codes"]
+        .as_array()
+        .is_some_and(|c| !c.is_empty()));
+
+    let (status, body) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/totp/backup-codes/regenerate",
+            json!({"code": code}),
+            Some(&access),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body, json!({"detail": "invalid code"}));
+
+    let (status, body) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/totp/disable",
+            json!({"code": code}),
+            Some(&access),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body, json!({"detail": "valid second factor required"}));
+
+    let user = crate::models::user::get_by_id(&state.pool, user_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(user.totp_enabled, "TOTP must stay enabled");
+}
+
+#[tokio::test]
+async fn next_step_totp_code_and_backup_code_still_work_for_reauth() {
+    let Some((state, _guard)) = fresh_state(Config::default()).await else {
+        return;
+    };
+    let (user_id, secret) = make_totp_user(&state, "totp-replay-next").await;
+    let (access, _challenge) = totp_tokens(&state, user_id);
+    let next_code = crate::security::totp_code_at(&secret, now_unix() + 30).unwrap();
+
+    let (status, body) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/totp/backup-codes/regenerate",
+            json!({"code": next_code}),
+            Some(&access),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let backup_code = "12345-67890";
+    let hash = backup_code_hash(&state, backup_code);
+    crate::models::webauthn::replace_backup_codes(&state.pool, user_id, &[hash])
+        .await
+        .unwrap();
+    let (status, body) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/totp/disable",
+            json!({"backup_code": backup_code}),
+            Some(&access),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    let user = crate::models::user::get_by_id(&state.pool, user_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!user.totp_enabled, "backup code must still disable TOTP");
+}
+
+#[tokio::test]
+async fn enrollment_code_is_consumed_on_activation() {
+    let Some((state, _guard)) = fresh_state(Config::default()).await else {
+        return;
+    };
+    let user_id = make_user(&state, "totp-enroll-replay").await;
+    let (access, _challenge) = totp_tokens(&state, user_id);
+
+    let (status, begin) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/totp/enroll/begin",
+            json!({}),
+            Some(&access),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{begin}");
+    let secret = begin["secret"].as_str().unwrap();
+    let code = crate::security::totp_code_at(secret, now_unix()).unwrap();
+
+    let (status, body) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/totp/enroll/finish",
+            json!({"code": code}),
+            Some(&access),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["backup_codes"]
+        .as_array()
+        .is_some_and(|c| !c.is_empty()));
+
+    let (status, body) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/totp/backup-codes/regenerate",
+            json!({"code": code}),
+            Some(&access),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body, json!({"detail": "invalid code"}));
+}
+
 #[tokio::test]
 async fn webauthn_settings_row_overrides_the_env_config() {
     let Some((state, _guard)) = fresh_state(Config::default()).await else {

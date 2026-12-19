@@ -15,8 +15,8 @@ use crate::models::user::User;
 
 use super::totp::TotpEnrollFinishRequest;
 use super::{
-    client_ip, db_err, decrypt_totp_secret, enrolling_actor, generate_backup_codes,
-    map_json_rejection, mfa_throttle, now_unix, peer_addr, record_audit, AuthState,
+    claim_totp_code, client_ip, db_err, enrolling_actor, generate_backup_codes, map_json_rejection,
+    mfa_throttle, peer_addr, record_audit, AuthState, TotpCodeClaim,
 };
 
 /// `BackupCodesResponse`.
@@ -46,15 +46,12 @@ pub(super) async fn regenerate_backup_codes(
     if !user.totp_enabled || user.totp_secret_enc.is_none() {
         return Err(ApiError::bad_request("TOTP not enabled"));
     }
-    let secret = decrypt_totp_secret(&state, user.totp_secret_enc.as_deref().unwrap_or(""))
-        .map_err(|_| ApiError::internal("cannot decrypt TOTP secret"))?;
-    if !crate::security::verify_totp_code(
-        &secret,
-        &body.code,
-        now_unix(),
-        crate::security::TOTP_VALID_WINDOW,
-    ) {
-        return Err(ApiError::unauthorized("invalid code"));
+    match claim_totp_code(&state, &user, &body.code).await? {
+        TotpCodeClaim::Accepted => {}
+        TotpCodeClaim::Rejected => return Err(ApiError::unauthorized("invalid code")),
+        TotpCodeClaim::Undecryptable => {
+            return Err(ApiError::internal("cannot decrypt TOTP secret"))
+        }
     }
     let codes = generate_backup_codes();
     store_backup_codes(&state, &user, &codes).await?;

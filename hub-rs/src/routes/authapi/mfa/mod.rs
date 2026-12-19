@@ -94,6 +94,37 @@ fn now_unix() -> u64 {
     Utc::now().timestamp().max(0) as u64
 }
 
+/// Outcome of checking a TOTP code and claiming its time step.
+pub(super) enum TotpCodeClaim {
+    Accepted,
+    Rejected,
+    Undecryptable,
+}
+
+/// Verify a TOTP code and atomically claim its time step so the code cannot
+/// be replayed by another second-factor endpoint.
+pub(super) async fn claim_totp_code(
+    state: &AuthState,
+    user: &crate::models::user::User,
+    code: &str,
+) -> Result<TotpCodeClaim, ApiError> {
+    let Ok(secret) = decrypt_totp_secret(state, user.totp_secret_enc.as_deref().unwrap_or(""))
+    else {
+        return Ok(TotpCodeClaim::Undecryptable);
+    };
+    let Some(step) = crate::security::matched_step(&secret, code, now_unix()) else {
+        return Ok(TotpCodeClaim::Rejected);
+    };
+    let claimed = crate::models::user::claim_totp_step(&state.pool, user.id, step as i64)
+        .await
+        .map_err(db_err)?;
+    Ok(if claimed {
+        TotpCodeClaim::Accepted
+    } else {
+        TotpCodeClaim::Rejected
+    })
+}
+
 /// The shared throttle of every code-checking second-factor endpoint
 /// (`mfa._verify_limiter`): one window per client IP *and* one per user —
 /// 429 when either is spent. Applied to /verify (as before) and, since M-2,
@@ -173,15 +204,17 @@ async fn verify_mfa(
     let mut ok = false;
     let mut method: Option<&str> = None;
     if let Some(code) = present(&body.code) {
-        let secret = decrypt_totp_secret(&state, user.totp_secret_enc.as_deref().unwrap_or(""))
-            .map_err(|_| ApiError::unauthorized("invalid code"))?;
-        let step = crate::security::matched_step(&secret, code, now_unix());
-        // Atomically claim the step → rejects replay even under concurrency.
-        if let Some(step) = step {
-            ok = crate::models::user::claim_totp_step(&state.pool, user.id, step as i64)
-                .await
-                .map_err(db_err)?;
-            method = Some("totp");
+        match claim_totp_code(&state, &user, code).await? {
+            TotpCodeClaim::Accepted => {
+                ok = true;
+                method = Some("totp");
+            }
+            TotpCodeClaim::Rejected => {
+                method = Some("totp");
+            }
+            TotpCodeClaim::Undecryptable => {
+                return Err(ApiError::unauthorized("invalid code"));
+            }
         }
     } else if let Some(code) = present(&body.backup_code) {
         let hash = backup_code_hash(&state, code);
