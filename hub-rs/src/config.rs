@@ -58,7 +58,8 @@ pub struct Config {
     pub bootstrap_admin_username: String,
     pub bootstrap_admin_password: Option<String>,
 
-    // OIDC / Authentik
+    // OIDC / Authentik. These environment values only seed the admin-managed
+    // settings row on first boot; afterwards OIDC is configured in the web app.
     pub oidc_enabled: bool,
     pub oidc_provider_name: String,
     pub oidc_issuer: String,
