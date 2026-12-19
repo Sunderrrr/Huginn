@@ -55,17 +55,17 @@ response under the 100 s limit a CDN in front of the MCP imposes.
 
 `bulk_action` is the exception: it submits one named action to 1-100 VMs (ids
 or names, no duplicates) and returns the hub's per-VM results as-is without
-waiting; follow each returned `task_id` with `wait_for_task`. It only accepts
+waiting. Follow each returned `task_id` with `wait_for_task`. It only accepts
 named actions and rejects free-form commands and `tag_ids`. A 429 from the hub
 is returned to the agent as a tool error (`isError: true`) with a short message
-and `retry_after_seconds` (from `Retry-After`, 1-3600, default 60); the MCP
+and `retry_after_seconds` (from `Retry-After`, 1-3600, default 60). The MCP
 server does not retry on its own.
 
 ## Transports
 
 | Transport | Env | Notes |
 |---|---|---|
-| `stdio` (default) | `HUGINN_MCP_TRANSPORT=stdio` | Agent spawns the process. `HUGINN_MCP_USER_TOKEN` is mandatory and is forwarded as `X-MCP-On-Behalf-Of`; calls act as that user (role capped at operator) with per-user audit attribution. |
+| `stdio` (default) | `HUGINN_MCP_TRANSPORT=stdio` | Agent spawns the process. `HUGINN_MCP_USER_TOKEN` is mandatory and is forwarded as `X-MCP-On-Behalf-Of`. Calls act as that user (role capped at operator) with per-user audit attribution. |
 | `streamable-http` | `HUGINN_MCP_TRANSPORT=streamable-http` | Remote. Each agent authenticates with a per-user MCP token → real role + per-user audit attribution. `HUGINN_MCP_USER_TOKEN` is ignored in this mode. |
 
 Config env vars: `HUGINN_MCP_HUB_URL`, `HUGINN_MCP_SERVICE_TOKEN`,
@@ -77,8 +77,8 @@ rendered by `Debug`.
 ## Entry points
 
 - `main.rs` — picks the transport, builds the hub client, and serves.
-- `tools.rs::call_tool` — dispatches a tool call by name; `tool_definitions()`
-  returns the MCP tool schema.
+- `tools.rs::call_tool` — dispatches a tool call by name.
+  `tool_definitions()` returns the MCP tool schema.
 - `auth.rs` — validates the bearer token (and optional per-token IP allow-list)
   before any hub call.
 
