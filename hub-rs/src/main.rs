@@ -37,40 +37,34 @@ use services::task_events::TaskEvents;
 /// Safe host/database label for the CLI: never echoes credentials or the full
 /// URL, even when the URL is malformed.
 fn format_database_target(url: &str) -> String {
-    let unknown = || "host=? db=?".to_owned();
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return unknown();
-    };
-    let scheme_base = scheme.split('+').next().unwrap_or("");
-    if !scheme_base.eq_ignore_ascii_case("postgres")
-        && !scheme_base.eq_ignore_ascii_case("postgresql")
-    {
-        return unknown();
-    }
-    // Strip userinfo before splitting the path so an unescaped `/` inside an
-    // invalid password can never be treated as the database name.
-    let rest = rest.rsplit_once('@').map(|(_, tail)| tail).unwrap_or(rest);
-    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
-    let (authority, db) = rest.split_once('/').unwrap_or((rest, ""));
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
-        bracketed.split(']').next().unwrap_or("")
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    let db = db.split('/').next().unwrap_or("");
-
-    let safe_part = |value: &str, extra: &str| -> String {
-        if value.is_empty()
-            || !value
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "._-%".contains(c) || extra.contains(c))
-        {
-            "?".to_owned()
-        } else {
+    fn safe_part(value: &str, allow_slash: bool) -> String {
+        let valid = value.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '.' | '_' | '-' | ':')
+                || (allow_slash && c == '/')
+        });
+        if valid {
             value.to_owned()
+        } else {
+            "?".to_owned()
         }
+    }
+
+    let Ok(opts) = url.parse::<sqlx::postgres::PgConnectOptions>() else {
+        return "host=? db=?".to_owned();
     };
-    format!("host={} db={}", safe_part(host, ":"), safe_part(db, ""))
+    let host = match opts.get_socket() {
+        Some(socket) => safe_part(&socket.to_string_lossy(), true),
+        None => safe_part(opts.get_host(), false),
+    };
+    let db = match opts.get_database() {
+        Some(db) if !db.is_empty() => safe_part(db, false),
+        _ => match opts.get_username() {
+            "" => "default".to_owned(),
+            username => safe_part(username, false),
+        },
+    };
+    format!("host={host} db={db}")
 }
 
 /// `audit check-anchors <file>`: read-only verification against PostgreSQL.
@@ -90,7 +84,13 @@ async fn run_check_anchors(file: &str) -> i32 {
     if parsed.malformed > 0 {
         println!("malformed anchors: {}", parsed.malformed);
     }
-    let env: std::collections::HashMap<String, String> = std::env::vars().collect();
+    let env = match config::read_huginn_env(std::env::vars_os()) {
+        Ok(env) => env,
+        Err(e) => {
+            eprintln!("huginn-hub: {e}");
+            return 2;
+        }
+    };
     let url = config::resolve_database_url(&env);
     eprintln!(
         "huginn-hub: checking database {}",
@@ -735,6 +735,93 @@ mod tests {
                 "must not print the full URL: {url} -> {shown}"
             );
         }
+    }
+
+    #[test]
+    fn database_target_display_uses_sqlx_url_parsing() {
+        assert_eq!(
+            format_database_target("postgresql://db/huginn?password=pa@ss"),
+            "host=db db=huginn"
+        );
+        assert_eq!(
+            format_database_target(
+                "postgresql://db/huginn?user=ops@corp.example.com&password=pa@ss"
+            ),
+            "host=db db=huginn"
+        );
+        assert_eq!(
+            format_database_target("postgresql://huginn:p%40ss@db/huginn"),
+            "host=db db=huginn"
+        );
+        assert_eq!(
+            format_database_target("postgresql://huginn:pa/ss@db/huginn"),
+            "host=? db=?"
+        );
+        assert_eq!(
+            format_database_target("postgresql://huginn:pa@ss@db:notaport/huginn"),
+            "host=? db=?"
+        );
+        assert_eq!(
+            format_database_target("not a url with pa@ss"),
+            "host=? db=?"
+        );
+
+        for url in [
+            "postgresql://db/huginn?password=pa@ss",
+            "postgresql://db/huginn?user=ops@corp.example.com&password=pa@ss",
+            "postgresql://huginn:p%40ss@db/huginn",
+            "postgresql://huginn:pa/ss@db/huginn",
+            "postgresql://huginn:pa@ss@db:notaport/huginn",
+            "not a url with pa@ss",
+        ] {
+            let shown = format_database_target(url);
+            for secret in ["pa@ss", "pa", "ss", "p%40ss", "p@ss"] {
+                assert!(
+                    !shown.contains(secret),
+                    "password fragment {secret:?} leaked: {url} -> {shown}"
+                );
+            }
+            assert!(
+                !shown.contains("://"),
+                "must not print the full URL: {url} -> {shown}"
+            );
+        }
+
+        assert_eq!(
+            format_database_target("postgresql://huginn:s3cret@ignored/db?host=real.db"),
+            "host=real.db db=db"
+        );
+        assert_eq!(
+            format_database_target("postgresql://huginn:s3cret@ignored/huginn?dbname=otherdb"),
+            "host=ignored db=otherdb"
+        );
+        assert_eq!(
+            format_database_target(
+                "postgresql://huginn:s3cret@ignored/huginn?host=/var/run/postgresql"
+            ),
+            "host=/var/run/postgresql db=huginn"
+        );
+        assert_eq!(
+            format_database_target("postgresql://huginn:s3cret@db"),
+            "host=db db=huginn"
+        );
+    }
+
+    #[test]
+    fn database_target_display_sanitizes_unexpected_characters() {
+        let shown = format_database_target("postgresql://huginn:123/ss@db/huginn");
+        assert_eq!(shown, "host=huginn db=?");
+        assert!(!shown.contains("ss"), "{shown}");
+        assert!(!shown.contains("123"), "{shown}");
+
+        assert_eq!(
+            format_database_target("postgresql://db?user=ops@corp.example.com"),
+            "host=db db=?"
+        );
+        assert_eq!(
+            format_database_target("postgresql://huginn:s3cret@db/hug%0Ainn"),
+            "host=db db=?"
+        );
     }
 
     fn vm_with(mode: ExecMode) -> models::vm::VM {

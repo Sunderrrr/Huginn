@@ -148,6 +148,26 @@ pub fn resolve_database_url(env: &HashMap<String, String>) -> String {
         .unwrap_or_else(|| Config::default().database_url)
 }
 
+pub fn read_huginn_env<I>(vars: I) -> Result<HashMap<String, String>, String>
+where
+    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+{
+    let mut env = HashMap::new();
+    for (key, value) in vars {
+        let Some(name) = key.to_str() else {
+            continue;
+        };
+        if !name.starts_with("HUGINN_") {
+            continue;
+        }
+        let Some(value) = value.to_str() else {
+            return Err(format!("{name} must be valid UTF-8"));
+        };
+        env.insert(name.to_owned(), value.to_owned());
+    }
+    Ok(env)
+}
+
 #[allow(dead_code)] // API surface: consumed by the router assembly/CORS layer
 /// Extract the password from a PostgreSQL connection URL
 /// (`postgresql://user:pass@host/db`), if any.
@@ -169,9 +189,7 @@ impl Config {
     /// strictly enough for deployment env files.
     pub fn from_env() -> Result<Self, String> {
         let mut c = Config::default();
-        let envs: HashMap<String, String> = std::env::vars()
-            .filter(|(k, _)| k.starts_with("HUGINN_"))
-            .collect();
+        let envs = read_huginn_env(std::env::vars_os())?;
         let get = |name: &str| envs.get(name).cloned();
 
         if let Some(v) = get("HUGINN_ENV") {
@@ -417,6 +435,74 @@ mod tests {
         assert!(!Config::is_placeholder_secret(
             "b09d3355e656680956f1ce0eb145eccb280b50e1a55d7b40c5a4f4d841314324"
         ));
+    }
+
+    #[cfg(unix)]
+    fn os_bytes(bytes: &[u8]) -> std::ffi::OsString {
+        use std::os::unix::ffi::OsStringExt;
+        std::ffi::OsString::from_vec(bytes.to_vec())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_huginn_env_ignores_non_utf8_names() {
+        let env = read_huginn_env([
+            (os_bytes(b"HUGINN_\xff"), std::ffi::OsString::from("value")),
+            (os_bytes(b"OTHER_\xff"), os_bytes(b"\xff\xfe")),
+            (
+                std::ffi::OsString::from("HUGINN_ENV"),
+                std::ffi::OsString::from("prod"),
+            ),
+        ])
+        .expect("non-UTF8 names are ignored");
+        assert_eq!(env.len(), 1);
+        assert_eq!(env.get("HUGINN_ENV").map(String::as_str), Some("prod"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_huginn_env_ignores_non_utf8_values_of_other_vars() {
+        let env = read_huginn_env([
+            (std::ffi::OsString::from("OTHER_VAR"), os_bytes(b"\xff\xfe")),
+            (
+                std::ffi::OsString::from("HUGINN_ENV"),
+                std::ffi::OsString::from("prod"),
+            ),
+        ])
+        .expect("non-HUGINN_ values are ignored");
+        assert_eq!(env.len(), 1);
+        assert_eq!(env.get("HUGINN_ENV").map(String::as_str), Some("prod"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_huginn_env_rejects_non_utf8_values_of_huginn_vars() {
+        let result = read_huginn_env([(
+            std::ffi::OsString::from("HUGINN_JWT_SECRET"),
+            os_bytes(b"super-secret\xff"),
+        )]);
+        let err = match result {
+            Ok(_) => String::from("<no error>"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("HUGINN_JWT_SECRET"),
+            "error must name the variable, got: {err}"
+        );
+        assert!(
+            !err.contains("super-secret"),
+            "error must not leak the value: {err}"
+        );
+    }
+
+    #[test]
+    fn default_database_url_parses_with_sqlx() {
+        let url = Config::default().database_url;
+        let opts = url
+            .parse::<sqlx::postgres::PgConnectOptions>()
+            .expect("default database_url must parse with sqlx");
+        assert_eq!(opts.get_host(), "localhost");
+        assert_eq!(opts.get_database(), Some("huginn"));
     }
 
     #[test]
