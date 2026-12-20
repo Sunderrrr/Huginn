@@ -29,6 +29,8 @@
 #   BINARY_BASE_URL  (optional) where to fetch the binary + checksums.txt
 #                    (default: $HUB_URL/dist; set to a GitHub releases URL to use
 #                    published releases instead)
+#   ALLOW_INSECURE_BINARY_URL  (optional) set to 1 to allow an http://
+#                    BINARY_BASE_URL when HUB_URL is https://
 #   BIN_DIR          (optional) install directory (default /usr/local/bin)
 #   STATE_DIR        (optional) worker state directory (default /etc/huginn)
 #   MAX_EXEC_MODE    (optional) local ceiling on the hub exec mode:
@@ -69,6 +71,19 @@ main() {
     *) err "invalid INSECURE_TRUST_ON_FIRST_USE='${INSECURE_TRUST_ON_FIRST_USE}' (expected 1)" ;;
   esac
   HUB_URL="${HUB_URL%/}"
+
+  if [ -n "${BINARY_BASE_URL:-}" ]; then
+    case "${HUB_URL,,}" in
+      https://*)
+        case "${BINARY_BASE_URL,,}" in
+          http://*)
+            [ "${ALLOW_INSECURE_BINARY_URL:-}" = "1" ] \
+              || err "BINARY_BASE_URL uses http:// while HUB_URL is https://; use an https BINARY_BASE_URL or set ALLOW_INSECURE_BINARY_URL=1 to allow plaintext binary downloads"
+            ;;
+        esac
+        ;;
+    esac
+  fi
 
   require_cmd curl
   require_cmd sha256sum
@@ -189,6 +204,21 @@ url_host() {
   printf '%s\n' "${host,,}"
 }
 
+# Runs curl with protocol restrictions matching the requested URL scheme:
+# HTTPS only for an https URL, HTTP and HTTPS for an explicitly requested
+# plaintext hub or binary base.
+url_curl() {
+  local url="$1"
+  shift
+  local -a proto=()
+  case "${url,,}" in
+    https://*) proto=(--proto '=https' --proto-redir '=https') ;;
+    http://*) proto=(--proto '=http,https') ;;
+    *) err "unsupported URL scheme in '${url}' (expected http:// or https://)" ;;
+  esac
+  curl "${proto[@]}" "$@" "$url"
+}
+
 # Downloads from the hub host validate against the fetched CA only when one was
 # fetched; other hosts (BINARY_BASE_URL) keep normal system validation.
 hub_curl() {
@@ -198,9 +228,9 @@ hub_curl() {
   host="$(url_host "$url")"
   hub_host="$(url_host "$HUB_URL")"
   if [ -n "${HUB_CA_CURL_PATH:-}" ] && [ -n "$host" ] && [ -n "$hub_host" ] && [ "$host" = "$hub_host" ]; then
-    curl --cacert "$HUB_CA_CURL_PATH" "$@" "$url"
+    url_curl "$url" --cacert "$HUB_CA_CURL_PATH" "$@"
   else
-    curl "$@" "$url"
+    url_curl "$url" "$@"
   fi
 }
 
@@ -232,7 +262,7 @@ ensure_hub_trust() {
   esac
 
   local health_rc=0
-  curl -fsS "${HUB_URL}/healthz" >/dev/null 2>&1 || health_rc=$?
+  url_curl "${HUB_URL}/healthz" -fsS >/dev/null 2>&1 || health_rc=$?
   if [ "$health_rc" -eq 0 ]; then
     local legacy_ca=""
     if legacy_ca="$(find_legacy_hub_ca_store_file)"; then
@@ -265,7 +295,7 @@ then re-run with CA_SHA256=<fingerprint> (or set INSECURE_TRUST_ON_FIRST_USE=1 t
   local tmp
   tmp="$(mktemp "${STATE_DIR}/.hub-ca.crt.XXXXXX")"
   local ca_url="${HUB_URL}/caddy-root.crt"
-  if ! curl -fsSLk "$ca_url" -o "$tmp"; then
+  if ! url_curl "$ca_url" -fsSLk -o "$tmp"; then
     rm -f "$tmp"
     err "could not fetch the hub CA from ${ca_url}"
   fi
@@ -315,7 +345,7 @@ then re-run with CA_SHA256=<fingerprint> (or set INSECURE_TRUST_ON_FIRST_USE=1 t
   fi
   rm -f "$der"
 
-  if ! curl -fsS --cacert "$tmp" "${HUB_URL}/healthz" >/dev/null; then
+  if ! url_curl "${HUB_URL}/healthz" -fsS --cacert "$tmp" >/dev/null; then
     rm -f "$tmp"
     err "the hub is still not trusted with its CA (check that the certificate matches ${HUB_URL})"
   fi

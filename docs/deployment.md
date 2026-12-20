@@ -168,6 +168,34 @@ A broken chain gives `"intact":false` with a `reason` and the id of the row. A
 person who can write to the database can still rewrite the whole chain. See
 [audit anchors](security.md#audit-anchors) to detect this.
 
+## Keeping the enrollment token out of shell history
+
+The install command copied from the dashboard places the enrollment token on
+the command line, so the shell history keeps a copy of it. Read the token
+without echoing it and pass it through a variable instead.
+
+On Linux, read the token silently and export it:
+
+```bash
+read -rs TOKEN
+export TOKEN
+```
+
+Remove the inline `TOKEN=<token>` assignment from the dashboard command before
+running it. The installer reads the exported `TOKEN`.
+
+On Windows, read the token with `Read-Host -AsSecureString` and convert the
+secure string in memory for the `-Token` parameter:
+
+```powershell
+$secure = Read-Host -AsSecureString
+$TOKEN = [System.Net.NetworkCredential]::new("", $secure).Password
+```
+
+Pass `-Token $TOKEN` in place of the literal token. Setting the token in an
+environment variable, for example `$env:TOKEN`, and passing `-Token $env:TOKEN`
+also keeps the literal value out of the command history.
+
 ## Kubernetes
 
 Manifests live in `deploy/k8s/` (hub, MCP, dashboard, and an example ingress).
