@@ -37,6 +37,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the PowerShell MSI into a private folder that is always removed.
 - **Two installer and edge tests can fail again.** Their cleanup trap returned
   success after a failed check, so the CI could not see a regression.
+- **The dashboard build tools have no known vulnerability left.** Vite 8,
+  Vitest 5 and ESLint 10 replace versions with public advisories. They were
+  never part of the shipped dashboard. Building it now needs Node 24.
 - **The hub no longer re-queues an automatic worker update that the worker
   refuses or that keeps failing.** It skips automatic update tasks when the
   target version is older than the worker's reported version (semver order,

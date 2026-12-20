@@ -1,17 +1,13 @@
 # Dependabot configuration.
 #
-# The default (no file) behaviour groups *every* npm dependency of a
-# directory into one PR, which produced a PR bumping vite + vitest to their
-# next majors — a bump that cannot be installed: `@vitejs/plugin-react@4`
-# declares a peer range of `vite ^4 || ^5 || ^6 || ^7`, so `npm ci` fails with
-# a peer conflict and the CI rejects the PR. Those dev-tool majors are a
-# deliberate maintenance-window decision (see SECURITY_AUDIT.md §7), not an
-# oversight, so they are ignored here instead of producing a red PR every
-# week.
+# The dashboard's production and development npm dependencies are grouped
+# separately so a safe runtime bump is not held back by the dev toolchain and
+# the toolchain does not drag the runtime dependencies along.
 version: 2
 updates:
-  # The container base images are pinned by digest (a tag can be re-pointed
-  # silently, a digest cannot). Dependabot keeps those digests current.
+  # Dependabot keeps the container base images current. The Rust and deploy
+  # images are pinned by digest (a tag can be re-pointed silently, a digest
+  # cannot).
   - package-ecosystem: docker
     directory: /hub-rs
     schedule:
@@ -32,6 +28,25 @@ updates:
       - dependencies
   - package-ecosystem: docker
     directory: /deploy
+    schedule:
+      interval: weekly
+      day: monday
+      time: "05:00"
+      timezone: UTC
+    labels:
+      - dependencies
+  - package-ecosystem: docker
+    directory: /dashboard
+    schedule:
+      interval: weekly
+      day: monday
+      time: "05:00"
+      timezone: UTC
+    labels:
+      - dependencies
+
+  - package-ecosystem: github-actions
+    directory: /
     schedule:
       interval: weekly
       day: monday
@@ -62,17 +77,3 @@ updates:
         dependency-type: development
         patterns:
           - "*"
-    ignore:
-      # vite 8 requires @vitejs/plugin-react 5, which is not part of our
-      # toolchain yet; vitest follows vite's major. Both are dev-only (not in
-      # the production bundle) and are upgraded together in a maintenance
-      # window. Remove these two entries when the React plugin supports the
-      # new vite.
-      - dependency-name: vite
-        dependency-type: development
-        update-types:
-          - version-update:semver-major
-      - dependency-name: vitest
-        dependency-type: development
-        update-types:
-          - version-update:semver-major
