@@ -548,6 +548,8 @@ try {
     }
     Assert ([bool]$failure) "Set-WorkerHubCa must fail when the worker exits non-zero"
     Assert ($failure -like "*exit code 7*") "Set-WorkerHubCa must report the worker exit code (got: $failure)"
+    # The exit code 7 above is expected: do not leave it as the result of this script.
+    $global:LASTEXITCODE = 0
 
     # The existing-identity branch must record the CA only after a CA was
     # validated in this run (otherwise a public hub or an OS-trusted CA would
