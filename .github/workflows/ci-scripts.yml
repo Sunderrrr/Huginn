@@ -50,6 +50,9 @@ jobs:
       - name: Run install CA pin test
         run: |
           bash scripts/tests/install-ca-pin.test.sh
+      - name: Run uninstall test
+        run: |
+          bash scripts/tests/uninstall.test.sh
       - name: Run sign release test
         run: |
           bash scripts/tests/sign-release.test.sh

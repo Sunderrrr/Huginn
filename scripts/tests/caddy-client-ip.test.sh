@@ -50,8 +50,7 @@ CERT="$WORK_DIR/certs/huginn.crt"
 KEY="$WORK_DIR/certs/huginn.key"
 
 cleanup() {
-  local rc
-  rc=$?
+  local rc=$?
   trap - EXIT
   if [ "$rc" -ne 0 ]; then
     printf '\n--- logs: %s ---\n' "$CADDY_CTR" >&2

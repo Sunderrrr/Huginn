@@ -26,6 +26,17 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`deploy/build-artifacts.sh` refuses a version that is not `vX.Y.Z`** (with
   an optional pre-release suffix), and no longer lists old worker files in
   `checksums.txt`.
+- **`uninstall.sh` checks a directory before it deletes it.** It refuses an
+  empty or relative path, a system directory, a state directory without
+  `worker.json`, and an engine directory without the engine. It keeps a hub CA
+  file that is not a certificate. `uninstall.ps1` now warns when the CA stays
+  in the Windows store.
+- **`install.sh` stays on HTTPS once the hub uses HTTPS.** `curl` no longer
+  follows a redirect to plain HTTP, and an `http://` `BINARY_BASE_URL` is
+  refused unless `ALLOW_INSECURE_BINARY_URL=1` is set. `install.ps1` downloads
+  the PowerShell MSI into a private folder that is always removed.
+- **Two installer and edge tests can fail again.** Their cleanup trap returned
+  success after a failed check, so the CI could not see a regression.
 - **The hub no longer re-queues an automatic worker update that the worker
   refuses or that keeps failing.** It skips automatic update tasks when the
   target version is older than the worker's reported version (semver order,

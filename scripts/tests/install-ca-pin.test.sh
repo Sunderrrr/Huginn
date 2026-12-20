@@ -18,8 +18,7 @@ SERVER_PIDS=()
 SERVER_PORT=""
 
 cleanup() {
-  local rc
-  rc=$?
+  local rc=$?
   trap - EXIT
   if [ "${#SERVER_PIDS[@]}" -gt 0 ]; then
     for pid in "${SERVER_PIDS[@]}"; do
@@ -311,6 +310,33 @@ assert_file_lacks() {
   fi
 }
 
+assert_all_curl_lines_have() {
+  local name="$1"
+  local needle="$2"
+  local msg="$3"
+  local curl_log="$WORK_DIR/$name.curl.log"
+  if [ ! -s "$curl_log" ]; then
+    fail "$msg (no curl call was logged)"
+  fi
+  if grep -vF -- "$needle" "$curl_log" | grep -q .; then
+    fail "$msg (missing '$needle' in $curl_log: $(cat "$curl_log"))"
+  fi
+}
+
+assert_curl_lines_with_have() {
+  local name="$1"
+  local match="$2"
+  local needle="$3"
+  local msg="$4"
+  local curl_log="$WORK_DIR/$name.curl.log"
+  if ! grep -qF -- "$match" "$curl_log"; then
+    fail "$msg (no curl call matched '$match' in $curl_log)"
+  fi
+  if grep -F -- "$match" "$curl_log" | grep -vF -- "$needle" | grep -q .; then
+    fail "$msg (missing '$needle' in matching curl calls of $curl_log: $(cat "$curl_log"))"
+  fi
+}
+
 assert_store_untouched() {
   local name="$1"
   local msg="$2"
@@ -444,6 +470,8 @@ fi
 if grep -F "/dist/" "$WORK_DIR/$CASE.curl.log" | grep -vq -- "--cacert"; then
   fail "hub binary/checksum downloads must validate against --cacert"
 fi
+assert_all_curl_lines_have "$CASE" "--proto =https --proto-redir =https" \
+  "https hub downloads must restrict curl to https and https redirects"
 
 # --- case 6: explicit trust-on-first-use warns and still works --------------
 CASE="insecure-tofu"
@@ -529,6 +557,11 @@ if [ -e "$CASE_STATE/hub-ca.crt" ]; then
 fi
 assert_store_untouched "$CASE" "http hub"
 assert_file_lacks "$WORK_DIR/$CASE.curl.log" "/caddy-root.crt" "http hub must not fetch the CA"
+assert_all_curl_lines_have "$CASE" "--proto =http,https" \
+  "http hub downloads must restrict curl to http and https"
+if grep -F -- "--proto-redir =https" "$WORK_DIR/$CASE.curl.log" | grep -q .; then
+  fail "http hub downloads must not force https redirects"
+fi
 
 # --- case 12: CRLF CA PEM is accepted and rewritten canonically -------------
 CASE="crlf-ca"
@@ -589,14 +622,34 @@ CASE_BIN="$CASE_DIR/bin"
 CASE_STATE="$CASE_DIR/state"
 run_install "$CASE" "https://127.0.0.1:$GOOD_PORT" "$CASE_BIN" "$CASE_STATE" \
   "CA_SHA256=$CA_SHA256" \
-  "BINARY_BASE_URL=http://127.0.0.1:$HTTP_PORT/dist"
-assert_ok "$CASE" "downloads from another BINARY_BASE_URL server must install"
+  "BINARY_BASE_URL=http://127.0.0.1:$HTTP_PORT/dist" \
+  "ALLOW_INSECURE_BINARY_URL=1"
+assert_ok "$CASE" "downloads from another BINARY_BASE_URL server must install with an explicit opt-in"
 if ! grep -qF "127.0.0.1:$HTTP_PORT/dist/" "$WORK_DIR/$CASE.curl.log"; then
   fail "expected downloads from the other BINARY_BASE_URL server"
 fi
 if grep -F "127.0.0.1:$HTTP_PORT/dist/" "$WORK_DIR/$CASE.curl.log" | grep -q -- "--cacert"; then
   fail "downloads from another BINARY_BASE_URL server must not use --cacert"
 fi
+assert_curl_lines_with_have "$CASE" "127.0.0.1:$HTTP_PORT/dist/" "--proto =http,https" \
+  "plaintext binary downloads must restrict curl to http and https"
+
+# --- case 14b: plaintext BINARY_BASE_URL is refused for an https hub --------
+CASE="insecure-binary-url"
+CASE_DIR="$WORK_DIR/$CASE"
+CASE_BIN="$CASE_DIR/bin"
+CASE_STATE="$CASE_DIR/state"
+run_install "$CASE" "https://127.0.0.1:$GOOD_PORT" "$CASE_BIN" "$CASE_STATE" \
+  "CA_SHA256=$CA_SHA256" \
+  "BINARY_BASE_URL=http://127.0.0.1:$HTTP_PORT/dist"
+assert_failed "$CASE" "an http BINARY_BASE_URL under an https HUB_URL must fail without ALLOW_INSECURE_BINARY_URL=1"
+assert_file_has "$WORK_DIR/$CASE.err" "BINARY_BASE_URL" \
+  "the error must name BINARY_BASE_URL"
+assert_file_has "$WORK_DIR/$CASE.err" "ALLOW_INSECURE_BINARY_URL" \
+  "the error must name ALLOW_INSECURE_BINARY_URL"
+assert_no_install "$CASE" "$CASE_BIN" "$CASE_STATE" "insecure binary URL"
+assert_file_lacks "$WORK_DIR/$CASE.curl.log" "/dist/" \
+  "an insecure binary URL must be refused before downloading the worker"
 
 # --- case 15: BINARY_BASE_URL on the same host with another path uses --cacert
 CASE="same-host-other-path"

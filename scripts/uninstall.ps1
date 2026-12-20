@@ -121,6 +121,7 @@ if (-not (Test-Path $caFile)) {
     Log "no CA file at $caFile — the trust store is left untouched"
 }
 else {
+    $cert = $null
     try {
         # The CA file is PEM; the bytes are decoded here rather than left to
         # the certificate constructor, whose PEM support depends on the
@@ -144,7 +145,21 @@ else {
             }
             else {
                 $store.Remove($cert)
-                Log "hub CA (thumbprint $($cert.Thumbprint)) removed from the LocalMachine Root trust store"
+                $checkStore = New-Object System.Security.Cryptography.X509Certificates.X509Store("Root", "LocalMachine")
+                try {
+                    $checkStore.Open("ReadOnly")
+                    $remaining = @($checkStore.Certificates | Where-Object { $_.Thumbprint -eq $cert.Thumbprint })
+                }
+                finally {
+                    $checkStore.Close()
+                }
+                if ($remaining.Count -gt 0) {
+                    Warn "could not remove the hub CA (thumbprint $($cert.Thumbprint)) from the LocalMachine Root trust store"
+                    Warn "remove it by hand if needed: certmgr.msc -> Trusted Root Certification Authorities"
+                }
+                else {
+                    Log "hub CA (thumbprint $($cert.Thumbprint)) removed from the LocalMachine Root trust store"
+                }
             }
         }
         finally {
@@ -155,7 +170,8 @@ else {
         # A CA that cannot be identified is left in the store: removing the
         # wrong certificate would be worse. The operator is told how to find
         # it by hand.
-        Warn "could not remove the hub CA from the trust store: $($_.Exception.Message)"
+        $thumbprint = if ($null -ne $cert) { $cert.Thumbprint } else { "unknown" }
+        Warn "could not remove the hub CA (thumbprint $thumbprint) from the trust store: $($_.Exception.Message)"
         Warn "remove it by hand if needed: certmgr.msc -> Trusted Root Certification Authorities"
     }
 }

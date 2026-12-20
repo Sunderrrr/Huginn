@@ -317,14 +317,17 @@ function Ensure-PowerShell7 {
         Fail "the official PowerShell release does not contain the expected MSI asset '$assetName'"
     }
 
-    $msi = Join-Path $env:TEMP $assetName
-    if ($DownloadFile) {
-        $download = & $DownloadFile $asset.browser_download_url $msi $DownloadTimeoutSec
-    }
-    else {
-        $download = Save-Download -Uri $asset.browser_download_url -OutFile $msi -TimeoutSec $DownloadTimeoutSec
-    }
+    $msiDir = Join-Path $env:TEMP ("huginn-powershell-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $msiDir -Force | Out-Null
+    $msi = Join-Path $msiDir $assetName
+    $download = $null
     try {
+        if ($DownloadFile) {
+            $download = & $DownloadFile $asset.browser_download_url $msi $DownloadTimeoutSec
+        }
+        else {
+            $download = Save-Download -Uri $asset.browser_download_url -OutFile $msi -TimeoutSec $DownloadTimeoutSec
+        }
         if ($SignatureReader) {
             $signature = & $SignatureReader $download
         }
@@ -349,7 +352,10 @@ function Ensure-PowerShell7 {
         }
     }
     finally {
-        Remove-Item -LiteralPath $download -Force -ErrorAction SilentlyContinue
+        if ($download) {
+            Remove-Item -LiteralPath $download -Force -ErrorAction SilentlyContinue
+        }
+        Remove-Item -LiteralPath $msiDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 
     if (-not (Test-Path -LiteralPath $pwsh -PathType Leaf)) {

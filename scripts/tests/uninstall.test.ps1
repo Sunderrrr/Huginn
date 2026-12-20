@@ -122,6 +122,24 @@ try {
         Write-Host "FAIL the uninstaller threw on the second run: $($_.Exception.Message)" -ForegroundColor Red
         $script:failures++
     }
+
+    # --- a CA that cannot be removed from the store must produce a warning ---
+    $uninstallerText = Get-Content -LiteralPath $Uninstaller -Raw
+    $removeCall = '$store.Remove($cert)'
+    $removeIndex = $uninstallerText.IndexOf($removeCall)
+    Assert-True ($removeIndex -ge 0) "the uninstaller removes the hub CA from the store"
+    if ($removeIndex -ge 0) {
+        $afterRemove = $uninstallerText.Substring($removeIndex + $removeCall.Length)
+        $nextLog = $afterRemove.IndexOf('Log "hub CA')
+        $afterRemoveCheck = if ($nextLog -ge 0) { $afterRemove.Substring(0, $nextLog) } else { $afterRemove }
+        Assert-True ($afterRemoveCheck -match '(?s)Warn.*Thumbprint') "a failed store removal must warn with the certificate thumbprint"
+        $catchIndex = $afterRemove.IndexOf('catch {')
+        if ($catchIndex -ge 0) {
+            $catchLength = [Math]::Min(500, $afterRemove.Length - $catchIndex)
+            $catchText = $afterRemove.Substring($catchIndex, $catchLength)
+            Assert-True ($catchText -match 'Warn.*[Tt]humbprint') "a store removal exception must warn with the certificate thumbprint"
+        }
+    }
 }
 finally {
     # The cleanup must not depend on the test passing.
