@@ -28,9 +28,15 @@ function buildCron(p: Preset, hour: number, minute: number, dow: number, dom: nu
   }
 }
 
+function parseCronNumber(value: string, min: number, max: number): number | null {
+  if (value.trim() === "") return null;
+  const n = Number(value);
+  return Number.isInteger(n) && n >= min && n <= max ? n : null;
+}
+
 export function SchedulesPage() {
   const { user } = useAuth();
-  const { data: schedules } = useSchedules();
+  const { data: schedules, error: schedulesError } = useSchedules();
   const toast = useToast();
   const del = useDeleteSchedule();
   const update = useUpdateSchedule();
@@ -63,6 +69,13 @@ export function SchedulesPage() {
           + New schedule
         </button>
       </div>
+
+      {schedulesError && (
+        <div role="alert" className="tiny" style={{ color: "var(--blood)", marginBottom: 16 }}>
+          could not load schedules —{" "}
+          {schedulesError instanceof Error ? schedulesError.message : "request failed"}
+        </div>
+      )}
 
       {schedules && schedules.length === 0 && (
         <div className="panel" style={{ padding: 32, textAlign: "center", color: "var(--dim)" }}>
@@ -112,15 +125,17 @@ export function SchedulesPage() {
                       </button>
                       <button
                         className="btn btn--danger btn--sm"
+                        disabled={del.isPending && del.variables === s.id}
                         onClick={() => {
                           if (!confirm(`Delete schedule "${s.name}"?`)) return;
+                          if (del.isPending) return;
                           del.mutate(s.id, {
                             onSuccess: () => toast("ok", "schedule deleted"),
                             onError: (err: Error) => toast("err", err.message),
                           });
                         }}
                       >
-                        Delete
+                        {del.isPending && del.variables === s.id ? <span className="spin" /> : "Delete"}
                       </button>
                     </div>
                   </td>
@@ -151,8 +166,8 @@ function ScheduleModal({
   onClose: () => void;
   onToast: (k: "ok" | "err" | "info", m: string) => void;
 }) {
-  const { data: vms } = useVms();
-  const { data: tags } = useTags();
+  const { data: vms, error: vmsError } = useVms();
+  const { data: tags, error: tagsError } = useTags();
   const create = useCreateSchedule();
   const update = useUpdateSchedule();
   const editing = schedule !== null;
@@ -168,17 +183,34 @@ function ScheduleModal({
 
   // Editing defaults to the raw cron (reverse-parsing into presets is lossy).
   const [preset, setPreset] = useState<Preset>(editing ? "advanced" : "daily");
-  const [hour, setHour] = useState(3);
-  const [minute, setMinute] = useState(0);
+  const [hour, setHour] = useState("3");
+  const [minute, setMinute] = useState("0");
   const [dow, setDow] = useState(0);
-  const [dom, setDom] = useState(1);
+  const [dom, setDom] = useState("1");
   const [advancedCron, setAdvancedCron] = useState(schedule?.cron_expression ?? "0 3 * * *");
 
   const spec = ACTION_CATALOG.find((a) => a.name === action);
-  const cron = preset === "advanced" ? advancedCron : buildCron(preset, hour, minute, dow, dom);
+  const hourValue = parseCronNumber(hour, 0, 23);
+  const minuteValue = parseCronNumber(minute, 0, 59);
+  const domValue = parseCronNumber(dom, 1, 28);
+  const cronValid =
+    preset === "advanced"
+      ? advancedCron.trim() !== ""
+      : (preset === "hourly" || hourValue !== null) &&
+        minuteValue !== null &&
+        (preset !== "monthly" || domValue !== null);
+  const cron = !cronValid
+    ? ""
+    : preset === "advanced"
+      ? advancedCron
+      : buildCron(preset, hourValue ?? 0, minuteValue ?? 0, dow, domValue ?? 1);
 
   function submit(e: React.FormEvent) {
     e.preventDefault();
+    if (!cronValid) {
+      onToast("err", "enter valid schedule values");
+      return;
+    }
     const params = spec?.param && actionParam ? { [spec.param.name]: actionParam } : {};
     const payload = {
       name,
@@ -208,6 +240,14 @@ function ScheduleModal({
   return (
     <Modal open onClose={onClose} title={editing ? "Edit schedule" : "New schedule"} width={560}>
       <form onSubmit={submit} className="stack" style={{ gap: 16 }}>
+        {(vmsError || tagsError) && (
+          <div role="alert" className="tiny" style={{ color: "var(--blood)" }}>
+            could not load targets —{" "}
+            {(vmsError ?? tagsError) instanceof Error
+              ? ((vmsError ?? tagsError) as Error).message
+              : "request failed"}
+          </div>
+        )}
         <div>
           <label className="lbl">Name</label>
           <input className="field" value={name} onChange={(e) => setName(e.target.value)} required autoFocus placeholder="e.g. nightly apt upgrade" />
@@ -253,7 +293,15 @@ function ScheduleModal({
           </div>
           {taskKind === "action" ? (
             <div className="row" style={{ gap: 8 }}>
-              <select className="field" style={{ maxWidth: 200 }} value={action} onChange={(e) => setAction(e.target.value)}>
+              <select
+                className="field"
+                style={{ maxWidth: 200 }}
+                value={action}
+                onChange={(e) => {
+                  setAction(e.target.value);
+                  setActionParam("");
+                }}
+              >
                 {ACTION_CATALOG.map((a) => <option key={a.name} value={a.name}>{a.label}</option>)}
               </select>
               {spec?.param && (
@@ -283,15 +331,15 @@ function ScheduleModal({
               {preset !== "hourly" && (
                 <>
                   <span className="tiny muted">at</span>
-                  <input className="field" type="number" min={0} max={23} value={hour} onChange={(e) => setHour(Number(e.target.value))} style={{ maxWidth: 70 }} />
+                  <input className="field" type="number" min={0} max={23} value={hour} onChange={(e) => setHour(e.target.value)} style={{ maxWidth: 70 }} />
                   <span className="tiny muted">:</span>
-                  <input className="field" type="number" min={0} max={59} value={minute} onChange={(e) => setMinute(Number(e.target.value))} style={{ maxWidth: 70 }} />
+                  <input className="field" type="number" min={0} max={59} value={minute} onChange={(e) => setMinute(e.target.value)} style={{ maxWidth: 70 }} />
                 </>
               )}
               {preset === "hourly" && (
                 <>
                   <span className="tiny muted">at minute</span>
-                  <input className="field" type="number" min={0} max={59} value={minute} onChange={(e) => setMinute(Number(e.target.value))} style={{ maxWidth: 70 }} />
+                  <input className="field" type="number" min={0} max={59} value={minute} onChange={(e) => setMinute(e.target.value)} style={{ maxWidth: 70 }} />
                 </>
               )}
               {preset === "weekly" && (
@@ -302,12 +350,12 @@ function ScheduleModal({
               {preset === "monthly" && (
                 <>
                   <span className="tiny muted">on day</span>
-                  <input className="field" type="number" min={1} max={28} value={dom} onChange={(e) => setDom(Number(e.target.value))} style={{ maxWidth: 70 }} />
+                  <input className="field" type="number" min={1} max={28} value={dom} onChange={(e) => setDom(e.target.value)} style={{ maxWidth: 70 }} />
                 </>
               )}
             </div>
           )}
-          <div className="muted tiny" style={{ marginTop: 6, fontFamily: "var(--font-mono)" }}>cron: {cron}</div>
+          <div className="muted tiny" style={{ marginTop: 6, fontFamily: "var(--font-mono)" }}>cron: {cron || "—"}</div>
         </div>
 
         <div className="spread" style={{ marginTop: 8 }}>

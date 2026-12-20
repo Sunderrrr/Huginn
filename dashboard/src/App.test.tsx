@@ -37,6 +37,7 @@ describe("App routing", () => {
       "fetch",
       vi.fn((input: RequestInfo | URL) => {
         const url = String(input);
+        if (url.includes("/api/events")) return new Promise<Response>(() => {});
         if (url.includes("/api/auth/config")) {
           return Promise.resolve(
             new Response(
@@ -99,6 +100,7 @@ describe("App routing", () => {
       "fetch",
       vi.fn((input: RequestInfo | URL) => {
         const url = String(input);
+        if (url.includes("/api/events")) return new Promise<Response>(() => {});
         if (url.includes("/api/auth/me")) {
           return Promise.resolve(
             new Response(
@@ -112,6 +114,11 @@ describe("App routing", () => {
               }),
               { status: 200, headers: { "Content-Type": "application/json" } },
             ),
+          );
+        }
+        if (url.includes("/api/vms")) {
+          return Promise.resolve(
+            new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } }),
           );
         }
         return Promise.resolve(new Response("", { status: 401 }));
@@ -133,6 +140,7 @@ describe("App routing", () => {
       "fetch",
       vi.fn((input: RequestInfo | URL) => {
         const url = String(input);
+        if (url.includes("/api/events")) return new Promise<Response>(() => {});
         if (url.includes("/api/auth/me")) {
           return Promise.resolve(
             new Response(
@@ -177,6 +185,7 @@ describe("App routing", () => {
       "fetch",
       vi.fn((input: RequestInfo | URL) => {
         const url = String(input);
+        if (url.includes("/api/events")) return new Promise<Response>(() => {});
         if (url.includes("/api/auth/me")) {
           return Promise.resolve(
             new Response(
@@ -192,7 +201,7 @@ describe("App routing", () => {
             ),
           );
         }
-        if (url.includes("/api/users")) {
+        if (url.includes("/api/vms") || url.includes("/api/users")) {
           return Promise.resolve(
             new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } }),
           );

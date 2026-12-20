@@ -10,8 +10,8 @@ import {
 import { useToast } from "../components/Toast";
 
 export function CustomActionsPage() {
-  const { data: actions, isLoading } = useCustomActions();
-  const { data: tags } = useTags();
+  const { data: actions, isLoading, error: actionsError } = useCustomActions();
+  const { data: tags, error: tagsError } = useTags();
   const create = useCreateCustomAction();
   const update = useUpdateCustomAction();
   const del = useDeleteCustomAction();
@@ -60,6 +60,15 @@ export function CustomActionsPage() {
         VM is in custom mode <b>and</b> carries one of the command's tags. Quoting is honoured
         (<code>echo "a b"</code> → two tokens); nothing is passed through a shell.
       </p>
+
+      {(actionsError || tagsError) && (
+        <div role="alert" className="tiny" style={{ color: "var(--blood)", marginBottom: 16 }}>
+          could not load commands —{" "}
+          {(actionsError ?? tagsError) instanceof Error
+            ? ((actionsError ?? tagsError) as Error).message
+            : "request failed"}
+        </div>
+      )}
 
       <div style={{ display: "grid", gap: 20, maxWidth: 820 }}>
         {/* Create */}
@@ -140,26 +149,38 @@ export function CustomActionsPage() {
                   <td>
                     <button
                       className={`btn btn--sm ${a.enabled ? "btn--ghost" : ""}`}
-                      onClick={() => update.mutateAsync({ id: a.id, enabled: !a.enabled }).then(
-                        () => toast("ok", a.enabled ? "disabled" : "enabled"),
-                        (e) => toast("err", e?.message ?? "failed"),
-                      )}
+                      disabled={update.isPending && update.variables?.id === a.id}
+                      onClick={() => {
+                        if (update.isPending) return;
+                        update.mutateAsync({ id: a.id, enabled: !a.enabled }).then(
+                          () => toast("ok", a.enabled ? "disabled" : "enabled"),
+                          (e) => toast("err", e?.message ?? "failed"),
+                        );
+                      }}
                     >
-                      {a.enabled ? "on" : "off"}
+                      {update.isPending && update.variables?.id === a.id ? (
+                        <span className="spin" />
+                      ) : a.enabled ? (
+                        "on"
+                      ) : (
+                        "off"
+                      )}
                     </button>
                   </td>
                   <td style={{ textAlign: "right" }}>
                     <button
                       className="btn btn--danger btn--sm"
+                      disabled={del.isPending && del.variables === a.id}
                       onClick={() => {
                         if (!confirm(`Delete command "${a.name}"?`)) return;
+                        if (del.isPending) return;
                         del.mutateAsync(a.id).then(
                           () => toast("ok", "deleted"),
                           (e) => toast("err", e?.message ?? "failed"),
                         );
                       }}
                     >
-                      Delete
+                      {del.isPending && del.variables === a.id ? <span className="spin" /> : "Delete"}
                     </button>
                   </td>
                 </tr>

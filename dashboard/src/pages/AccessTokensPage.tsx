@@ -50,7 +50,7 @@ function buildConfig(client: ClientId, url: string, token: string): string {
 const RATE_PROFILES: RateProfile[] = ["human", "agent", "batch"];
 
 export function AccessTokensPage() {
-  const { data: tokens, isLoading } = useMcpTokens();
+  const { data: tokens, isLoading, error: tokensError } = useMcpTokens();
   const { data: me } = useMe();
   const create = useCreateMcpToken();
   const revoke = useRevokeMcpToken();
@@ -89,7 +89,7 @@ export function AccessTokensPage() {
   };
 
   async function onCreate() {
-    if (!name.trim()) return;
+    if (create.isPending || !name.trim()) return;
     try {
       const t = await create.mutateAsync({
         name: name.trim(),
@@ -106,6 +106,7 @@ export function AccessTokensPage() {
   }
 
   async function saveIp(id: string) {
+    if (update.isPending) return;
     try {
       await update.mutateAsync({ id, allowed_ip: editIp.trim() || null });
       setEditingId(null);
@@ -116,6 +117,7 @@ export function AccessTokensPage() {
   }
 
   async function saveProfile(id: string, rateProfile: RateProfile) {
+    if (setProfile.isPending) return;
     try {
       await setProfile.mutateAsync({ id, rate_profile: rateProfile });
       toast("ok", "rate profile updated");
@@ -140,6 +142,13 @@ export function AccessTokensPage() {
           full docs ›
         </a>
       </p>
+
+      {tokensError && (
+        <div role="alert" className="tiny" style={{ color: "var(--blood)", marginBottom: 16 }}>
+          could not load tokens —{" "}
+          {tokensError instanceof Error ? tokensError.message : "request failed"}
+        </div>
+      )}
 
       <div style={{ display: "grid", gridTemplateColumns: "minmax(0,1fr)", gap: 20, maxWidth: 760 }}>
         {/* Create */}
@@ -220,6 +229,7 @@ export function AccessTokensPage() {
                         className="field"
                         style={{ height: 28, width: 100, padding: "2px 8px" }}
                         value={t.rate_profile}
+                        disabled={setProfile.isPending && setProfile.variables?.id === t.id}
                         onChange={(e) => saveProfile(t.id, e.target.value as RateProfile)}
                       >
                         {RATE_PROFILES.map((profile) => (
@@ -247,7 +257,13 @@ export function AccessTokensPage() {
                             if (e.key === "Escape") setEditingId(null);
                           }}
                         />
-                        <button className="btn btn--sm btn--primary" onClick={() => saveIp(t.id)}>save</button>
+                        <button
+                          className="btn btn--sm btn--primary"
+                          onClick={() => saveIp(t.id)}
+                          disabled={update.isPending && update.variables?.id === t.id}
+                        >
+                          {update.isPending && update.variables?.id === t.id ? <span className="spin" /> : "save"}
+                        </button>
                         <button className="btn btn--sm btn--ghost" onClick={() => setEditingId(null)}>×</button>
                       </div>
                     ) : t.owner_id === me?.id ? (
@@ -290,8 +306,10 @@ export function AccessTokensPage() {
                     {t.owner_id === me?.id && (
                       <button
                         className="btn btn--danger btn--sm"
+                        disabled={revoke.isPending && revoke.variables === t.id}
                         onClick={async () => {
                           if (!confirm(`Revoke token "${t.name}"? Agents using it stop working.`)) return;
+                          if (revoke.isPending) return;
                           try {
                             await revoke.mutateAsync(t.id);
                             toast("ok", "token revoked");
@@ -300,7 +318,7 @@ export function AccessTokensPage() {
                           }
                         }}
                       >
-                        Revoke
+                        {revoke.isPending && revoke.variables === t.id ? <span className="spin" /> : "Revoke"}
                       </button>
                     )}
                   </td>

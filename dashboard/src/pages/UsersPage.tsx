@@ -16,8 +16,8 @@ import { useToast } from "../components/Toast";
 import type { UserRole, User } from "../api/types";
 
 export function UsersPage() {
-  const { data: users, isLoading } = useUsers();
-  const { data: vms } = useVms();
+  const { data: users, isLoading, error: usersError } = useUsers();
+  const { data: vms, error: vmsError } = useVms();
   const [createOpen, setCreateOpen] = useState(false);
   const [editUser, setEditUser] = useState<User | null>(null);
 
@@ -36,6 +36,15 @@ export function UsersPage() {
           + Create user
         </button>
       </div>
+
+      {(usersError || vmsError) && (
+        <div role="alert" className="tiny" style={{ color: "var(--blood)", marginBottom: 16 }}>
+          could not load users —{" "}
+          {(usersError ?? vmsError) instanceof Error
+            ? ((usersError ?? vmsError) as Error).message
+            : "request failed"}
+        </div>
+      )}
 
       {users && users.length === 0 && (
         <div className="panel" style={{ padding: 32, textAlign: "center", color: "var(--dim)" }}>
@@ -238,6 +247,7 @@ function EditUserModal({
   const [showPwForm, setShowPwForm] = useState(false);
 
   const handleSaveRole = () => {
+    if (update.isPending) return;
     update.mutate(
       { id: user.id, role },
       {
@@ -248,6 +258,7 @@ function EditUserModal({
   };
 
   const handleSaveVms = () => {
+    if (setVms.isPending) return;
     setVms.mutate(
       { id: user.id, vm_ids: vmIds },
       {
@@ -279,6 +290,7 @@ function EditUserModal({
 
   const handleDeactivate = () => {
     if (!confirm(`Deactivate user "${user.username}"?`)) return;
+    if (deactivate.isPending) return;
     deactivate.mutate(user.id, {
       onSuccess: () => {
         toast("ok", `User "${user.username}" deactivated`);
@@ -304,8 +316,12 @@ function EditUserModal({
               <option value="operator">Operator</option>
               <option value="admin">Admin</option>
             </select>
-            <button className="btn btn--sm btn--primary" onClick={handleSaveRole} disabled={role === user.role}>
-              Save
+            <button
+              className="btn btn--sm btn--primary"
+              onClick={handleSaveRole}
+              disabled={role === user.role || update.isPending}
+            >
+              {update.isPending ? <span className="spin" /> : "Save"}
             </button>
           </div>
         </div>
@@ -330,8 +346,9 @@ function EditUserModal({
               className="btn btn--sm btn--primary"
               style={{ marginTop: 8 }}
               onClick={handleSaveVms}
+              disabled={setVms.isPending}
             >
-              Save VM access
+              {setVms.isPending ? <span className="spin" /> : "Save VM access"}
             </button>
           </div>
         )}
@@ -384,8 +401,10 @@ function EditUserModal({
             </div>
             <button
               className="btn btn--ghost btn--sm"
+              disabled={resetMfa.isPending}
               onClick={() => {
                 if (!confirm(`Reset 2FA for "${user.username}"? This removes their TOTP and passkeys.`)) return;
+                if (resetMfa.isPending) return;
                 resetMfa.mutate(
                   { userId: user.id, includePasskeys: true },
                   {
@@ -395,7 +414,7 @@ function EditUserModal({
                 );
               }}
             >
-              Reset 2FA
+              {resetMfa.isPending ? <span className="spin" /> : "Reset 2FA"}
             </button>
           </div>
         )}
@@ -403,8 +422,12 @@ function EditUserModal({
         {/* Deactivate */}
         {user.is_active && (
           <div style={{ borderTop: "1px solid var(--line)", paddingTop: 16 }}>
-            <button className="btn btn--danger" onClick={handleDeactivate}>
-              Deactivate user
+            <button
+              className="btn btn--danger"
+              onClick={handleDeactivate}
+              disabled={deactivate.isPending}
+            >
+              {deactivate.isPending ? <span className="spin" /> : "Deactivate user"}
             </button>
           </div>
         )}

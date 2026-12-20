@@ -11,6 +11,38 @@ const HUB_URL: string =
   RAW !== undefined && RAW !== "" ? RAW : import.meta.env.DEV ? "http://localhost:8000" : "";
 
 const TOKEN_KEY = "huginn.token";
+const SESSION_EXPIRED_KEY = "huginn.sessionExpired";
+
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
+export function hasSessionExpired(): boolean {
+  try {
+    return sessionStorage.getItem(SESSION_EXPIRED_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function expireSession(): void {
+  setToken(null);
+  try {
+    sessionStorage.setItem(SESSION_EXPIRED_KEY, "1");
+  } catch {
+    /* ignore — storage disabled */
+  }
+  if (unauthorizedHandler) unauthorizedHandler();
+  else {
+    try {
+      window.location.href = "/login";
+    } catch {
+      /* ignore */
+    }
+  }
+}
 
 // The bearer token lives in module state and is mirrored in `sessionStorage`:
 // tab-scoped and dropped when the tab closes, so a reload keeps the session
@@ -57,10 +89,23 @@ let token: string | null = readStoredToken();
 export function setToken(value: string | null): void {
   token = value;
   writeStoredToken(value);
+  try {
+    sessionStorage.removeItem(SESSION_EXPIRED_KEY);
+  } catch {
+    /* ignore — storage disabled */
+  }
 }
 
 export function getToken(): string | null {
   return token;
+}
+
+// Expire the session only if the token the server rejected is still the current
+// one; an older in-flight request must not clear a newer login.
+export function expireSessionFor(sentToken: string | null): boolean {
+  if (sentToken === null || getToken() !== sentToken) return false;
+  expireSession();
+  return true;
 }
 
 export class ApiError extends Error {
@@ -72,9 +117,10 @@ export class ApiError extends Error {
 }
 
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const sentToken = token;
   const headers: Record<string, string> = {};
   if (body !== undefined) headers["Content-Type"] = "application/json";
-  if (token) headers["Authorization"] = `Bearer ${token}`;
+  if (sentToken) headers["Authorization"] = `Bearer ${sentToken}`;
 
   const resp = await fetch(`${HUB_URL}${path}`, {
     method,
@@ -83,7 +129,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   });
 
   if (resp.status === 401) {
-    setToken(null);
+    expireSessionFor(sentToken);
   }
   if (!resp.ok) {
     let detail = `${resp.status} ${resp.statusText}`;

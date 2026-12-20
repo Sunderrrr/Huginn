@@ -34,10 +34,16 @@ const ACTOR_COLOR: Record<string, string> = {
 export function AuditPage() {
   const { user } = useAuth();
   const [eventType, setEventType] = useState("");
-  const { data: audit, isLoading } = useAudit({ event_type: eventType || undefined, limit: 200 });
+  const [verifying, setVerifying] = useState(false);
+  const { data: audit, isLoading, error } = useAudit({
+    event_type: eventType || undefined,
+    limit: 200,
+  });
   const toast = useToast();
 
   async function verify() {
+    if (verifying) return;
+    setVerifying(true);
     try {
       const res = await api.get<AuditVerifyResult>("/api/audit/verify");
       if (res.intact) {
@@ -47,8 +53,10 @@ export function AuditPage() {
         const at = res.at_id != null ? ` at id ${res.at_id}` : "";
         toast("err", `CHAIN TAMPER DETECTED · ${reason}${at}`);
       }
-    } catch {
-      toast("err", "verification failed");
+    } catch (e: unknown) {
+      toast("err", e instanceof Error ? e.message : "verification failed");
+    } finally {
+      setVerifying(false);
     }
   }
 
@@ -70,12 +78,19 @@ export function AuditPage() {
             ))}
           </select>
           {user?.role === "admin" && (
-            <button className="btn" onClick={verify}>
-              ✓ Verify chain
+            <button className="btn" onClick={verify} disabled={verifying}>
+              {verifying ? <span className="spin" /> : "✓ Verify chain"}
             </button>
           )}
         </div>
       </div>
+
+      {error && (
+        <div role="alert" className="tiny" style={{ color: "var(--blood)", marginBottom: 16 }}>
+          could not load audit log —{" "}
+          {error instanceof Error ? error.message : "request failed"}
+        </div>
+      )}
 
       <motion.div className="panel panel--bracket" initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} style={{ overflow: "hidden" }}>
         <table className="tbl">

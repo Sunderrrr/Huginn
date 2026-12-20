@@ -22,7 +22,7 @@ function VersionCell({ vm, target }: { vm: VM; target?: string }) {
 }
 
 export function FleetPage() {
-  const { data: allVms, isLoading } = useVms();
+  const { data: allVms, isLoading, error: vmsError, refetch } = useVms();
   const { data: settings } = useSettings();
   const { data: tags } = useTags();
   const { user } = useAuth();
@@ -39,6 +39,7 @@ export function FleetPage() {
   const [bulkParam, setBulkParam] = useState("");
   const [filterTags, setFilterTags] = useState<Set<string>>(new Set());
   const [addOpen, setAddOpen] = useState(false);
+  const [refusals, setRefusals] = useState<{ name: string; reason: string }[]>([]);
 
   // Apply the tag filter client-side.
   const vms = (allVms ?? []).filter(
@@ -50,7 +51,9 @@ export function FleetPage() {
   const selectableVms = vms.filter(
     (v) => v.state === "active" || v.state === "offline"
   );
-  const allSelected = selectableVms.length > 0 && selectableVms.every((v) => selected.has(v.id));
+  const selectableIds = new Set(selectableVms.map((v) => v.id));
+  const visibleSelected = new Set([...selected].filter((id) => selectableIds.has(id)));
+  const allSelected = selectableVms.length > 0 && visibleSelected.size === selectableVms.length;
 
   function toggle(id: string) {
     setSelected((prev) => {
@@ -71,19 +74,30 @@ export function FleetPage() {
     try {
       await approve.mutateAsync(id);
       toast("ok", "VM approved · now active");
-    } catch {
-      toast("err", "approval failed");
+    } catch (e: unknown) {
+      toast("err", e instanceof Error ? e.message : "approval failed");
     }
   }
 
   async function runBulk() {
-    const ids = [...selected];
+    const ids = [...visibleSelected];
     const params = spec?.param && bulkParam ? { [spec.param.name]: bulkParam } : {};
+    setRefusals([]);
     try {
       const results = await bulkRun.mutateAsync({ vm_ids: ids, action: bulkAction, params });
       const queued = results.filter((r) => r.status === "queued").length;
-      const failed = results.length - queued;
-      toast(failed ? "info" : "ok", `Dispatched on ${queued} VM(s)${failed ? `, ${failed} skipped` : ""}`);
+      const refused = results.filter((r) => r.status !== "queued");
+      setRefusals(
+        refused.map((r) => ({
+          name: (allVms ?? []).find((v) => v.id === r.vm_id)?.name ?? r.vm_id,
+          reason: r.error ?? r.status,
+        })),
+      );
+      const message =
+        refused.length > 0
+          ? `Dispatched on ${queued} VM(s), ${refused.length} refused`
+          : `Dispatched on ${queued} VM(s)`;
+      toast(refused.length > 0 ? (queued > 0 ? "info" : "err") : "ok", message);
       setSelected(new Set());
     } catch (e: unknown) {
       toast("err", e instanceof Error ? e.message : "bulk action failed");
@@ -146,7 +160,7 @@ export function FleetPage() {
       )}
 
       {/* Bulk action bar */}
-      {canExecute && selected.size > 0 && (
+      {canExecute && visibleSelected.size > 0 && (
         <motion.div
           className="panel"
           initial={{ opacity: 0, y: -6 }}
@@ -155,9 +169,17 @@ export function FleetPage() {
         >
           <div className="row" style={{ gap: 12, flexWrap: "wrap", alignItems: "center" }}>
             <span className="display" style={{ fontSize: 13, letterSpacing: "0.08em" }}>
-              {selected.size} selected
+              {visibleSelected.size} selected
             </span>
-            <select className="field" style={{ maxWidth: 200 }} value={bulkAction} onChange={(e) => setBulkAction(e.target.value)}>
+            <select
+              className="field"
+              style={{ maxWidth: 200 }}
+              value={bulkAction}
+              onChange={(e) => {
+                setBulkAction(e.target.value);
+                setBulkParam("");
+              }}
+            >
               {ACTION_CATALOG.map((a) => (
                 <option key={a.name} value={a.name}>{a.label}</option>
               ))}
@@ -172,13 +194,39 @@ export function FleetPage() {
               />
             )}
             <button className="btn btn--primary" onClick={runBulk} disabled={bulkRun.isPending}>
-              {bulkRun.isPending ? <span className="spin" /> : `Run on ${selected.size} ›`}
+              {bulkRun.isPending ? <span className="spin" /> : `Run on ${visibleSelected.size} ›`}
             </button>
             <button className="btn btn--ghost btn--sm" onClick={() => setSelected(new Set())}>
               Clear
             </button>
           </div>
         </motion.div>
+      )}
+
+      {refusals.length > 0 && (
+        <div
+          role="alert"
+          className="panel"
+          style={{ padding: "12px 16px", marginBottom: 14, borderLeft: "2px solid var(--blood)" }}
+        >
+          <div className="spread" style={{ gap: 12, alignItems: "start" }}>
+            <div>
+              <div className="display" style={{ fontSize: 13, letterSpacing: "0.08em", marginBottom: 6 }}>
+                Refused by the hub
+              </div>
+              <div className="stack" style={{ gap: 4 }}>
+                {refusals.map((r, i) => (
+                  <div key={`${r.name}-${i}`} className="tiny">
+                    <strong>{r.name}</strong>: {r.reason}
+                  </div>
+                ))}
+              </div>
+            </div>
+            <button className="btn btn--ghost btn--sm" onClick={() => setRefusals([])}>
+              Dismiss
+            </button>
+          </div>
+        </div>
       )}
 
       <motion.div
@@ -227,7 +275,7 @@ export function FleetPage() {
                     <td onClick={(e) => e.stopPropagation()}>
                       <input
                         type="checkbox"
-                        checked={selected.has(vm.id)}
+                        checked={selectable && visibleSelected.has(vm.id)}
                         disabled={!selectable}
                         onChange={() => toggle(vm.id)}
                         aria-label={`select ${vm.name}`}
@@ -267,7 +315,7 @@ export function FleetPage() {
                   <td style={{ textAlign: "right" }}>
                     {vm.state === "pending" && isAdmin ? (
                       <button className="btn btn--primary btn--sm" disabled={approve.isPending} onClick={(e) => onApprove(e, vm.id)}>
-                        Approve
+                        {approve.isPending && approve.variables === vm.id ? <span className="spin" /> : "Approve"}
                       </button>
                     ) : (
                       <span className="muted">›</span>
@@ -285,7 +333,32 @@ export function FleetPage() {
             <span className="spin" />
           </div>
         )}
-        {!isLoading && vms.length === 0 && (
+        {!isLoading && vmsError && (
+          <div role="alert" style={{ padding: 48, textAlign: "center", color: "var(--blood)" }}>
+            <div className="display" style={{ fontSize: 18, marginBottom: 6 }}>
+              Could not load nodes
+            </div>
+            <div className="tiny">
+              {vmsError instanceof Error ? vmsError.message : "request failed"}
+            </div>
+            <button
+              className="btn btn--sm"
+              style={{ marginTop: 14 }}
+              onClick={() => void refetch()}
+            >
+              Retry
+            </button>
+          </div>
+        )}
+        {!isLoading && !vmsError && vms.length === 0 && (allVms ?? []).length > 0 && (
+          <div style={{ padding: 48, textAlign: "center" }} className="muted">
+            <div className="display" style={{ fontSize: 18, marginBottom: 6 }}>
+              No nodes match the selected tags
+            </div>
+            <div className="tiny">Clear the tag filter to see the other nodes.</div>
+          </div>
+        )}
+        {!isLoading && !vmsError && allVms?.length === 0 && (
           <div style={{ padding: 48, textAlign: "center" }} className="muted">
             <div className="display" style={{ fontSize: 18, marginBottom: 6 }}>
               No nodes enrolled

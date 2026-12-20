@@ -59,17 +59,29 @@ export function RoleBadge({ role }: { role: UserRole }) {
   );
 }
 
+const DEFAULT_TAG_COLOR = "#46d39a";
+const HEX_COLOR = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
+
+export function safeTagColor(color: string | null | undefined): string {
+  const value = typeof color === "string" && HEX_COLOR.test(color) ? color : DEFAULT_TAG_COLOR;
+  if (value.length === 4) {
+    return `#${value[1]}${value[1]}${value[2]}${value[2]}${value[3]}${value[3]}`;
+  }
+  return value;
+}
+
 export function TagBadge({ tag, onRemove }: { tag: Tag; onRemove?: () => void }) {
+  const color = safeTagColor(tag.color);
   return (
     <span
       className="badge"
       style={{
-        color: tag.color,
-        borderColor: tag.color,
-        backgroundColor: `${tag.color}1a`,
+        color,
+        borderColor: color,
+        backgroundColor: `${color}1a`,
       }}
     >
-      <span className="dot" style={{ background: tag.color }} />
+      <span className="dot" style={{ background: color }} />
       {tag.name}
       {onRemove && (
         <button

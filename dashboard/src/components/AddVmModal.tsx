@@ -45,7 +45,7 @@ type OS = InstallOS;
 
 /** Enroll a new VM: generate a single-use token and show the install one-liner. */
 export function AddVmModal({ open, onClose }: { open: boolean; onClose: () => void }) {
-  const { data: tokens } = useTokens();
+  const { data: tokens, error: tokensError } = useTokens();
   const create = useCreateToken();
   const revoke = useRevokeToken();
   const toast = useToast();
@@ -110,6 +110,7 @@ export function AddVmModal({ open, onClose }: { open: boolean; onClose: () => vo
   }
 
   async function onGenerate() {
+    if (create.isPending) return;
     try {
       // Reusable token => unlimited uses (join key); otherwise single-use.
       let maxUses = reusable ? 0 : 1;
@@ -129,8 +130,8 @@ export function AddVmModal({ open, onClose }: { open: boolean; onClose: () => vo
       setRevealCmd(false);
       setCreated(t);
       toast("ok", "invitation created");
-    } catch {
-      toast("err", "could not create the invitation");
+    } catch (err) {
+      toast("err", err instanceof Error ? err.message : "could not create the invitation");
     }
   }
 
@@ -420,6 +421,13 @@ export function AddVmModal({ open, onClose }: { open: boolean; onClose: () => vo
             </label>
           </div>
 
+          {tokensError && (
+            <div role="alert" className="tiny" style={{ color: "var(--blood)", marginTop: 16 }}>
+              could not load invitations —{" "}
+              {tokensError instanceof Error ? tokensError.message : "request failed"}
+            </div>
+          )}
+
           {pending.length > 0 && (
             <div style={{ marginTop: 22 }}>
               <div className="eyebrow" style={{ marginBottom: 8 }}>pending invitations</div>
@@ -446,13 +454,18 @@ export function AddVmModal({ open, onClose }: { open: boolean; onClose: () => vo
                     </div>
                     <button
                       className="btn btn--sm btn--danger"
-                      disabled={revoke.isPending}
+                      disabled={revoke.isPending && revoke.variables === t.id}
                       onClick={async () => {
-                        await revoke.mutateAsync(t.id);
-                        toast("ok", "invitation revoked");
+                        if (revoke.isPending) return;
+                        try {
+                          await revoke.mutateAsync(t.id);
+                          toast("ok", "invitation revoked");
+                        } catch (err) {
+                          toast("err", err instanceof Error ? err.message : "revoke failed");
+                        }
                       }}
                     >
-                      Revoke
+                      {revoke.isPending && revoke.variables === t.id ? <span className="spin" /> : "Revoke"}
                     </button>
                   </div>
                 ))}

@@ -1,6 +1,7 @@
+/// <reference lib="es2022.object" />
 import { useEffect } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { api, getToken } from "./client";
+import { api, expireSessionFor, getToken } from "./client";
 
 // Map a server hint to the query-key prefixes to invalidate (prefix match, so
 // ["vm"] refreshes every ["vm", id]).
@@ -8,6 +9,10 @@ const INVALIDATE: Record<string, string[][]> = {
   tasks: [["audit"], ["vms"], ["vm"]],
   vms: [["vms"], ["vm"]],
 };
+
+const RECONNECT_BASE_MS = 1000;
+const RECONNECT_MAX_MS = 15000;
+const HEALTHY_CONNECTION_MS = 30_000;
 
 /**
  * Subscribe to the hub's SSE stream and refresh the matching React Query caches
@@ -27,8 +32,10 @@ export function useLiveEvents(): void {
     const handle = (data: string) => {
       try {
         const { type } = JSON.parse(data) as { type?: string };
-        for (const key of INVALIDATE[type ?? ""] ?? []) {
-          qc.invalidateQueries({ queryKey: key });
+        const key = type ?? "";
+        const keys = Object.hasOwn(INVALIDATE, key) ? INVALIDATE[key] : [];
+        for (const prefix of keys) {
+          qc.invalidateQueries({ queryKey: prefix });
         }
       } catch {
         /* ignore malformed events */
@@ -36,8 +43,9 @@ export function useLiveEvents(): void {
     };
 
     async function run() {
-      let backoff = 1000;
+      let backoff = RECONNECT_BASE_MS;
       while (!stopped) {
+        let connectedAt = 0;
         try {
           const token = getToken();
           if (!token) return;
@@ -45,8 +53,12 @@ export function useLiveEvents(): void {
             headers: { Authorization: `Bearer ${token}`, Accept: "text/event-stream" },
             signal: controller.signal,
           });
+          if (resp.status === 401) {
+            if (expireSessionFor(token)) return;
+            continue;
+          }
           if (!resp.ok || !resp.body) throw new Error(`sse ${resp.status}`);
-          backoff = 1000; // healthy connection — reset backoff
+          connectedAt = Date.now();
 
           const reader = resp.body.getReader();
           const decoder = new TextDecoder();
@@ -68,9 +80,16 @@ export function useLiveEvents(): void {
         } catch {
           if (stopped) return;
         }
-        // Reconnect with capped exponential backoff.
-        await new Promise((r) => setTimeout(r, backoff));
-        backoff = Math.min(backoff * 2, 15000);
+        if (
+          connectedAt > 0 &&
+          Date.now() - connectedAt >= HEALTHY_CONNECTION_MS
+        ) {
+          backoff = RECONNECT_BASE_MS;
+        }
+        // Reconnect with jittered, capped exponential backoff.
+        const delay = backoff + Math.random() * backoff * 0.2;
+        await new Promise((r) => setTimeout(r, delay));
+        backoff = Math.min(backoff * 2, RECONNECT_MAX_MS);
       }
     }
 

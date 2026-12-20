@@ -117,11 +117,12 @@ function resultColor(status: string | null): string {
 export function HomePage() {
   const { user } = useAuth();
   const toast = useToast();
-  const { data: vms } = useVms();
-  const { data: settings } = useSettings();
-  const { data: audit } = useAudit({ limit: 14 });
+  const { data: vms, error: vmsError } = useVms();
+  const { data: settings, error: settingsError } = useSettings();
+  const { data: audit, error: auditError } = useAudit({ limit: 14 });
   const isAdmin = user?.role === "admin";
-  const { data: schedules } = useSchedules({ enabled: isAdmin });
+  const { data: schedules, error: schedulesError } = useSchedules({ enabled: isAdmin });
+  const pageError = vmsError ?? settingsError ?? auditError ?? schedulesError;
   const triggerUpdate = useTriggerUpdate();
   const [updatingAll, setUpdatingAll] = useState(false);
 
@@ -168,6 +169,13 @@ export function HomePage() {
           {fleet.length === 0 ? "no workers" : allHealthy ? "all systems nominal" : "attention needed"}
         </span>
       </div>
+
+      {pageError && (
+        <div role="alert" className="tiny" style={{ color: "var(--blood)", marginBottom: 16 }}>
+          could not load some fleet data —{" "}
+          {pageError instanceof Error ? pageError.message : "request failed"}
+        </div>
+      )}
 
       {/* Stat cards */}
       <div className="row" style={{ gap: 14, flexWrap: "wrap", marginBottom: 18, alignItems: "stretch" }}>

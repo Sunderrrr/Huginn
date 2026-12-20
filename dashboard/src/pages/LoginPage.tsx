@@ -2,7 +2,7 @@ import { motion } from "framer-motion";
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import QRCode from "qrcode";
-import { api, ApiError } from "../api/client";
+import { api, ApiError, hasSessionExpired } from "../api/client";
 import { useAuthConfig } from "../api/hooks";
 import { useAuth } from "../auth/AuthContext";
 import { useToast } from "../components/Toast";
@@ -14,7 +14,7 @@ export function LoginPage() {
   const { login, verifyMfa, passkeyLogin, oidcLogin, setupToken, finishSetup, user } = useAuth();
   const navigate = useNavigate();
   const toast = useToast();
-  const { data: cfg } = useAuthConfig();
+  const { data: cfg, error: cfgError } = useAuthConfig();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
@@ -28,6 +28,7 @@ export function LoginPage() {
   const [enroll, setEnroll] = useState<TotpEnrollBegin | null>(null);
   const [qr, setQr] = useState<string>("");
   const [setupCode, setSetupCode] = useState("");
+  const sessionExpired = hasSessionExpired();
 
   useEffect(() => {
     if (user) navigate("/", { replace: true });
@@ -190,6 +191,21 @@ export function LoginPage() {
           {step === "mfa" && "second factor required"}
           {step === "setup" && "two-factor setup required"}
         </motion.div>
+        {sessionExpired && (
+          <div
+            role="alert"
+            className="tiny"
+            style={{ marginBottom: 18, color: "var(--amber)" }}
+          >
+            Your session expired. Please sign in again.
+          </div>
+        )}
+        {cfgError && (
+          <div role="alert" className="tiny" style={{ marginBottom: 18, color: "var(--blood)" }}>
+            could not load login options —{" "}
+            {cfgError instanceof Error ? cfgError.message : "request failed"}
+          </div>
+        )}
 
         {/* Step 1 — credentials */}
         {step === "credentials" && (

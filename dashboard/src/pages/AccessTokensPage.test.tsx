@@ -177,6 +177,35 @@ describe("AccessTokensPage", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("shows the hub error when the token list cannot be loaded", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/api/auth/me")) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ id: "u-1", username: "alice", role: "operator" }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+          );
+        }
+        if (url.includes("/api/mcp/tokens")) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ detail: "tokens unavailable" }), {
+              status: 500,
+              headers: { "Content-Type": "application/json" },
+            }),
+          );
+        }
+        return Promise.resolve(new Response("", { status: 404 }));
+      }),
+    );
+    renderPage();
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/tokens unavailable/i);
+  });
+
   it("lets an admin see owners and change a token rate profile", async () => {
     const calls = stubApi(TOKENS, "admin");
     const user = userEvent.setup();

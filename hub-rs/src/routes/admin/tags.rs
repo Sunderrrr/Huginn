@@ -25,7 +25,7 @@ use crate::models::tag::{Tag, TagPatch};
 // Wire schemas (app/schemas/tag.py)
 // ---------------------------------------------------------------------------
 
-/// `TagCreate` — `name` 1..64 chars, `color` a `#rrggbb` hex literal.
+/// `TagCreate` — `name` 1..64 chars, `color` a `#rgb` or `#rrggbb` hex literal.
 #[derive(Debug, Clone, Deserialize)]
 pub struct TagCreate {
     pub name: String,
@@ -61,16 +61,16 @@ impl From<&Tag> for TagOut {
     }
 }
 
-/// `tag.py:schemas._HEX` — `^#[0-9a-fA-F]{6}$`.
+/// Color must be `#rgb` or `#rrggbb`.
 fn check_color(color: &str) -> Result<(), RouteError> {
-    let ok = color.len() == 7
-        && color.starts_with('#')
+    let ok = color.starts_with('#')
+        && (color.len() == 4 || color.len() == 7)
         && color[1..].chars().all(|c| c.is_ascii_hexdigit());
     if ok {
         Ok(())
     } else {
         Err(RouteError::unprocessable_entity(
-            "color must look like #rrggbb",
+            "color must look like #rgb or #rrggbb",
         ))
     }
 }
@@ -352,6 +352,40 @@ mod tests {
                 response.status(),
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "{note}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tag_color_accepts_rgb_and_rrggbb_and_rejects_other_values() {
+        let (_store, state, admin) = setup();
+        let cred = auth(&state, &admin);
+
+        for (name, color) in [("short", "#abc"), ("long", "#ff0000")] {
+            let app = router(state.clone());
+            let request = json_request_with(
+                "POST",
+                "/api/tags",
+                json!({"name": name, "color": color}),
+                std::slice::from_ref(&cred),
+            );
+            let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::CREATED, "{color}");
+        }
+
+        for color in ["#12", "#1234", "#12345g", "red", "rgb(1, 2, 3)", "#abcdef1"] {
+            let app = router(state.clone());
+            let request = json_request_with(
+                "POST",
+                "/api/tags",
+                json!({"name": "bad", "color": color}),
+                std::slice::from_ref(&cred),
+            );
+            let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{color}"
             );
         }
     }
