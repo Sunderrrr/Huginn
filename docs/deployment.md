@@ -236,8 +236,9 @@ Notes:
   the Ingress and the MCP pod, as `hub-networkpolicy.example.yaml` does. Set the
   namespace of your ingress controller in that file. To scrape `/metrics`, add
   your monitoring namespace too.
-- The dashboard container runs nginx as UID 101 on port 8080. Its Service keeps
-  port 80.
+- The dashboard container runs nginx as UID 101 on port 8080 with a read-only
+  root filesystem and a size-limited `emptyDir` mounted on `/tmp` (nginx writes
+  its pid and temporary files there). Its Service keeps port 80.
 - The **dashboard** calls the API **same-origin** by default (empty
   `VITE_HUB_URL` → relative `/api`). Route `/api` (and `/mcp`) to the hub on the
   same host the dashboard is served from and no CORS is needed. Only set
