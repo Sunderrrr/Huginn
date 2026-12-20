@@ -30,6 +30,8 @@ pub enum ExecError {
     Action(String),
     /// `ExecForbidden` — execution is not permitted for this VM's state/mode.
     Forbidden(String),
+    /// The requested state conflicts with the current configuration (409).
+    Conflict(String),
     /// `TaskInputError` — oversized/empty command, uninitialized settings.
     Input(String),
     /// `SSRFError` — release URL host not in the allowlist.
@@ -271,22 +273,13 @@ pub async fn create_browser_install_task(
     created_by: &str,
 ) -> Result<(Task, String), ExecError> {
     require_active(vm)?;
-    // Ensure the engine pin exists: when no version is pinned (auto mode)
-    // or auto-update is on, fetch the latest release from GitHub first so
-    // the worker always installs a verified (version + SHA-256) build.
+    // Never fetch a release here: only the approved pin may be installed.
     let settings = crate::models::setting::get_settings_row(&state.pool)
         .await?
         .ok_or(ExecError::Settings)?;
     if settings.browser_engine_version.is_empty() {
-        crate::services::browser_engine::check_for_update(&state.pool)
-            .await
-            .map_err(|e| {
-                ExecError::Input(format!("could not resolve the browser engine version: {e}"))
-            })?;
+        return Err(ExecError::Conflict("no approved engine version".into()));
     }
-    let settings = crate::models::setting::get_settings_row(&state.pool)
-        .await?
-        .ok_or(ExecError::Settings)?;
     let task = task::create_browser_install_task(
         &state.pool,
         task::BrowserInstallTaskNew {

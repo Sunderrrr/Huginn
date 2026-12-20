@@ -29,6 +29,25 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `deploy/build-artifacts.sh` defaults to the latest git tag and removes a
   stale signature, and `docs/releases.md` documents key creation, rotation,
   loss, compromise and intentional rollbacks.
+- **Browser engine release checks now record a proposal instead of re-pinning
+  the fleet, and only a human admin can approve it.** Enrollment and the
+  install route no longer call the update check: enrollment uses the approved
+  pin as-is (and with no pin queues no install task, logging a warning and
+  recording the reason in the enrollment audit), and a manual install with no
+  approved pin answers 409 `no approved engine version`. Daily and manual
+  checks keep the pin unchanged and record a proposal (version, both SHA-256
+  digests, date) in the settings (migration 0014); equal content is not
+  reproposed, the same version with different digests is marked
+  `digest_changed` with a warning log, and the dashboard shows the proposal
+  with Approve / Dismiss buttons. `POST /api/browser-engine/approve` requires
+  a human admin and an exact match with the current proposal (409 otherwise),
+  updates the pin and clears the proposal in one transaction, and audits
+  `browser_engine_approved` with the old and new pin as a sensitive event that
+  triggers an audit anchor; `POST /api/browser-engine/dismiss` takes the same
+  exact coordinates (409 otherwise, including when there is no proposal),
+  clears the proposal, remembers its content so it is not proposed again, and
+  audits `browser_engine_dismissed` with the version and both digests. Startup with
+  an unset version only records a proposal.
 - **Auto-approving enrollment tokens now require a short expiry and a use
   limit.** `auto_approve` tokens must set `ttl_seconds` between 1 second and 7
   days and `max_uses` above 0 (other tokens still allow never-expiring or

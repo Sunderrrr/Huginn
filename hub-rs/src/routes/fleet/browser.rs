@@ -103,6 +103,8 @@ pub fn router(state: FleetState) -> Router {
             post(run_browser_install),
         )
         .route("/api/browser-engine/check", post(check_browser_engine))
+        .route("/api/browser-engine/approve", post(approve_browser_engine))
+        .route("/api/browser-engine/dismiss", post(dismiss_browser_engine))
         .with_state(state)
 }
 
@@ -189,8 +191,9 @@ async fn run_browser(
 }
 
 /// `POST /api/browser-engine/check` — trigger an immediate update check
-/// (admin only). Returns `{"result": "up to date: v0.2.4"}` or
-/// `{"result": "updated to v0.2.5"}` (or an error detail).
+/// (admin only). Records a proposal without changing the pin. Returns
+/// `{"result": "up to date: v0.2.4"}`, `{"result": "proposed: v0.2.5"}` (or
+/// an error detail).
 async fn check_browser_engine(
     State(state): State<FleetState>,
     headers: HeaderMap,
@@ -204,12 +207,107 @@ async fn check_browser_engine(
     Ok(Json(serde_json::json!({ "result": result })))
 }
 
+#[derive(Debug, Deserialize)]
+struct ApproveEngineRequest {
+    version: String,
+    sha256_amd64: String,
+    sha256_arm64: String,
+}
+
+/// `POST /api/browser-engine/approve` — human admin only. The body must match
+/// the current proposal exactly; the pin changes and the proposal is cleared
+/// in one transaction, audited as `browser_engine_approved`.
+async fn approve_browser_engine(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    peer: Peer,
+    body: Result<Json<ApproveEngineRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<impl IntoResponse, RouteError> {
+    let ip = client_ip(&headers, &state.config, peer_addr(peer));
+    let principal = require_admin(&state, &headers, ip.as_deref()).await?;
+    enforce_body_size(&headers, state.config.max_body_bytes)?;
+    let body = body.map_err(map_json_rejection)?.0;
+    let updated_by = principal.user.as_ref().map(|u| u.id);
+    let approved = crate::services::browser_engine::approve_proposal(
+        &state.pool,
+        &body.version,
+        &body.sha256_amd64,
+        &body.sha256_arm64,
+        updated_by,
+    )
+    .await
+    .map_err(|e| match e {
+        crate::db::DbError::Conflict(detail) => RouteError::from(ApiError::conflict(detail)),
+        other => db_err(other),
+    })?;
+    let mut new = entry(
+        principal.actor_type,
+        &principal.actor_id,
+        "browser_engine_approved",
+    );
+    new.detail = serde_json::json!({
+        "old_version": approved.old_version,
+        "old_sha256_amd64": approved.old_sha256_amd64,
+        "old_sha256_arm64": approved.old_sha256_arm64,
+        "new_version": approved.new_version,
+        "new_sha256_amd64": approved.new_sha256_amd64,
+        "new_sha256_arm64": approved.new_sha256_arm64,
+    });
+    new.source_ip = ip;
+    record(&state.pool, new).await.map_err(db_err)?;
+    Ok(Json(serde_json::json!({
+        "result": "approved",
+        "version": approved.new_version,
+    })))
+}
+
+/// `POST /api/browser-engine/dismiss` — human admin only. The body must match
+/// the current proposal exactly; the proposal is cleared and its content
+/// remembered so the same release is not reproposed, audited as
+/// `browser_engine_dismissed`.
+async fn dismiss_browser_engine(
+    State(state): State<FleetState>,
+    headers: HeaderMap,
+    peer: Peer,
+    body: Result<Json<ApproveEngineRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<impl IntoResponse, RouteError> {
+    let ip = client_ip(&headers, &state.config, peer_addr(peer));
+    let principal = require_admin(&state, &headers, ip.as_deref()).await?;
+    enforce_body_size(&headers, state.config.max_body_bytes)?;
+    let body = body.map_err(map_json_rejection)?.0;
+    crate::services::browser_engine::dismiss_proposal(
+        &state.pool,
+        &body.version,
+        &body.sha256_amd64,
+        &body.sha256_arm64,
+    )
+    .await
+    .map_err(|e| match e {
+        crate::db::DbError::Conflict(detail) => RouteError::from(ApiError::conflict(detail)),
+        other => db_err(other),
+    })?;
+    let mut new = entry(
+        principal.actor_type,
+        &principal.actor_id,
+        "browser_engine_dismissed",
+    );
+    new.detail = serde_json::json!({
+        "version": body.version,
+        "sha256_amd64": body.sha256_amd64,
+        "sha256_arm64": body.sha256_arm64,
+    });
+    new.source_ip = ip;
+    record(&state.pool, new).await.map_err(db_err)?;
+    Ok(Json(serde_json::json!({ "result": "dismissed" })))
+}
+
 /// `ExecError` → the status codes `run_browser` answers (mirrors
 /// `run_command`: input errors 400, state refusals 403).
 fn browser_err(err: ExecError) -> RouteError {
     match err {
         ExecError::Input(detail) => ApiError::bad_request(detail),
         ExecError::Forbidden(detail) => ApiError::forbidden(detail),
+        ExecError::Conflict(detail) => ApiError::conflict(detail),
         ExecError::Db(db) => return db_err(db),
         // The browser path never raises these, but map them the way the
         // sibling execution routes do rather than silently dropping them.
@@ -324,6 +422,365 @@ mod tests {
         .expect("parse");
         assert_eq!(body.timeout, 120);
         assert!(crate::models::task::validate_browser_steps(&body.steps).is_ok());
+    }
+
+    /// The install route never checks GitHub: an empty pin is a 409 with a
+    /// clear message instead of an implicit fetch/re-pin.
+    #[tokio::test]
+    async fn browser_install_without_approved_engine_is_conflict() {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = crate::db::connect(&url, 4).await.expect("connect");
+        sqlx::query("DROP SCHEMA public CASCADE")
+            .execute(&pool)
+            .await
+            .expect("drop schema");
+        sqlx::query("CREATE SCHEMA public")
+            .execute(&pool)
+            .await
+            .expect("create schema");
+        crate::db::run_migrations(&pool).await.expect("migrations");
+        crate::models::setting::upsert(&pool, crate::models::setting::SettingValues::default())
+            .await
+            .expect("seed settings");
+
+        let state = FleetState::new(pool.clone(), crate::config::Config::default());
+        let app = crate::routes::fleet::router(state.clone());
+        let vm = crate::models::vm::create(
+            &pool,
+            crate::models::vm::VmNew::new("vm-no-pin", crate::models::WorkerArch::Amd64),
+        )
+        .await
+        .unwrap();
+        crate::models::vm::approve(&pool, vm.id, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let admin = crate::models::user::create(
+            &pool,
+            crate::models::user::UserNew {
+                username: "admin-no-pin".into(),
+                password_hash: Some("h".into()),
+                role: crate::models::UserRole::Admin,
+                is_active: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let token = state
+            .security
+            .jwt()
+            .create_access_token(
+                &admin.id.to_string(),
+                admin.role.as_str(),
+                60,
+                admin.session_epoch,
+            )
+            .unwrap();
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/api/vms/{}/browser-install", vm.id))
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(axum::body::Body::from("{}"))
+            .unwrap();
+        let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            super::super::testing::body_json(response).await,
+            json!({"detail": "no approved engine version"})
+        );
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn browser_engine_approve_and_dismiss_require_exact_human_admin() {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = crate::db::connect(&url, 4).await.expect("connect");
+        sqlx::query("DROP SCHEMA public CASCADE")
+            .execute(&pool)
+            .await
+            .expect("drop schema");
+        sqlx::query("CREATE SCHEMA public")
+            .execute(&pool)
+            .await
+            .expect("create schema");
+        crate::db::run_migrations(&pool).await.expect("migrations");
+
+        let old_amd = "a".repeat(64);
+        let old_arm = "b".repeat(64);
+        let new_amd = "c".repeat(64);
+        let new_arm = "d".repeat(64);
+        crate::models::setting::upsert(
+            &pool,
+            crate::models::setting::SettingValues {
+                browser_engine_version: "v0.2.4".into(),
+                browser_engine_sha256_amd64: old_amd.clone(),
+                browser_engine_sha256_arm64: old_arm.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE settings SET browser_engine_proposal_version = 'v0.2.5', \
+             browser_engine_proposal_sha256_amd64 = $1, \
+             browser_engine_proposal_sha256_arm64 = $2, \
+             browser_engine_proposal_at = now() WHERE id = 1",
+        )
+        .bind(&new_amd)
+        .bind(&new_arm)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let state = FleetState::new(pool.clone(), crate::config::Config::default());
+        let app = crate::routes::fleet::router(state.clone());
+        let mk_user = |name: &str, role: crate::models::UserRole| crate::models::user::UserNew {
+            username: name.into(),
+            password_hash: Some("h".into()),
+            role,
+            is_active: true,
+            ..Default::default()
+        };
+        let admin = crate::models::user::create(
+            &pool,
+            mk_user("admin-approve", crate::models::UserRole::Admin),
+        )
+        .await
+        .unwrap();
+        let operator = crate::models::user::create(
+            &pool,
+            mk_user("op-approve", crate::models::UserRole::Operator),
+        )
+        .await
+        .unwrap();
+        let token = |user: &crate::models::user::User| {
+            state
+                .security
+                .jwt()
+                .create_access_token(
+                    &user.id.to_string(),
+                    user.role.as_str(),
+                    60,
+                    user.session_epoch,
+                )
+                .unwrap()
+        };
+        let post = |uri: &str, body: serde_json::Value, token: &str| {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap()
+        };
+        let body_json = super::super::testing::body_json;
+
+        // An operator (non-admin) is refused.
+        let response = tower::ServiceExt::oneshot(
+            app.clone(),
+            post(
+                "/api/browser-engine/approve",
+                json!({"version": "v0.2.5", "sha256_amd64": new_amd, "sha256_arm64": new_arm}),
+                &token(&operator),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        // A coordinate that does not match the current proposal is a 409 and
+        // changes nothing.
+        let response = tower::ServiceExt::oneshot(
+            app.clone(),
+            post(
+                "/api/browser-engine/approve",
+                json!({"version": "v0.2.5", "sha256_amd64": "e".repeat(64), "sha256_arm64": new_arm}),
+                &token(&admin),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let row = crate::models::setting::get_settings_row(&pool)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.browser_engine_version, "v0.2.4");
+        assert_eq!(row.browser_engine_proposal_version, "v0.2.5");
+
+        // The exact proposal is approved, the pin changes and the proposal is
+        // cleared in the same transaction.
+        let response = tower::ServiceExt::oneshot(
+            app.clone(),
+            post(
+                "/api/browser-engine/approve",
+                json!({"version": "v0.2.5", "sha256_amd64": new_amd, "sha256_arm64": new_arm}),
+                &token(&admin),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let row = crate::models::setting::get_settings_row(&pool)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.browser_engine_version, "v0.2.5");
+        assert_eq!(row.browser_engine_sha256_amd64, new_amd);
+        assert_eq!(row.browser_engine_sha256_arm64, new_arm);
+        assert_eq!(row.browser_engine_proposal_version, "");
+        assert_eq!(row.browser_engine_proposal_sha256_amd64, "");
+        assert_eq!(row.browser_engine_proposal_sha256_arm64, "");
+        assert!(row.browser_engine_proposal_at.is_none());
+
+        let (event_type, detail): (String, serde_json::Value) = sqlx::query_as(
+            "SELECT event_type, detail FROM audit_log \
+             WHERE event_type = 'browser_engine_approved' ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(event_type, "browser_engine_approved");
+        assert_eq!(detail["old_version"], json!("v0.2.4"));
+        assert_eq!(detail["old_sha256_amd64"], json!(old_amd));
+        assert_eq!(detail["old_sha256_arm64"], json!(old_arm));
+        assert_eq!(detail["new_version"], json!("v0.2.5"));
+        assert_eq!(detail["new_sha256_amd64"], json!(new_amd));
+        assert_eq!(detail["new_sha256_arm64"], json!(new_arm));
+        assert!(crate::services::audit_anchor::is_sensitive_event(
+            "browser_engine_approved"
+        ));
+
+        // No proposal left: approving again is a 409.
+        let response = tower::ServiceExt::oneshot(
+            app.clone(),
+            post(
+                "/api/browser-engine/approve",
+                json!({"version": "v0.2.5", "sha256_amd64": new_amd, "sha256_arm64": new_arm}),
+                &token(&admin),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+
+        // Dismiss: non-admin refused, admin clears the proposal and remembers
+        // its content.
+        let dismiss_amd = "e".repeat(64);
+        let dismiss_arm = "f".repeat(64);
+        sqlx::query(
+            "UPDATE settings SET browser_engine_proposal_version = 'v0.2.6', \
+             browser_engine_proposal_sha256_amd64 = $1, \
+             browser_engine_proposal_sha256_arm64 = $2, \
+             browser_engine_proposal_at = now() WHERE id = 1",
+        )
+        .bind(&dismiss_amd)
+        .bind(&dismiss_arm)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let dismiss_body = json!({
+            "version": "v0.2.6",
+            "sha256_amd64": dismiss_amd,
+            "sha256_arm64": dismiss_arm,
+        });
+        let response = tower::ServiceExt::oneshot(
+            app.clone(),
+            post(
+                "/api/browser-engine/dismiss",
+                dismiss_body.clone(),
+                &token(&operator),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        // A coordinate that does not match the current proposal is a 409 and
+        // leaves the proposal intact.
+        let response = tower::ServiceExt::oneshot(
+            app.clone(),
+            post(
+                "/api/browser-engine/dismiss",
+                json!({
+                    "version": "v0.2.6",
+                    "sha256_amd64": "1".repeat(64),
+                    "sha256_arm64": dismiss_arm,
+                }),
+                &token(&admin),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let row = crate::models::setting::get_settings_row(&pool)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.browser_engine_proposal_version, "v0.2.6");
+        assert_eq!(row.browser_engine_proposal_sha256_amd64, dismiss_amd);
+        assert_eq!(row.browser_engine_proposal_sha256_arm64, dismiss_arm);
+        assert_eq!(row.browser_engine_dismissed_version, "");
+
+        // The exact proposal is dismissed, cleared and remembered, and the
+        // refusal is audited with its version and both digests.
+        let response = tower::ServiceExt::oneshot(
+            app.clone(),
+            post(
+                "/api/browser-engine/dismiss",
+                dismiss_body.clone(),
+                &token(&admin),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = body_json(response).await;
+        let row = crate::models::setting::get_settings_row(&pool)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.browser_engine_proposal_version, "");
+        assert_eq!(row.browser_engine_proposal_sha256_amd64, "");
+        assert_eq!(row.browser_engine_proposal_sha256_arm64, "");
+        assert!(row.browser_engine_proposal_at.is_none());
+        assert_eq!(row.browser_engine_dismissed_version, "v0.2.6");
+        assert_eq!(row.browser_engine_dismissed_sha256_amd64, dismiss_amd);
+        assert_eq!(row.browser_engine_dismissed_sha256_arm64, dismiss_arm);
+
+        let (event_type, detail): (String, serde_json::Value) = sqlx::query_as(
+            "SELECT event_type, detail FROM audit_log \
+             WHERE event_type = 'browser_engine_dismissed' ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(event_type, "browser_engine_dismissed");
+        assert_eq!(detail["version"], json!("v0.2.6"));
+        assert_eq!(detail["sha256_amd64"], json!(dismiss_amd));
+        assert_eq!(detail["sha256_arm64"], json!(dismiss_arm));
+
+        // No proposal left: dismissing again is a 409.
+        let response = tower::ServiceExt::oneshot(
+            app.clone(),
+            post("/api/browser-engine/dismiss", dismiss_body, &token(&admin)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+
+        drop(guard);
     }
 
     /// End-to-end exercise against a live PostgreSQL (skipped unless

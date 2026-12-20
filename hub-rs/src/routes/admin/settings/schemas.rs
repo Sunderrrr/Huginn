@@ -77,6 +77,12 @@ pub struct SettingsOut {
     pub browser_engine_check_time: String,
     pub browser_engine_last_check_at: Option<DateTime<Utc>>,
     pub browser_engine_last_check_result: String,
+    /// Unapproved candidate release recorded by a check (migrations/0014).
+    pub browser_engine_proposal_version: String,
+    pub browser_engine_proposal_sha256_amd64: String,
+    pub browser_engine_proposal_sha256_arm64: String,
+    pub browser_engine_proposal_at: Option<DateTime<Utc>>,
+    pub browser_engine_proposal_digest_changed: bool,
 }
 
 impl SettingsOut {
@@ -129,6 +135,11 @@ impl SettingsOut {
             browser_engine_check_time: row.browser_engine_check_time.clone(),
             browser_engine_last_check_at: row.browser_engine_last_check_at,
             browser_engine_last_check_result: row.browser_engine_last_check_result.clone(),
+            browser_engine_proposal_version: row.browser_engine_proposal_version.clone(),
+            browser_engine_proposal_sha256_amd64: row.browser_engine_proposal_sha256_amd64.clone(),
+            browser_engine_proposal_sha256_arm64: row.browser_engine_proposal_sha256_arm64.clone(),
+            browser_engine_proposal_at: row.browser_engine_proposal_at,
+            browser_engine_proposal_digest_changed: row.browser_engine_proposal_digest_changed,
         }
     }
 }
@@ -642,5 +653,13 @@ pub fn setting_row(values: SettingValues, updated_at: DateTime<Utc>) -> Setting 
         browser_engine_check_time: values.browser_engine_check_time.clone(),
         browser_engine_last_check_at: values.browser_engine_last_check_at,
         browser_engine_last_check_result: values.browser_engine_last_check_result.clone(),
+        browser_engine_proposal_version: String::new(),
+        browser_engine_proposal_sha256_amd64: String::new(),
+        browser_engine_proposal_sha256_arm64: String::new(),
+        browser_engine_proposal_at: None,
+        browser_engine_proposal_digest_changed: false,
+        browser_engine_dismissed_version: String::new(),
+        browser_engine_dismissed_sha256_amd64: String::new(),
+        browser_engine_dismissed_sha256_arm64: String::new(),
     }
 }

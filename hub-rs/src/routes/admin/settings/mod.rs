@@ -444,6 +444,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_settings_exposes_the_browser_engine_proposal_to_admins_only() {
+        let (store, state, admin) = setup();
+        {
+            let mut db = store.db.lock().unwrap();
+            let row = db.settings.as_mut().expect("seeded settings");
+            row.browser_engine_version = "v0.2.4".into();
+            row.browser_engine_sha256_amd64 = "a".repeat(64);
+            row.browser_engine_sha256_arm64 = "b".repeat(64);
+            row.browser_engine_proposal_version = "v0.2.5".into();
+            row.browser_engine_proposal_sha256_amd64 = "c".repeat(64);
+            row.browser_engine_proposal_sha256_arm64 = "d".repeat(64);
+            row.browser_engine_proposal_at = Some(chrono::Utc::now());
+            row.browser_engine_proposal_digest_changed = true;
+        }
+        let app = router(state.clone());
+        let request = json_request_with(
+            "GET",
+            "/api/settings",
+            serde_json::Value::Null,
+            &[(
+                "authorization",
+                format!("Bearer {}", bearer(&state, &admin)),
+            )],
+        );
+        let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["browser_engine_version"], json!("v0.2.4"));
+        assert_eq!(body["browser_engine_proposal_version"], json!("v0.2.5"));
+        assert_eq!(
+            body["browser_engine_proposal_sha256_amd64"],
+            json!("c".repeat(64))
+        );
+        assert_eq!(
+            body["browser_engine_proposal_sha256_arm64"],
+            json!("d".repeat(64))
+        );
+        assert!(body["browser_engine_proposal_at"].is_string());
+        assert_eq!(body["browser_engine_proposal_digest_changed"], json!(true));
+    }
+
+    #[tokio::test]
     async fn put_settings_validates_webauthn_rp_id() {
         let (_store, state, admin) = setup();
         for rp_id in ["127.0.0.1", "192.168.1.10", "::1", "localhost", "myhost"] {

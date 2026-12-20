@@ -481,7 +481,7 @@ fn truncate_chars(text: &str, max: usize) -> String {
 fn action_err(err: ExecError) -> RouteError {
     match err {
         ExecError::Action(detail) | ExecError::Input(detail) => ApiError::bad_request(detail),
-        ExecError::Forbidden(detail) => ApiError::conflict(detail),
+        ExecError::Forbidden(detail) | ExecError::Conflict(detail) => ApiError::conflict(detail),
         ExecError::Ssrf(detail) => ApiError::bad_request(format!("unsafe release URL: {detail}")),
         ExecError::Settings => ApiError::internal("settings not initialized"),
         ExecError::Db(err) => return db_err(err),
@@ -501,6 +501,7 @@ fn exec_message(err: &ExecError) -> String {
     match err {
         ExecError::Action(detail)
         | ExecError::Forbidden(detail)
+        | ExecError::Conflict(detail)
         | ExecError::Input(detail)
         | ExecError::Ssrf(detail) => detail.clone(),
         ExecError::Settings => "settings not initialized".into(),

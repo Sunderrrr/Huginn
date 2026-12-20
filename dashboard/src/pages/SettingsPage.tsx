@@ -1,7 +1,12 @@
 import { motion } from "framer-motion";
 import { useEffect, useState } from "react";
 import { api } from "../api/client";
-import { useSettings, useUpdateSettings } from "../api/hooks";
+import {
+  useApproveBrowserEngine,
+  useDismissBrowserEngine,
+  useSettings,
+  useUpdateSettings,
+} from "../api/hooks";
 import { useAuth } from "../auth/AuthContext";
 import { useToast } from "../components/Toast";
 import type { Settings } from "../api/types";
@@ -11,6 +16,8 @@ export function SettingsPage() {
   const { user } = useAuth();
   const { data: settings } = useSettings();
   const update = useUpdateSettings();
+  const approveEngine = useApproveBrowserEngine();
+  const dismissEngine = useDismissBrowserEngine();
   const toast = useToast();
   const isAdmin = user?.role === "admin";
 
@@ -99,6 +106,34 @@ export function SettingsPage() {
       })
       .catch(() => {});
   }, [isAdmin]);
+
+  async function approveProposal() {
+    if (!settings?.browser_engine_proposal_version) return;
+    try {
+      await approveEngine.mutateAsync({
+        version: settings.browser_engine_proposal_version,
+        sha256_amd64: settings.browser_engine_proposal_sha256_amd64 ?? "",
+        sha256_arm64: settings.browser_engine_proposal_sha256_arm64 ?? "",
+      });
+      toast("ok", "browser engine approved");
+    } catch (e: unknown) {
+      toast("err", e instanceof Error ? e.message : "approval failed");
+    }
+  }
+
+  async function dismissProposal() {
+    if (!settings?.browser_engine_proposal_version) return;
+    try {
+      await dismissEngine.mutateAsync({
+        version: settings.browser_engine_proposal_version,
+        sha256_amd64: settings.browser_engine_proposal_sha256_amd64 ?? "",
+        sha256_arm64: settings.browser_engine_proposal_sha256_arm64 ?? "",
+      });
+      toast("ok", "browser engine proposal dismissed");
+    } catch (e: unknown) {
+      toast("err", e instanceof Error ? e.message : "dismiss failed");
+    }
+  }
 
   async function save() {
     try {
@@ -206,7 +241,62 @@ export function SettingsPage() {
                     The Obscura release "Install browser engine" downloads on Linux workers.
                     Last check: {String(settings?.browser_engine_last_check_result ?? "never")}.
                   </Hint>
+                  {settings?.browser_engine_sha256_amd64 && (
+                    <div className="muted tiny" style={{ fontFamily: "var(--font-mono)", wordBreak: "break-all" }}>
+                      amd64: {settings.browser_engine_sha256_amd64}
+                    </div>
+                  )}
+                  {settings?.browser_engine_sha256_arm64 && (
+                    <div className="muted tiny" style={{ fontFamily: "var(--font-mono)", wordBreak: "break-all" }}>
+                      arm64: {settings.browser_engine_sha256_arm64}
+                    </div>
+                  )}
                 </Field>
+                {settings?.browser_engine_proposal_version && (
+                  <div className="panel" style={{ padding: 16 }}>
+                    <div className="lbl">Proposed engine (pending approval)</div>
+                    <div style={{ fontFamily: "var(--font-mono)", fontSize: 13, margin: "6px 0" }}>
+                      {settings.browser_engine_proposal_version}
+                    </div>
+                    <div className="muted tiny" style={{ fontFamily: "var(--font-mono)", wordBreak: "break-all" }}>
+                      amd64:{" "}
+                      <span style={{ fontFamily: "var(--font-mono)" }}>
+                        {settings.browser_engine_proposal_sha256_amd64}
+                      </span>
+                    </div>
+                    <div className="muted tiny" style={{ fontFamily: "var(--font-mono)", wordBreak: "break-all" }}>
+                      arm64:{" "}
+                      <span style={{ fontFamily: "var(--font-mono)" }}>
+                        {settings.browser_engine_proposal_sha256_arm64}
+                      </span>
+                    </div>
+                    {settings.browser_engine_proposal_digest_changed && (
+                      <div
+                        role="alert"
+                        style={{ color: "var(--blood)", fontSize: 12, marginTop: 8 }}
+                      >
+                        Warning: digest changed for the pinned version. Review both SHA-256
+                        fingerprints before approving.
+                      </div>
+                    )}
+                    <div className="row" style={{ gap: 8, marginTop: 12 }}>
+                      <button
+                        className="btn btn--primary"
+                        onClick={approveProposal}
+                        disabled={approveEngine.isPending}
+                      >
+                        Approve
+                      </button>
+                      <button
+                        className="btn"
+                        onClick={dismissProposal}
+                        disabled={dismissEngine.isPending}
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  </div>
+                )}
                 <div>
                   <label className="row" style={{ gap: 8, cursor: isAdmin ? "pointer" : "default" }}>
                     <input
@@ -219,7 +309,7 @@ export function SettingsPage() {
                   </label>
                   <Hint>
                     When on, the hub checks GitHub daily at the configured UTC time and
-                    re-pins the engine when a newer Obscura release ships.
+                    records a proposal for admin approval when a newer Obscura release ships.
                   </Hint>
                 </div>
                 <Field label="Daily check time (UTC, HH:MM)">

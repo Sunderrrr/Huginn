@@ -1,7 +1,8 @@
-//! Browser engine (Obscura) auto-update: fetches the latest release from
-//! GitHub, verifies both arch tarballs by SHA-256, and re-pins the fleet
-//! settings so `browser_install` tasks pick up the new version. Runs on
-//! demand (admin/MCP) and daily from the sweeper when enabled.
+//! Browser engine (Obscura) update check: fetches the latest release from
+//! GitHub, verifies both arch tarballs by SHA-256, and records a proposal in
+//! the fleet settings. A human admin must explicitly approve the exact
+//! proposal before the pin used by `browser_install` tasks changes. Runs on
+//! demand (admin) and daily from the sweeper when enabled.
 //!
 //! # Outbound request policy (SSRF / resource exhaustion)
 //!
@@ -24,6 +25,7 @@ use std::collections::BTreeMap;
 use chrono::Utc;
 use serde::Deserialize;
 use sqlx::PgPool;
+use uuid::Uuid;
 
 use crate::db::DbError;
 use crate::models::setting::{Setting, SettingValues};
@@ -117,39 +119,269 @@ impl ReleasePolicy {
     }
 }
 
-/// Fetch the latest Obscura release and re-pin the fleet settings if it is
-/// newer than the currently pinned version. Returns a human-readable status
-/// string ("up to date: v0.2.4", "updated to v0.2.5", or an error).
+#[derive(Debug, sqlx::FromRow)]
+struct EngineStateRow {
+    browser_engine_version: String,
+    browser_engine_sha256_amd64: String,
+    browser_engine_sha256_arm64: String,
+    browser_engine_dismissed_version: String,
+    browser_engine_dismissed_sha256_amd64: String,
+    browser_engine_dismissed_sha256_arm64: String,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct ApprovalRow {
+    browser_engine_version: String,
+    browser_engine_sha256_amd64: String,
+    browser_engine_sha256_arm64: String,
+    browser_engine_proposal_version: String,
+    browser_engine_proposal_sha256_amd64: String,
+    browser_engine_proposal_sha256_arm64: String,
+}
+
+/// The old and new pins after an approval (for the audit entry).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovedPin {
+    pub old_version: String,
+    pub old_sha256_amd64: String,
+    pub old_sha256_arm64: String,
+    pub new_version: String,
+    pub new_sha256_amd64: String,
+    pub new_sha256_arm64: String,
+}
+
+/// Fetch the latest Obscura release and record it as a proposal. Never
+/// changes the pinned engine version or digests. Returns a human-readable
+/// status string ("up to date: v0.2.4", "proposed: v0.2.5", "dismissed:
+/// v0.2.5", or an error).
 pub async fn check_for_update(pool: &PgPool) -> Result<String, DbError> {
     let policy = ReleasePolicy::production();
-    let client = validating_client(&policy)
-        .map_err(|e| DbError::Invalid(format!("browser engine client: {e}")))?;
     let api_url = format!("https://api.github.com/repos/{OBSCURA_REPO}/releases/latest");
-    let info = fetch_release(&client, &api_url, &policy)
+    check_for_update_with(pool, &api_url, &policy).await
+}
+
+async fn check_for_update_with(
+    pool: &PgPool,
+    api_url: &str,
+    policy: &ReleasePolicy,
+) -> Result<String, DbError> {
+    let client = validating_client(policy)
+        .map_err(|e| DbError::Invalid(format!("browser engine client: {e}")))?;
+    let info = fetch_release(&client, api_url, policy)
         .await
         .map_err(DbError::Invalid)?;
+    record_proposal(pool, info).await
+}
 
-    // 3. Re-pin only when the version actually changed.
-    let row = crate::models::setting::get_settings_row(pool)
-        .await?
-        .ok_or_else(|| DbError::NotFound)?;
+async fn record_proposal(pool: &PgPool, info: ReleaseInfo) -> Result<String, DbError> {
+    let sha256_amd64 = info.digests.get("amd64").cloned().unwrap_or_default();
+    let sha256_arm64 = info.digests.get("arm64").cloned().unwrap_or_default();
     let now = Utc::now();
-    if row.browser_engine_version == info.version {
-        // Already pinned — just record the check.
-        let mut values = crate::models::setting::values_from(&row);
-        values.browser_engine_last_check_at = Some(now);
-        values.browser_engine_last_check_result = format!("up to date: {}", info.version);
-        crate::models::setting::upsert(pool, values).await?;
-        return Ok(format!("up to date: {}", info.version));
+
+    let mut tx = pool.begin().await?;
+    let row: Option<EngineStateRow> = sqlx::query_as(
+        "SELECT browser_engine_version, browser_engine_sha256_amd64, \
+                browser_engine_sha256_arm64, browser_engine_dismissed_version, \
+                browser_engine_dismissed_sha256_amd64, browser_engine_dismissed_sha256_arm64 \
+         FROM settings WHERE id = $1 FOR UPDATE",
+    )
+    .bind(crate::models::setting::SETTINGS_SINGLETON_ID)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let row = row.ok_or(DbError::NotFound)?;
+
+    let same_as_pin = row.browser_engine_version == info.version
+        && row.browser_engine_sha256_amd64 == sha256_amd64
+        && row.browser_engine_sha256_arm64 == sha256_arm64;
+    let dismissed = row.browser_engine_dismissed_version == info.version
+        && row.browser_engine_dismissed_sha256_amd64 == sha256_amd64
+        && row.browser_engine_dismissed_sha256_arm64 == sha256_arm64;
+
+    let (result, proposal_version, proposal_at, digest_changed) = if same_as_pin {
+        (format!("up to date: {}", info.version), "", None, false)
+    } else if dismissed {
+        (format!("dismissed: {}", info.version), "", None, false)
+    } else {
+        let digest_changed = row.browser_engine_version == info.version;
+        if digest_changed {
+            tracing::warn!(
+                "browser engine digest_changed for {}: pinned amd64={} arm64={}, \
+                 proposed amd64={} arm64={}",
+                info.version,
+                row.browser_engine_sha256_amd64,
+                row.browser_engine_sha256_arm64,
+                sha256_amd64,
+                sha256_arm64
+            );
+        }
+        let result = if digest_changed {
+            format!("proposed: {} (digest changed)", info.version)
+        } else {
+            format!("proposed: {}", info.version)
+        };
+        (result, info.version.as_str(), Some(now), digest_changed)
+    };
+
+    let proposal_amd64: &str = if proposal_version.is_empty() {
+        ""
+    } else {
+        &sha256_amd64
+    };
+    let proposal_arm64: &str = if proposal_version.is_empty() {
+        ""
+    } else {
+        &sha256_arm64
+    };
+    sqlx::query(
+        "UPDATE settings SET \
+            browser_engine_last_check_at = $1, \
+            browser_engine_last_check_result = $2, \
+            browser_engine_proposal_version = $3, \
+            browser_engine_proposal_sha256_amd64 = $4, \
+            browser_engine_proposal_sha256_arm64 = $5, \
+            browser_engine_proposal_at = $6, \
+            browser_engine_proposal_digest_changed = $7 \
+         WHERE id = $8",
+    )
+    .bind(now)
+    .bind(&result)
+    .bind(proposal_version)
+    .bind(proposal_amd64)
+    .bind(proposal_arm64)
+    .bind(proposal_at)
+    .bind(digest_changed)
+    .bind(crate::models::setting::SETTINGS_SINGLETON_ID)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(result)
+}
+
+/// Approve the current proposal when the supplied coordinates match it
+/// exactly; updates the pin and clears the proposal in one transaction.
+pub async fn approve_proposal(
+    pool: &PgPool,
+    version: &str,
+    sha256_amd64: &str,
+    sha256_arm64: &str,
+    updated_by: Option<Uuid>,
+) -> Result<ApprovedPin, DbError> {
+    let mut tx = pool.begin().await?;
+    let row: Option<ApprovalRow> = sqlx::query_as(
+        "SELECT browser_engine_version, browser_engine_sha256_amd64, \
+                browser_engine_sha256_arm64, browser_engine_proposal_version, \
+                browser_engine_proposal_sha256_amd64, browser_engine_proposal_sha256_arm64 \
+         FROM settings WHERE id = $1 FOR UPDATE",
+    )
+    .bind(crate::models::setting::SETTINGS_SINGLETON_ID)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let row = row.ok_or(DbError::NotFound)?;
+    if row.browser_engine_proposal_version.is_empty() {
+        tx.rollback().await?;
+        return Err(DbError::Conflict(
+            "no browser engine proposal to approve".into(),
+        ));
     }
-    let mut values = crate::models::setting::values_from(&row);
-    values.browser_engine_version = info.version.clone();
-    values.browser_engine_sha256_amd64 = info.digests.get("amd64").cloned().unwrap_or_default();
-    values.browser_engine_sha256_arm64 = info.digests.get("arm64").cloned().unwrap_or_default();
-    values.browser_engine_last_check_at = Some(now);
-    values.browser_engine_last_check_result = format!("updated to {}", info.version);
-    crate::models::setting::upsert(pool, values).await?;
-    Ok(format!("updated to {}", info.version))
+    if row.browser_engine_proposal_version != version
+        || row.browser_engine_proposal_sha256_amd64 != sha256_amd64
+        || row.browser_engine_proposal_sha256_arm64 != sha256_arm64
+    {
+        tx.rollback().await?;
+        return Err(DbError::Conflict(
+            "browser engine proposal does not match the current proposal".into(),
+        ));
+    }
+    let now = Utc::now();
+    sqlx::query(
+        "UPDATE settings SET \
+            browser_engine_version = $1, \
+            browser_engine_sha256_amd64 = $2, \
+            browser_engine_sha256_arm64 = $3, \
+            browser_engine_proposal_version = '', \
+            browser_engine_proposal_sha256_amd64 = '', \
+            browser_engine_proposal_sha256_arm64 = '', \
+            browser_engine_proposal_at = NULL, \
+            browser_engine_proposal_digest_changed = false, \
+            updated_at = $4, \
+            updated_by = $5 \
+         WHERE id = $6",
+    )
+    .bind(version)
+    .bind(sha256_amd64)
+    .bind(sha256_arm64)
+    .bind(now)
+    .bind(updated_by)
+    .bind(crate::models::setting::SETTINGS_SINGLETON_ID)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(ApprovedPin {
+        old_version: row.browser_engine_version,
+        old_sha256_amd64: row.browser_engine_sha256_amd64,
+        old_sha256_arm64: row.browser_engine_sha256_arm64,
+        new_version: version.to_owned(),
+        new_sha256_amd64: sha256_amd64.to_owned(),
+        new_sha256_arm64: sha256_arm64.to_owned(),
+    })
+}
+
+/// Dismiss the current proposal when the supplied coordinates match it
+/// exactly, and remember its content so the same release is not proposed
+/// again.
+pub async fn dismiss_proposal(
+    pool: &PgPool,
+    version: &str,
+    sha256_amd64: &str,
+    sha256_arm64: &str,
+) -> Result<(), DbError> {
+    let mut tx = pool.begin().await?;
+    let row: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT browser_engine_proposal_version, browser_engine_proposal_sha256_amd64, \
+                browser_engine_proposal_sha256_arm64 \
+         FROM settings WHERE id = $1 FOR UPDATE",
+    )
+    .bind(crate::models::setting::SETTINGS_SINGLETON_ID)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let (proposal_version, proposal_amd64, proposal_arm64) = row.ok_or(DbError::NotFound)?;
+    if proposal_version.is_empty() {
+        tx.rollback().await?;
+        return Err(DbError::Conflict(
+            "no browser engine proposal to dismiss".into(),
+        ));
+    }
+    if proposal_version != version
+        || proposal_amd64 != sha256_amd64
+        || proposal_arm64 != sha256_arm64
+    {
+        tx.rollback().await?;
+        return Err(DbError::Conflict(
+            "browser engine proposal does not match the current proposal".into(),
+        ));
+    }
+    sqlx::query(
+        "UPDATE settings SET \
+            browser_engine_dismissed_version = $1, \
+            browser_engine_dismissed_sha256_amd64 = $2, \
+            browser_engine_dismissed_sha256_arm64 = $3, \
+            browser_engine_proposal_version = '', \
+            browser_engine_proposal_sha256_amd64 = '', \
+            browser_engine_proposal_sha256_arm64 = '', \
+            browser_engine_proposal_at = NULL, \
+            browser_engine_proposal_digest_changed = false, \
+            updated_at = $4 \
+         WHERE id = $5",
+    )
+    .bind(version)
+    .bind(sha256_amd64)
+    .bind(sha256_arm64)
+    .bind(Utc::now())
+    .bind(crate::models::setting::SETTINGS_SINGLETON_ID)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// The HTTP client used for every engine download.
@@ -596,5 +828,195 @@ mod tests {
     fn sha256_hex(data: &str) -> String {
         use sha2::Digest;
         crate::security::hex_encode(&sha2::Sha256::digest(data.as_bytes()))
+    }
+
+    async fn fresh_pool() -> Option<(PgPool, tokio::sync::MutexGuard<'static, ()>)> {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return None;
+        };
+        let guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = crate::db::connect(&url, 4).await.expect("connect");
+        sqlx::query("DROP SCHEMA public CASCADE")
+            .execute(&pool)
+            .await
+            .expect("drop schema");
+        sqlx::query("CREATE SCHEMA public")
+            .execute(&pool)
+            .await
+            .expect("create schema");
+        crate::db::run_migrations(&pool).await.expect("migrations");
+        Some((pool, guard))
+    }
+
+    async fn mount_release(
+        version: &str,
+        amd64_body: &str,
+        arm64_body: &str,
+    ) -> (MockServer, String) {
+        let server = MockServer::start().await;
+        let base = server.uri();
+        Mock::given(method("GET"))
+            .and(path("/release.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "tag_name": version,
+                "assets": [
+                    {"name": "obscura-x86_64-linux.tar.gz",
+                     "browser_download_url": format!("{base}/obscura-x86_64-linux.tar.gz")},
+                    {"name": "obscura-aarch64-linux.tar.gz",
+                     "browser_download_url": format!("{base}/obscura-aarch64-linux.tar.gz")}
+                ]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/obscura-x86_64-linux.tar.gz"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(amd64_body))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/obscura-aarch64-linux.tar.gz"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(arm64_body))
+            .mount(&server)
+            .await;
+        (server, format!("{base}/release.json"))
+    }
+
+    async fn seed_pin(pool: &PgPool, version: &str, amd64: &str, arm64: &str) {
+        crate::models::setting::upsert(
+            pool,
+            crate::models::setting::SettingValues {
+                browser_engine_version: version.into(),
+                browser_engine_sha256_amd64: amd64.into(),
+                browser_engine_sha256_arm64: arm64.into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn check_records_proposal_without_changing_pin() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        seed_pin(&pool, "v0.2.4", &"a".repeat(64), &"b".repeat(64)).await;
+        let expected_amd = sha256_hex("amd64-v0.2.5");
+        let expected_arm = sha256_hex("arm64-v0.2.5");
+        let (server, url) = mount_release("v0.2.5", "amd64-v0.2.5", "arm64-v0.2.5").await;
+
+        let result = check_for_update_with(&pool, &url, &test_policy())
+            .await
+            .expect("check");
+        assert!(result.contains("v0.2.5"), "{result}");
+        drop(server);
+
+        let row = crate::models::setting::get_settings_row(&pool)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.browser_engine_version, "v0.2.4");
+        assert_eq!(row.browser_engine_sha256_amd64, "a".repeat(64));
+        assert_eq!(row.browser_engine_sha256_arm64, "b".repeat(64));
+        assert_eq!(row.browser_engine_proposal_version, "v0.2.5");
+        assert_eq!(row.browser_engine_proposal_sha256_amd64, expected_amd);
+        assert_eq!(row.browser_engine_proposal_sha256_arm64, expected_arm);
+        assert!(row.browser_engine_proposal_at.is_some());
+        assert!(!row.browser_engine_proposal_digest_changed);
+        assert!(row.browser_engine_last_check_result.contains("proposed"));
+    }
+
+    #[tokio::test]
+    async fn check_same_version_and_digests_creates_no_proposal() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let amd = sha256_hex("amd64-v0.2.4");
+        let arm = sha256_hex("arm64-v0.2.4");
+        seed_pin(&pool, "v0.2.4", &amd, &arm).await;
+        let (server, url) = mount_release("v0.2.4", "amd64-v0.2.4", "arm64-v0.2.4").await;
+
+        let result = check_for_update_with(&pool, &url, &test_policy())
+            .await
+            .expect("check");
+        assert_eq!(result, "up to date: v0.2.4");
+        drop(server);
+
+        let row = crate::models::setting::get_settings_row(&pool)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.browser_engine_version, "v0.2.4");
+        assert_eq!(row.browser_engine_proposal_version, "");
+        assert!(row.browser_engine_proposal_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn check_flags_digest_changed_for_same_version() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        seed_pin(&pool, "v0.2.4", &"a".repeat(64), &"b".repeat(64)).await;
+        let new_amd = sha256_hex("tampered-amd64");
+        let new_arm = sha256_hex("tampered-arm64");
+        let (server, url) = mount_release("v0.2.4", "tampered-amd64", "tampered-arm64").await;
+
+        let result = check_for_update_with(&pool, &url, &test_policy())
+            .await
+            .expect("check");
+        assert!(result.contains("digest changed"), "{result}");
+        drop(server);
+
+        let row = crate::models::setting::get_settings_row(&pool)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.browser_engine_version, "v0.2.4");
+        assert_eq!(row.browser_engine_sha256_amd64, "a".repeat(64));
+        assert_eq!(row.browser_engine_sha256_arm64, "b".repeat(64));
+        assert_eq!(row.browser_engine_proposal_version, "v0.2.4");
+        assert_eq!(row.browser_engine_proposal_sha256_amd64, new_amd);
+        assert_eq!(row.browser_engine_proposal_sha256_arm64, new_arm);
+        assert!(row.browser_engine_proposal_digest_changed);
+    }
+
+    #[tokio::test]
+    async fn dismiss_clears_proposal_and_is_remembered() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        seed_pin(&pool, "v0.2.4", &"a".repeat(64), &"b".repeat(64)).await;
+        let amd = sha256_hex("amd64-v0.2.5");
+        let arm = sha256_hex("arm64-v0.2.5");
+        let (server, url) = mount_release("v0.2.5", "amd64-v0.2.5", "arm64-v0.2.5").await;
+        check_for_update_with(&pool, &url, &test_policy())
+            .await
+            .expect("check");
+
+        dismiss_proposal(&pool, "v0.2.5", &amd, &arm).await.unwrap();
+        let row = crate::models::setting::get_settings_row(&pool)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.browser_engine_proposal_version, "");
+        assert_eq!(row.browser_engine_proposal_sha256_amd64, "");
+        assert!(row.browser_engine_proposal_at.is_none());
+        assert_eq!(row.browser_engine_dismissed_version, "v0.2.5");
+        assert_eq!(row.browser_engine_dismissed_sha256_amd64, amd);
+        assert_eq!(row.browser_engine_dismissed_sha256_arm64, arm);
+
+        // The next check sees the same content and does not repropose it.
+        let result = check_for_update_with(&pool, &url, &test_policy())
+            .await
+            .expect("check");
+        assert!(result.contains("dismissed"), "{result}");
+        drop(server);
+        let row = crate::models::setting::get_settings_row(&pool)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.browser_engine_proposal_version, "");
+        assert_eq!(row.browser_engine_version, "v0.2.4");
     }
 }

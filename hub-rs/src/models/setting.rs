@@ -32,7 +32,11 @@ const COLUMNS: &str = "id, target_worker_version, target_release_repo, allowed_r
                       browser_engine_version, browser_engine_sha256_amd64, \
                       browser_engine_sha256_arm64, browser_engine_auto_update, \
                       browser_engine_check_time, browser_engine_last_check_at, \
-                      browser_engine_last_check_result, backup_age_recipient, \
+                      browser_engine_last_check_result, browser_engine_proposal_version, \
+                      browser_engine_proposal_sha256_amd64, browser_engine_proposal_sha256_arm64, \
+                      browser_engine_proposal_at, browser_engine_proposal_digest_changed, \
+                      browser_engine_dismissed_version, browser_engine_dismissed_sha256_amd64, \
+                      browser_engine_dismissed_sha256_arm64, backup_age_recipient, \
                       backup_allow_unencrypted";
 
 /// Fleet-wide configuration (one row).
@@ -122,9 +126,28 @@ pub struct Setting {
     #[serde(default)]
     pub browser_engine_last_check_at: Option<DateTime<Utc>>,
     /// Human-readable result of the last check ("up to date: v0.2.4",
-    /// "updated to v0.2.5", or an error message).
+    /// "proposed: v0.2.5", or an error message).
     #[serde(default)]
     pub browser_engine_last_check_result: String,
+    /// Unapproved candidate release recorded by a check (migrations/0014).
+    #[serde(default)]
+    pub browser_engine_proposal_version: String,
+    #[serde(default)]
+    pub browser_engine_proposal_sha256_amd64: String,
+    #[serde(default)]
+    pub browser_engine_proposal_sha256_arm64: String,
+    #[serde(default)]
+    pub browser_engine_proposal_at: Option<DateTime<Utc>>,
+    /// True when the proposal has the pinned version but different digests.
+    #[serde(default)]
+    pub browser_engine_proposal_digest_changed: bool,
+    /// Content the admin dismissed, so the same release is not proposed again.
+    #[serde(default)]
+    pub browser_engine_dismissed_version: String,
+    #[serde(default)]
+    pub browser_engine_dismissed_sha256_amd64: String,
+    #[serde(default)]
+    pub browser_engine_dismissed_sha256_arm64: String,
 }
 
 fn default_browser_engine_check_time() -> String {
@@ -539,6 +562,14 @@ mod tests {
             browser_engine_check_time: "03:00".to_owned(),
             browser_engine_last_check_at: None,
             browser_engine_last_check_result: String::new(),
+            browser_engine_proposal_version: String::new(),
+            browser_engine_proposal_sha256_amd64: String::new(),
+            browser_engine_proposal_sha256_arm64: String::new(),
+            browser_engine_proposal_at: None,
+            browser_engine_proposal_digest_changed: false,
+            browser_engine_dismissed_version: String::new(),
+            browser_engine_dismissed_sha256_amd64: String::new(),
+            browser_engine_dismissed_sha256_arm64: String::new(),
         };
         assert_eq!(
             s.allowed_release_domains_vec(),
