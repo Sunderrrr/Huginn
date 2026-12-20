@@ -185,7 +185,9 @@ impl ObscuraProcess {
     /// MainPID of the unit (from systemd), for E2E sandbox checks.
     #[cfg(test)]
     pub(crate) async fn main_pid(&self) -> Option<u32> {
-        unit_main_pid(&self.unit_full).await
+        unit_identity(&self.unit_full)
+            .await
+            .and_then(|identity| identity.main_pid)
     }
 
     /// Graceful shutdown: `systemctl stop` the unit (KillMode=control-group).
@@ -425,8 +427,8 @@ pub(crate) fn filter_resolvers(resolvers: &[IpAddr]) -> Result<Vec<IpAddr>, Stri
     Ok(kept)
 }
 
-fn system_resolvers() -> Result<Vec<String>, String> {
-    let text = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+fn system_resolvers(resolv_conf: &Path) -> Result<Vec<String>, String> {
+    let text = std::fs::read_to_string(resolv_conf).unwrap_or_default();
     let kept = filter_resolvers(&parse_resolv_ips(&text))?;
     Ok(kept.into_iter().map(resolver_cidr).collect())
 }
@@ -676,33 +678,46 @@ pub(crate) fn pids_of_socket_inode(inode: u64) -> Option<Vec<u32>> {
     Some(pids)
 }
 
-/// Whether a pid's cgroup line names `unit_full` as a suffix path component.
-pub(crate) fn cgroup_names_unit(cgroup_text: &str, unit_full: &str) -> bool {
-    let suffix = format!("/{unit_full}");
+/// Whether a pid's unified cgroup (`0::` line) is exactly `control_group`.
+pub(crate) fn cgroup_names_unit(cgroup_text: &str, control_group: &str) -> bool {
+    let control_group = control_group.trim();
+    if control_group.is_empty() {
+        return false;
+    }
     cgroup_text.lines().any(|line| {
-        let path = line.rsplit_once(':').map(|(_, p)| p).unwrap_or(line);
-        path == suffix || path.ends_with(&suffix)
+        line.strip_prefix("0::")
+            .is_some_and(|path| path == control_group)
     })
 }
 
 /// Ok(true) when pid belongs to the unit (MainPID or cgroup), Ok(false) when
 /// it is definitely foreign, Err when membership cannot be determined.
-fn pid_unit_membership(pid: u32, unit_full: &str, main_pid: Option<u32>) -> Result<bool, String> {
+fn pid_unit_membership(
+    pid: u32,
+    control_group: Option<&str>,
+    main_pid: Option<u32>,
+) -> Result<bool, String> {
     if main_pid == Some(pid) {
         return Ok(true);
     }
+    let control_group = control_group
+        .map(str::trim)
+        .filter(|cg| !cg.is_empty())
+        .ok_or_else(|| "the unit ControlGroup is empty or unknown".to_owned())?;
     let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
         .map_err(|e| format!("cannot read /proc/{pid}/cgroup: {e}"))?;
-    Ok(cgroup_names_unit(&cgroup, unit_full))
+    Ok(cgroup_names_unit(&cgroup, control_group))
 }
 
 /// Verify every listening socket on `address:port` belongs to `unit_full`
-/// (MainPID via systemd, or the unit's cgroup). An unknown answer fails.
+/// (MainPID via systemd, or the unit's exact ControlGroup path). An unknown
+/// answer fails.
 pub(crate) fn verify_port_ownership(
     address: Ipv4Addr,
     port: u16,
     unit_full: &str,
     main_pid: Option<u32>,
+    control_group: Option<&str>,
 ) -> Result<(), String> {
     let inodes = listening_socket_inodes(address, port).ok_or_else(|| {
         format!("cannot verify the CDP port {address}:{port}: /proc/net/tcp is unreadable")
@@ -726,7 +741,7 @@ pub(crate) fn verify_port_ownership(
         }
         for pid in pids {
             saw_owner = true;
-            match pid_unit_membership(pid, unit_full, main_pid) {
+            match pid_unit_membership(pid, control_group, main_pid) {
                 Ok(true) => {}
                 Ok(false) => {
                     return Err(format!(
@@ -751,28 +766,53 @@ pub(crate) fn verify_port_ownership(
     Ok(())
 }
 
+/// Why `connect_from_timeout` failed.
+#[derive(Debug)]
+pub(crate) enum ConnectError {
+    /// The connect attempt timed out (or ETIMEDOUT): packets may be dropped.
+    Timeout,
+    /// Any other error (socket creation, bind, refused, unreachable).
+    Other(String),
+}
+
 /// Probe whether the unit's network filter is active by trying a TCP
 /// connection from `127.0.0.1` to the task address. With the BPF filter in
-/// place the packet is dropped, so a timeout or error is expected. A
-/// successful connection means the filter is missing: fail closed.
+/// place the packet is dropped, so a timeout is expected. A successful
+/// connection means the filter is missing; any other error means the probe
+/// itself is inconclusive. Both fail closed.
 /// `127.0.0.1` is never in `IPAddressAllow` (task addresses live in
 /// `127.64.0.0/10` and the resolver filter refuses `127.0.0.1`), so this
 /// probe remains valid.
 pub(crate) async fn verify_network_filter(address: Ipv4Addr, port: u16) -> Result<(), String> {
-    match connect_from_timeout(
+    verify_network_filter_from(
         Ipv4Addr::LOCALHOST,
         address,
         port,
         Duration::from_millis(300),
     )
     .await
-    {
+}
+
+pub(crate) async fn verify_network_filter_from(
+    source: Ipv4Addr,
+    address: Ipv4Addr,
+    port: u16,
+    timeout: Duration,
+) -> Result<(), String> {
+    network_filter_outcome(connect_from_timeout(source, address, port, timeout).await)
+}
+
+pub(crate) fn network_filter_outcome(
+    result: Result<TcpStream, ConnectError>,
+) -> Result<(), String> {
+    match result {
         Ok(_stream) => Err(
             "browser sandbox network filter is not active on this host; refusing to run the \
              browser engine"
                 .to_owned(),
         ),
-        Err(_) => Ok(()),
+        Err(ConnectError::Timeout) => Ok(()),
+        Err(ConnectError::Other(e)) => Err(format!("could not check the network filter: {e}")),
     }
 }
 
@@ -801,11 +841,32 @@ fn parse_systemctl_value(output: &str, key: &str) -> Option<String> {
     None
 }
 
-async fn unit_main_pid(unit_full: &str) -> Option<u32> {
+struct UnitIdentity {
+    main_pid: Option<u32>,
+    control_group: Option<String>,
+}
+
+fn parse_unit_identity(output: &str) -> UnitIdentity {
+    UnitIdentity {
+        main_pid: parse_systemctl_value(output, "MainPID")
+            .and_then(|raw| raw.parse::<u32>().ok())
+            .filter(|&pid| pid != 0),
+        control_group: parse_systemctl_value(output, "ControlGroup")
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty()),
+    }
+}
+
+async fn unit_identity(unit_full: &str) -> Option<UnitIdentity> {
     let out = tokio::time::timeout(
         Duration::from_secs(5),
         Command::new("systemctl")
-            .args(["show", "--property=MainPID", "--value", unit_full])
+            .args([
+                "show",
+                "--property=MainPID",
+                "--property=ControlGroup",
+                unit_full,
+            ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -817,12 +878,7 @@ async fn unit_main_pid(unit_full: &str) -> Option<u32> {
     if !out.status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let raw = parse_systemctl_value(&text, "MainPID")?;
-    match raw.parse::<u32>().ok()? {
-        0 => None,
-        pid => Some(pid),
-    }
+    Some(parse_unit_identity(&String::from_utf8_lossy(&out.stdout)))
 }
 
 async fn unit_active_state(unit_full: &str) -> Option<String> {
@@ -999,7 +1055,7 @@ async fn connect_from(
     source: Ipv4Addr,
     destination: Ipv4Addr,
     port: u16,
-) -> Result<TcpStream, String> {
+) -> Result<TcpStream, ConnectError> {
     connect_from_timeout(source, destination, port, Duration::from_millis(500)).await
 }
 
@@ -1008,18 +1064,25 @@ async fn connect_from_timeout(
     destination: Ipv4Addr,
     port: u16,
     timeout: Duration,
-) -> Result<TcpStream, String> {
-    let socket = TcpSocket::new_v4().map_err(|e| format!("create tcp socket: {e}"))?;
+) -> Result<TcpStream, ConnectError> {
+    let socket =
+        TcpSocket::new_v4().map_err(|e| ConnectError::Other(format!("create tcp socket: {e}")))?;
     socket
         .bind(SocketAddr::new(IpAddr::V4(source), 0))
-        .map_err(|e| format!("bind source {source}: {e}"))?;
-    tokio::time::timeout(
+        .map_err(|e| ConnectError::Other(format!("bind source {source}: {e}")))?;
+    match tokio::time::timeout(
         timeout,
         socket.connect(SocketAddr::new(IpAddr::V4(destination), port)),
     )
     .await
-    .map_err(|_| format!("connect {destination}:{port} timed out"))?
-    .map_err(|e| format!("connect {destination}:{port}: {e}"))
+    {
+        Err(_) => Err(ConnectError::Timeout),
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::TimedOut => Err(ConnectError::Timeout),
+        Ok(Err(e)) => Err(ConnectError::Other(format!(
+            "connect {destination}:{port}: {e}"
+        ))),
+    }
 }
 
 /// Start `obscura serve --host <task-address> --port <ephemeral> --workers 1
@@ -1028,15 +1091,29 @@ async fn connect_from_timeout(
 /// task address accepts connections and verifies the listening socket belongs
 /// to this unit. Every failure stops the unit and removes the token file.
 pub async fn spawn_obscura(opts: ObscuraSpawn, state_dir: &str) -> Result<ObscuraProcess, String> {
-    spawn_obscura_in(opts, state_dir, Path::new("/run")).await
+    spawn_obscura_in(
+        opts,
+        state_dir,
+        Path::new("/run"),
+        Path::new("/etc/resolv.conf"),
+    )
+    .await
 }
 
 pub(crate) async fn spawn_obscura_in(
     opts: ObscuraSpawn,
     state_dir: &str,
     env_parent: &Path,
+    resolv_conf: &Path,
 ) -> Result<ObscuraProcess, String> {
-    spawn_obscura_with_launch_timeout(opts, state_dir, env_parent, SYSTEMD_RUN_TIMEOUT).await
+    spawn_obscura_with_launch_timeout(
+        opts,
+        state_dir,
+        env_parent,
+        SYSTEMD_RUN_TIMEOUT,
+        resolv_conf,
+    )
+    .await
 }
 
 pub(crate) async fn spawn_obscura_with_launch_timeout(
@@ -1044,9 +1121,10 @@ pub(crate) async fn spawn_obscura_with_launch_timeout(
     state_dir: &str,
     env_parent: &Path,
     launch_timeout: Duration,
+    resolv_conf: &Path,
 ) -> Result<ObscuraProcess, String> {
     let systemd_run = require_sandbox_support()?;
-    let resolvers = system_resolvers()?;
+    let resolvers = system_resolvers(resolv_conf)?;
     let unit_short = resolve_unit_short(&opts.task_id)?;
     let bin = ensure_obscura_installed(state_dir)?;
     let engine_dir = bin
@@ -1133,8 +1211,12 @@ pub(crate) async fn spawn_obscura_with_launch_timeout(
     let mut last_state_check = tokio::time::Instant::now();
     loop {
         if connect_from(address, address, port).await.is_ok() {
-            let main_pid = unit_main_pid(&unit_full).await;
-            match verify_port_ownership(address, port, &unit_full, main_pid) {
+            let identity = unit_identity(&unit_full).await;
+            let main_pid = identity.as_ref().and_then(|identity| identity.main_pid);
+            let control_group = identity
+                .as_ref()
+                .and_then(|identity| identity.control_group.as_deref());
+            match verify_port_ownership(address, port, &unit_full, main_pid, control_group) {
                 Ok(()) => {
                     if let Err(e) = verify_network_filter(address, port).await {
                         process.kill().await;
