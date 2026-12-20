@@ -4,7 +4,7 @@
   try {
     document.documentElement.dataset.theme =
       localStorage.getItem("huginn.theme") || "dark";
-  } catch (e) {
+  } catch {
     document.documentElement.dataset.theme = "dark";
   }
 })();
