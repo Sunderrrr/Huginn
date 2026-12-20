@@ -156,6 +156,10 @@ never performs, and the path it does use — signature **verification**
 `subtle::ConstantTimeEq` and is accumulated without early exit. The
 `audit.toml` comment now states this.
 
+**Fixed later:** the hub moved to `rsa` 0.10, which fixes
+`RUSTSEC-2023-0071`. The ignore stays only for the unused `rsa` 0.9 entry that
+sqlx 0.8 keeps in `Cargo.lock`.
+
 ## 8. Limitations
 
 - No DAST (OWASP ZAP) — no dedicated staging environment was available; the audit used live-PostgreSQL integration tests instead.

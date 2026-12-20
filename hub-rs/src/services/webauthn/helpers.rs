@@ -545,7 +545,7 @@ pub(super) fn verify_signature(
             // (DigestInfo prefix is added internally) — same EMSA-PKCS1-v1_5
             // over SHA-256 as `cryptography`'s PKCS1v15()+SHA256 verify.
             let hashed = sha256(data);
-            key.verify(Pkcs1v15Sign::new::<sha2::Sha256>(), &hashed, signature)
+            key.verify(Pkcs1v15Sign::new::<rsa::sha2::Sha256>(), &hashed, signature)
                 .map_err(|_| "Could not verify authentication signature".to_string())
         }
         (KeyMaterial::Okp { x }, -8) => {
@@ -578,11 +578,28 @@ pub(super) fn p256_verifying_key(x: &[u8], y: &[u8]) -> Result<p256::ecdsa::Veri
     Ok(p256::ecdsa::VerifyingKey::from(key))
 }
 
-pub(super) fn rsa_verifying_key(n: &[u8], e: &[u8]) -> Result<rsa::RsaPublicKey, String> {
-    use rsa::{BigUint, RsaPublicKey};
-    let n = BigUint::from_bytes_be(n);
-    let e = BigUint::from_bytes_be(e);
-    RsaPublicKey::new(n, e).map_err(|err| format!("Could not build RSA public key: {err}"))
+fn rsa_integer(bytes: &[u8]) -> Result<rsa::BoxedUint, String> {
+    let bytes = match bytes.iter().position(|&byte| byte != 0) {
+        Some(start) => &bytes[start..],
+        None => &[],
+    };
+    if bytes.is_empty() {
+        return Err("RSA integer was empty or zero".into());
+    }
+    let bits = bytes
+        .len()
+        .checked_mul(8)
+        .filter(|&bits| bits <= rsa::PublicKey::MAX_SIZE)
+        .and_then(|bits| u32::try_from(bits).ok())
+        .ok_or_else(|| "RSA integer was too large".to_string())?;
+    rsa::BoxedUint::from_be_slice(bytes, bits)
+        .map_err(|err| format!("Could not decode RSA integer: {err}"))
+}
+
+pub(super) fn rsa_verifying_key(n: &[u8], e: &[u8]) -> Result<rsa::PublicKey, String> {
+    let n = rsa_integer(n)?;
+    let e = rsa_integer(e)?;
+    rsa::PublicKey::new(n, e).map_err(|err| format!("Could not build RSA public key: {err}"))
 }
 
 pub(super) fn ed25519_verifying_key(x: &[u8]) -> Result<ed25519_dalek::VerifyingKey, String> {
@@ -634,6 +651,92 @@ mod tests {
         // …and the malformed key itself cannot verify anything (parity with
         // py_webauthn's `decode_credential_public_key` rejecting string kty).
         assert!(decode_credential_public_key(&attested.credential_public_key).is_err());
+    }
+
+    fn rsa_test_key(bits: usize) -> (rsa::PrivateKey, Vec<u8>, Vec<u8>) {
+        use rsa::traits::PublicKeyParts;
+        let signing = crate::services::webauthn::test_support::generate_rsa_key(bits);
+        let public = signing.to_public_key();
+        (
+            signing,
+            public.n_bytes().to_vec(),
+            public.e_bytes().to_vec(),
+        )
+    }
+
+    fn sign_rs256(signing: &rsa::PrivateKey, data: &[u8]) -> Vec<u8> {
+        let hashed = sha256(data);
+        signing
+            .sign(
+                rsa::pkcs1v15::Pkcs1v15Sign::new::<rsa::sha2::Sha256>(),
+                &hashed,
+            )
+            .unwrap()
+    }
+
+    fn verify_rsa(n: &[u8], e: &[u8], signature: &[u8], data: &[u8]) -> Result<(), String> {
+        let decoded = DecodedKey {
+            alg: -257,
+            key: KeyMaterial::Rsa {
+                n: n.to_vec(),
+                e: e.to_vec(),
+            },
+        };
+        verify_signature(&decoded, signature, data)
+    }
+
+    #[test]
+    fn rs256_signature_accepted_for_2048_and_3072_bit_keys() {
+        let message = b"authenticatorData || SHA256(clientDataJSON)";
+        for bits in [2048, 3072] {
+            let (signing, n, e) = rsa_test_key(bits);
+            let signature = sign_rs256(&signing, message);
+            verify_rsa(&n, &e, &signature, message)
+                .unwrap_or_else(|err| panic!("{bits}-bit RS256 signature rejected: {err}"));
+        }
+    }
+
+    #[test]
+    fn rs256_rejects_modified_signature_message_and_other_key() {
+        let message = b"authenticatorData || SHA256(clientDataJSON)";
+        let (signing, n, e) = rsa_test_key(2048);
+        let signature = sign_rs256(&signing, message);
+        verify_rsa(&n, &e, &signature, message).expect("valid signature must verify");
+
+        let mut modified_signature = signature.clone();
+        modified_signature[0] ^= 0x01;
+        assert!(verify_rsa(&n, &e, &modified_signature, message).is_err());
+
+        assert!(verify_rsa(&n, &e, &signature, b"another message").is_err());
+
+        let (_other_signing, other_n, other_e) = rsa_test_key(2048);
+        assert!(verify_rsa(&other_n, &other_e, &signature, message).is_err());
+    }
+
+    #[test]
+    fn rs256_modulus_with_leading_zero_is_accepted() {
+        let message = b"authenticatorData || SHA256(clientDataJSON)";
+        let (signing, n, e) = rsa_test_key(2048);
+        let signature = sign_rs256(&signing, message);
+        let mut padded_n = vec![0x00];
+        padded_n.extend_from_slice(&n);
+        verify_rsa(&padded_n, &e, &signature, message)
+            .expect("leading zero in modulus must be ignored");
+    }
+
+    #[test]
+    fn rs256_malformed_modulus_and_exponent_return_errors() {
+        let message = b"authenticatorData || SHA256(clientDataJSON)";
+        let (signing, n, e) = rsa_test_key(2048);
+        let signature = sign_rs256(&signing, message);
+
+        // Empty modulus and empty exponent.
+        assert!(verify_rsa(&[], &e, &signature, message).is_err());
+        assert!(verify_rsa(&n, &[], &signature, message).is_err());
+        // Tiny modulus (15) and an oversized 8200-bit modulus.
+        assert!(verify_rsa(&[0x0f], &e, &signature, message).is_err());
+        let huge_n = vec![0xff; 1025];
+        assert!(verify_rsa(&huge_n, &e, &signature, message).is_err());
     }
 
     fn hex_decode(hex: &str) -> Vec<u8> {

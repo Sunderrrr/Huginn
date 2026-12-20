@@ -91,17 +91,19 @@ infrastructure: lock down the hub, use TLS, and keep the audit log.
 - The worker writes its credentials file with `0600` permissions.
 
 ### Cryptography
-- The signing stack is **pure Rust**: HS256 tokens (hand-rolled, PyJWT-compatible
-  claim order), Argon2id passwords, and an `aws_lc_rs`-backed verifier for the
-  OIDC/RS256 and ES256 id_tokens. No C library is compiled into the hub
-  binary.
+- The signing stack uses pure Rust for HS256 tokens (hand-rolled,
+  PyJWT-compatible claim order) and Argon2id passwords. OIDC/RS256 and ES256
+  id_token verification is backed by `aws_lc_rs`, which compiles a C library
+  into the hub binary and needs a C toolchain (`cmake`) at build time.
 - The elliptic-curve stack is on `crypto-bigint` ≥ 0.7.6 (the release that
   fixed the constant-time issues of RUSTSEC-2026-0387) — `p256` 0.14 for the
   WebAuthn ES256 path.
-- RSA is used only to **verify** WebAuthn RS256 attestations. That path is
-  constant-time (`rsa`'s PKCS#1 v1.5 verification compares every byte with
-  `subtle::ConstantTimeEq` and has no early exit), and the hub never performs
-  RSA decryption, which is what the Marvin attack (RUSTSEC-2023-0071) targets.
+- RSA is used only to **verify** WebAuthn RS256 attestations, through the
+  `pkcs1v15` feature of `rsa` 0.10 (the release that fixes RUSTSEC-2023-0071).
+  The hub never performs RSA decryption. Key sizes follow the crate defaults:
+  0.10 requires a modulus of at least 1024 bits and accepts up to 8192 bits,
+  where 0.9 had no minimum and accepted up to 4096 bits. Existing 2048 and
+  3072-bit passkeys and the previous 4096-bit maximum remain accepted.
 
 ### Command injection
 - Whitelisted actions map to **fixed argv vectors** executed directly

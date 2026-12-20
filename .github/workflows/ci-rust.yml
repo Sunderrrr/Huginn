@@ -73,12 +73,10 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           working-directory: ${{ matrix.component }}
-          # RUSTSEC-2023-0071 (unpatched) — rationale in audit.toml at the repo
-          # root: `rsa` IS compiled into hub-rs (WebAuthn RS256 verification),
-          # but the Marvin attack targets PKCS#1 v1.5 *decryption*, which the
-          # hub never performs; the verification path it uses is constant-time.
-          # Kept in both places because audit-check resolves the config from
-          # the workspace root.
+          # RUSTSEC-2023-0071 — lockfile only: the hub compiles the patched
+          # `rsa` 0.10. The 0.9 entry comes from sqlx-mysql, which is never
+          # enabled (`cargo tree --manifest-path hub-rs/Cargo.toml -i rsa@0.9.10
+          # --target all` prints nothing). Remove when moving to sqlx 0.9.
           # RUSTSEC-2026-0459 — lockfile only, never compiled (sqlx 0.8 optional
           # feature never enabled; `cargo tree --manifest-path
           # hub-rs/Cargo.toml -i libsqlite3-sys --target all` prints nothing).

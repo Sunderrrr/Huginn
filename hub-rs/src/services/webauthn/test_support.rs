@@ -22,9 +22,38 @@ pub(crate) enum FabricatedKey {
         cose: Vec<u8>,
     },
     Rs256 {
-        signing: rsa::RsaPrivateKey,
+        signing: rsa::PrivateKey,
         cose: Vec<u8>,
     },
+}
+
+/// Adapter from rand 0.8's `OsRng` to the rand_core version used by `rsa` 0.10.
+struct RsaTestRng(rand::rngs::OsRng);
+
+impl rsa::rand_core::TryRng for RsaTestRng {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        use rand::RngCore;
+        Ok(self.0.next_u32())
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        use rand::RngCore;
+        Ok(self.0.next_u64())
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        use rand::RngCore;
+        self.0.fill_bytes(dst);
+        Ok(())
+    }
+}
+
+impl rsa::rand_core::TryCryptoRng for RsaTestRng {}
+
+pub(crate) fn generate_rsa_key(bits: usize) -> rsa::PrivateKey {
+    rsa::PrivateKey::new(&mut RsaTestRng(rand::rngs::OsRng), bits).unwrap()
 }
 
 impl FabricatedKey {
@@ -51,9 +80,9 @@ impl FabricatedKey {
     /// RS256 (RSA-2048) — key generation is slow, so tests use it sparingly.
     pub(crate) fn rs256() -> Self {
         use rsa::traits::PublicKeyParts;
-        let signing = rsa::RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
+        let signing = generate_rsa_key(2048);
         let public = signing.to_public_key();
-        let cose = cose_rsa_key(&public.n().to_bytes_be(), &public.e().to_bytes_be());
+        let cose = cose_rsa_key(&public.n_bytes(), &public.e_bytes());
         Self::Rs256 { signing, cose }
     }
 
@@ -83,7 +112,10 @@ impl FabricatedKey {
                 // `rsa`'s PKCS#1 v1.5 scheme signs the pre-hashed message.
                 let hashed = sha256(data);
                 signing
-                    .sign(rsa::pkcs1v15::Pkcs1v15Sign::new::<sha2::Sha256>(), &hashed)
+                    .sign(
+                        rsa::pkcs1v15::Pkcs1v15Sign::new::<rsa::sha2::Sha256>(),
+                        &hashed,
+                    )
                     .unwrap()
             }
         }
