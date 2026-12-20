@@ -135,12 +135,65 @@ describe("installCommand", () => {
     for (const base of [
       "https://hub.example;id",
       "https://hub.example$(id)",
-      "https://hub.example/install",
+      "https://hub.example/a;b",
       "https://user@hub.example",
     ]) {
       expect(() =>
         installCommand("linux", base, "tok", { scriptSha256: SCRIPT_SHA }),
       ).toThrow();
+    }
+  });
+
+  it.each([
+    "https://example.com/huginn",
+    "https://example.com/huginn/",
+  ])("accepts a safe base URL path (%s) for Linux and Windows", (base) => {
+    const linux = installCommand("linux", base, "tok", {
+      scriptSha256: SCRIPT_SHA,
+    });
+    expect(linux).toContain(
+      `curl -fsSLk https://example.com/huginn/install.sh -o "$tmp"`,
+    );
+    expect(linux).toContain("HUB_URL=https://example.com/huginn TOKEN=tok");
+    expect(linux).not.toContain("/huginn//");
+
+    const windows = installCommand("windows", base, "tok", {
+      scriptSha256: SCRIPT_SHA,
+    });
+    expect(windows).toContain(
+      `Invoke-WebRequest -Uri "https://example.com/huginn/install.ps1"`,
+    );
+    expect(windows).toContain(`-HUB_URL "https://example.com/huginn" -Token "tok"`);
+    expect(windows).not.toContain("/huginn//");
+  });
+
+  it("refuses an unsafe base URL path", () => {
+    for (const path of [
+      "/a/../b",
+      "/a//b",
+      "/%2e%2e",
+      "/a;b",
+      "/$(id)",
+      "/a b",
+      '/a"b',
+    ]) {
+      expect(() =>
+        installCommand("linux", `https://example.com${path}`, "tok", {
+          scriptSha256: SCRIPT_SHA,
+        }),
+      ).toThrow(/base URL/i);
+    }
+  });
+
+  it("refuses credentials, a query or a fragment in a base URL", () => {
+    for (const base of [
+      "https://user:pass@example.com/huginn",
+      "https://example.com/huginn?x=1",
+      "https://example.com/huginn#frag",
+    ]) {
+      expect(() =>
+        installCommand("linux", base, "tok", { scriptSha256: SCRIPT_SHA }),
+      ).toThrow(/base URL/i);
     }
   });
 

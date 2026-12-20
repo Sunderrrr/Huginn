@@ -154,7 +154,9 @@ export function AddVmModal({ open, onClose }: { open: boolean; onClose: () => vo
           <p className="muted tiny" style={{ marginBottom: 12 }}>
             {created.max_uses === 0
               ? "Run this on every machine you want to enroll — this token is reusable. The secret is shown only once."
-              : "Run this on the new machine. The token is single-use and shown only once."}
+              : created.max_uses === 1
+                ? "Run this on the new machine. The token is single-use and shown only once."
+                : `Run this on the new machine. The token is valid for ${created.max_uses} enrollments and shown only once.`}
           </p>
 
           {/* Install base URL */}
