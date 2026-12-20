@@ -33,7 +33,7 @@ ENGINE="$(huginn_pick_engine)" || exit $?
 
 mkdir -p "$BACKUP_DIR"
 stamp="$(date +%Y%m%d-%H%M%S)"
-out="$BACKUP_DIR/huginn-$stamp.sql.gz"
+out="$BACKUP_DIR/huginn-$stamp-$$.sql.gz"
 
 tmp=""
 cleanup() {
@@ -67,11 +67,10 @@ tmp=""
 latest="$(find "$BACKUP_DIR" -maxdepth 1 -type f -name 'huginn-*.sql.gz' -printf '%T@ %p\n' 2>/dev/null \
   | sort -nr | sed -n '1s/^[^ ]* //p' || true)"
 if [ -n "$latest" ]; then
-  find "$BACKUP_DIR" -maxdepth 1 -type f -name 'huginn-*.sql.gz' \
-    -mtime +"$RETENTION_DAYS" ! -samefile "$latest" -delete 2>/dev/null || true
-else
-  find "$BACKUP_DIR" -maxdepth 1 -type f -name 'huginn-*.sql.gz' \
-    -mtime +"$RETENTION_DAYS" -delete 2>/dev/null || true
+  if ! find "$BACKUP_DIR" -maxdepth 1 -type f -name 'huginn-*.sql.gz' \
+    -mtime +"$RETENTION_DAYS" ! -samefile "$latest" -delete; then
+    echo "warning: failed to purge old backups in $BACKUP_DIR" >&2
+  fi
 fi
 
 echo "backup ok: $out ($(du -h "$out" | cut -f1))"
