@@ -40,7 +40,7 @@ ciborium = "0.2"
 signature = "3"
 p256 = "0.14"
 ed25519-dalek = "3"
-rsa = "0.9"
+rsa = { version = "0.10", features = ["pkcs1v15"] }
 x509-cert = "0.2"
 tracing = "0.1"
 # Stream trait for the SSE body of GET /api/events (fleet/events.rs); already in
@@ -56,9 +56,7 @@ anyhow = "1"
 # RS256/ES256 with the same jsonwebtoken semantics and no vulnerable crate in
 # the tree; it does need a C toolchain (cmake) at build time, which the
 # Dockerfile's build stage installs. reqwest/ldap3 use rustls (ring), which
-# `sqlx`'s TLS already requires. (Note: `rsa` is present for the WebAuthn port
-# too; the pre-existing RUSTSEC-2023-0071 is covered by the ignore in
-# audit.toml / CI.)
+# `sqlx`'s TLS already requires.
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "json", "blocking"] }
 regex = "1"
 jsonwebtoken = { version = "11", default-features = false, features = ["aws_lc_rs", "use_pem"] }

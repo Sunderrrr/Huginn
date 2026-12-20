@@ -109,7 +109,7 @@ pub(crate) mod tests {
 
     #[allow(clippy::large_enum_variant)] // test-only helper; size is irrelevant
     pub(crate) enum TestKey {
-        Rsa(rsa::RsaPrivateKey),
+        Rsa(rsa::PrivateKey),
         Ec(p256::SecretKey),
     }
 
@@ -121,8 +121,8 @@ pub(crate) mod tests {
                     let pk = sk.to_public_key();
                     serde_json::json!({
                         "kty": "RSA", "kid": kid, "alg": "RS256", "use": "sig",
-                        "n": b64url(&pk.n().to_bytes_be()),
-                        "e": b64url(&pk.e().to_bytes_be()),
+                        "n": b64url(pk.n_bytes().as_ref()),
+                        "e": b64url(pk.e_bytes().as_ref()),
                     })
                 }
                 TestKey::Ec(sk) => {
@@ -156,7 +156,7 @@ pub(crate) mod tests {
                     use rsa::pkcs1v15::Pkcs1v15Sign;
                     use sha2::Digest;
                     let digest = sha2::Sha256::digest(signing_input.as_bytes());
-                    sk.sign(Pkcs1v15Sign::new::<sha2::Sha256>(), &digest)
+                    sk.sign(Pkcs1v15Sign::new::<rsa::sha2::Sha256>(), &digest)
                         .unwrap()
                 }
                 TestKey::Ec(sk) => {
@@ -171,7 +171,9 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn gen_rsa() -> (TestKey, serde_json::Value) {
-        let key = TestKey::Rsa(rsa::RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap());
+        let key = TestKey::Rsa(crate::services::webauthn::test_support::generate_rsa_key(
+            2048,
+        ));
         let jwk = key.jwk("rsa-key");
         (key, jwk)
     }

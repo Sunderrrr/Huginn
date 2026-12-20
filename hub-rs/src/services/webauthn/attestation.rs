@@ -305,14 +305,14 @@ fn verify_spki_signature(
             verify_signature(&decoded, signature, data)
         }
         -257 => {
+            use rsa::pkcs1::RsaPublicKeyRef;
             use rsa::pkcs1v15::Pkcs1v15Sign;
-            use x509_cert::der::Decode;
             // SPKI raw bytes are the PKCS#1 `RSAPublicKey` DER (`SEQUENCE { n, e }`).
-            let pk = rsa::pkcs1::RsaPublicKey::from_der(spki_key)
+            let pk = RsaPublicKeyRef::try_from(spki_key)
                 .map_err(|e| format!("Could not parse RSA certificate key: {e}"))?;
             let key = rsa_verifying_key(pk.modulus.as_bytes(), pk.public_exponent.as_bytes())?;
             let hashed = sha256(data);
-            key.verify(Pkcs1v15Sign::new::<sha2::Sha256>(), &hashed, signature)
+            key.verify(Pkcs1v15Sign::new::<rsa::sha2::Sha256>(), &hashed, signature)
                 .map_err(|_| "Could not verify attestation statement signature".to_string())
         }
         -8 => {

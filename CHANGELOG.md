@@ -53,6 +53,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **The dashboard build tools have no known vulnerability left.** Vite 8,
   Vitest 5 and ESLint 10 replace versions with public advisories. They were
   never part of the shipped dashboard. Building it now needs Node 24.
+- **The hub verifies RS256 passkeys with `rsa` 0.10**, the release that fixes
+  `RUSTSEC-2023-0071`. The hub was not exposed, because it never decrypts with
+  RSA. Keys from 1024 to 8192 bits are accepted, so existing 2048-bit passkeys
+  keep working.
 - **The hub no longer re-queues an automatic worker update that the worker
   refuses or that keeps failing.** It skips automatic update tasks when the
   target version is older than the worker's reported version (semver order,
