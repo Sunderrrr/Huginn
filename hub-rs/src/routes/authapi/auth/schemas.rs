@@ -18,6 +18,11 @@ impl LoginRequest {
                 "username must be at most 255 characters",
             ));
         }
+        if self.username.chars().any(char::is_control) {
+            return Err(ApiError::unprocessable_entity(
+                "username must not contain control characters",
+            ));
+        }
         if self.password.chars().count() > 128 {
             return Err(ApiError::unprocessable_entity(
                 "password must be at most 128 characters",
@@ -156,6 +161,13 @@ mod tests {
             password: "p".repeat(129),
         };
         assert!(long_pw.validate().is_err());
+        for username in ["ali\0ce", "ali\nce"] {
+            let ctrl = LoginRequest {
+                username: username.into(),
+                password: "p".into(),
+            };
+            assert!(ctrl.validate().is_err(), "{username:?} must be refused");
+        }
     }
 
     #[test]

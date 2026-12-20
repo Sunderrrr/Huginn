@@ -19,8 +19,9 @@ use crate::security::jwt::{MFA_SCOPE, MFA_SETUP_SCOPE};
 use crate::services::ldap::{self, LdapClient, LdapConfig};
 
 use super::{
-    authenticate, client_ip, db_err, get_principal, map_json_rejection, peer_addr, record_audit,
-    require_human, set_user_email, token_response, user_out, AuthState, TokenResponse, UserOut,
+    authenticate, client_ip, db_err, get_principal, map_json_rejection, middleware::LoginSlots,
+    peer_addr, record_audit, require_human, set_user_email, token_response, user_out, AuthState,
+    TokenResponse, UserOut,
 };
 
 // ---------------------------------------------------------------------------
@@ -185,11 +186,19 @@ async fn login(
         "login-account:{}",
         normalize_login_account_username(&body.username)
     );
-    if !state.login_limiter.check(&ip_key) || !state.login_account_limiter.check(&account_key) {
+    // Reserve a slot in both windows *before* checking the password, so
+    // concurrent attempts share one budget. Dropping the guard returns both
+    // slots; a failed authentication keeps them consumed.
+    let Some(slots) = LoginSlots::reserve(
+        &state.login_limiter,
+        &ip_key,
+        &state.login_account_limiter,
+        &account_key,
+    ) else {
         return Err(ApiError::too_many_requests(
             "too many failed login attempts; slow down",
         ));
-    }
+    };
 
     let settings_row = crate::models::setting::get_settings_row(&state.pool)
         .await
@@ -230,29 +239,41 @@ async fn login(
             .await
             .map_err(|e| ApiError::internal(e.to_string()))?;
         if let Some(claims) = claims {
-            user = Some(
-                ldap::upsert_ldap_user(
-                    &state.pool,
-                    &claims.dn,
-                    &claims.username,
-                    claims.email.as_deref(),
-                )
-                .await
-                .map_err(|e| match e {
-                    // H-2: the directory username matches a local account
-                    // that must not be auto-adopted → explicit 403, not a 500.
-                    crate::services::oidc::ReconcileError::UsernameTaken => {
-                        ApiError::forbidden(e.to_string())
-                    }
-                    crate::services::oidc::ReconcileError::Db(err) => db_err(err),
-                })?,
-            );
+            match ldap::upsert_ldap_user(
+                &state.pool,
+                &claims.dn,
+                &claims.username,
+                claims.email.as_deref(),
+            )
+            .await
+            {
+                Ok(found) => user = Some(found),
+                // A deactivated directory account gets the same answer as a
+                // bad password, with no last-login update.
+                Err(crate::services::oidc::ReconcileError::AccountDisabled) => {
+                    slots.failed();
+                    record_audit(
+                        &state,
+                        AuditNew::new(ActorType::System, body.username.clone(), "login_failed"),
+                        client_ip(&headers, &state.config, peer_addr(peer)),
+                    )
+                    .await?;
+                    return Err(ApiError::unauthorized("invalid credentials"));
+                }
+                // H-2: the directory username matches a local account
+                // that must not be auto-adopted → explicit 403, not a 500.
+                Err(e @ crate::services::oidc::ReconcileError::UsernameTaken) => {
+                    return Err(ApiError::forbidden(e.to_string()));
+                }
+                Err(crate::services::oidc::ReconcileError::Db(err)) => {
+                    return Err(db_err(err));
+                }
+            }
         }
     }
     let Some(user) = user else {
-        // Count this failed attempt (per IP and per account).
-        state.login_limiter.allow(&ip_key);
-        state.login_account_limiter.allow(&account_key);
+        // The reserved slots stay consumed: this attempt failed.
+        slots.failed();
         record_audit(
             &state,
             AuditNew::new(ActorType::System, body.username.clone(), "login_failed"),
@@ -261,6 +282,8 @@ async fn login(
         .await?;
         return Err(ApiError::unauthorized("invalid credentials"));
     };
+    // First factor succeeded: return the reserved slots.
+    drop(slots);
 
     // First factor OK — branch on the second factor.
     let require_admin_mfa = row
@@ -663,6 +686,15 @@ mod tests {
             .oneshot(post(
                 "/api/auth/login",
                 json!({"username": "a", "password": "p".repeat(129)}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let response = router_with_state()
+            .oneshot(post(
+                "/api/auth/login",
+                json!({"username": "ali\u{0000}ce", "password": "secret"}),
             ))
             .await
             .unwrap();

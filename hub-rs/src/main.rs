@@ -302,7 +302,9 @@ async fn shutdown_signal() {
 /// Port of `users_service.ensure_bootstrap_admin` (called from `lifespan`):
 /// create the first admin from the environment only on an empty user table.
 async fn bootstrap_admin(pool: &sqlx::PgPool, config: &Config) {
-    let admins = models::user::count_admins(pool).await.unwrap_or(0);
+    // Count every admin row, including deactivated ones, so a restart never
+    // creates another auto-bootstrapped admin once the first one existed.
+    let admins = models::user::count_all_admins(pool).await.unwrap_or(0);
     if admins > 0 {
         return;
     }

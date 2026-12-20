@@ -340,6 +340,10 @@ pub enum ReconcileError {
     /// identity must not adopt it — an admin has to link it manually.
     #[error("an account with this username already exists; ask an admin to link it manually")]
     UsernameTaken,
+    /// The reconciled account exists but is deactivated; the login must be
+    /// refused without touching `last_login_at`.
+    #[error("account is disabled")]
+    AccountDisabled,
     /// Data-layer failure.
     #[error(transparent)]
     Db(#[from] crate::db::DbError),
@@ -402,9 +406,18 @@ pub async fn upsert_oidc_user(
         None
     };
     let user = match decide_reconcile(by_subject.as_ref(), by_username.as_ref()) {
-        Reconcile::Reuse => by_subject.expect("reuse implies a subject match"),
+        Reconcile::Reuse => {
+            let existing = by_subject.expect("reuse implies a subject match");
+            if !existing.is_active {
+                return Err(ReconcileError::AccountDisabled);
+            }
+            existing
+        }
         Reconcile::Link => {
             let existing = by_username.expect("link implies a username match");
+            if !existing.is_active {
+                return Err(ReconcileError::AccountDisabled);
+            }
             if !auto_link_allowed(&existing) {
                 return Err(ReconcileError::UsernameTaken);
             }

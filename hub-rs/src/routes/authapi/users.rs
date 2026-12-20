@@ -62,6 +62,11 @@ impl UserCreate {
                 "username must be at most 255 characters",
             ));
         }
+        if self.username.chars().any(char::is_control) {
+            return Err(ApiError::unprocessable_entity(
+                "username must not contain control characters",
+            ));
+        }
         let len = self.password.chars().count();
         if len < 12 {
             return Err(ApiError::unprocessable_entity(
@@ -137,13 +142,15 @@ fn parse_user_id(raw: &str) -> Result<Uuid, ApiError> {
 // Pure update semantics (users.update_user's change tracking)
 // ---------------------------------------------------------------------------
 
-/// Compute the column patch and the audit `detail` of `update_user`. Only
-/// `role`/`is_active` are tracked in `changes` (the Python handler audits those
-/// and silently applies `email`) — an email-only update records nothing.
+/// Compute the column patch and the audit `detail` of `update_user`. The
+/// audit lists the changed field names; role and is_active keep their old/new
+/// values while email never records either address.
 fn user_update_effect(user: &User, body: &UserUpdate) -> (UserPatch, Option<serde_json::Value>) {
     let mut patch = UserPatch::default();
     let mut changes = serde_json::Map::new();
+    let mut fields = Vec::new();
     if let Some(role) = body.role {
+        fields.push("role");
         changes.insert(
             "role".into(),
             serde_json::json!({"old": user.role.as_str(), "new": role.as_str()}),
@@ -151,20 +158,25 @@ fn user_update_effect(user: &User, body: &UserUpdate) -> (UserPatch, Option<serd
         patch.role = Some(role);
     }
     if let Some(is_active) = body.is_active {
+        fields.push("is_active");
         changes.insert(
             "is_active".into(),
             serde_json::json!({"old": user.is_active, "new": is_active}),
         );
         patch.is_active = Some(is_active);
     }
-    if body.email.is_some() {
-        patch.email = body.email.clone();
+    if let Some(email) = &body.email {
+        patch.email = Some(email.clone());
+        if user.email.as_deref() != Some(email.as_str()) {
+            fields.push("email");
+        }
     }
-    let detail = if changes.is_empty() {
+    let detail = if fields.is_empty() {
         None
     } else {
         let mut detail = serde_json::Map::new();
         detail.insert("user_id".into(), serde_json::json!(user.id.to_string()));
+        detail.insert("fields".into(), serde_json::json!(fields));
         detail.extend(changes);
         Some(serde_json::Value::Object(detail))
     };
@@ -278,16 +290,27 @@ async fn update_user(
     require_admin(&principal)?;
     let user_id = parse_user_id(&user_id)?;
     let body = body.map_err(map_json_rejection)?.0;
-    let user = get_user_or_404(&state, user_id).await?;
-    // M-5: demoting or deactivating the last admin would lock the fleet out.
-    if strips_admin(&user, &body) {
-        ensure_not_last_admin(&state).await?;
+    // M-5: the last-active-admin guard and the update share one transaction,
+    // locking the active admin rows in id order.
+    let mut tx = state.pool.begin().await.map_err(|e| db_err(e.into()))?;
+    let active_admins = crate::models::user::lock_active_admin_ids(&mut tx)
+        .await
+        .map_err(db_err)?;
+    let user = crate::models::user::get_by_id_in_tx(&mut tx, user_id)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| ApiError::not_found("user not found"))?;
+    if strips_admin(&user, &body) && active_admins.len() <= 1 {
+        return Err(ApiError::bad_request(
+            "cannot demote/deactivate the last admin",
+        ));
     }
     let (patch, detail) = user_update_effect(&user, &body);
-    let user = crate::models::user::update(&state.pool, user.id, patch)
+    let user = crate::models::user::update_in_tx(&mut tx, user.id, patch)
         .await
         .map_err(db_err)?
         .unwrap_or(user);
+    tx.commit().await.map_err(|e| db_err(e.into()))?;
     if let Some(detail) = detail {
         let mut new = AuditNew::new(ActorType::User, principal.actor_id.clone(), "user_updated");
         new.detail = detail;
@@ -311,17 +334,25 @@ async fn deactivate_user(
     let principal = get_principal(&state, &headers, peer_addr(peer)).await?;
     require_admin(&principal)?;
     let user_id = parse_user_id(&user_id)?;
-    let user = get_user_or_404(&state, user_id).await?;
+    let mut tx = state.pool.begin().await.map_err(|e| db_err(e.into()))?;
+    let active_admins = crate::models::user::lock_active_admin_ids(&mut tx)
+        .await
+        .map_err(db_err)?;
+    let user = crate::models::user::get_by_id_in_tx(&mut tx, user_id)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| ApiError::not_found("user not found"))?;
     if user.id.to_string() == principal.actor_id {
         return Err(ApiError::bad_request("cannot deactivate yourself"));
     }
-    // M-5: deactivating the last admin would lock the fleet out (defense in
-    // depth — the self-check above already covers the single-admin case).
-    if user.role == UserRole::Admin {
-        ensure_not_last_admin(&state).await?;
+    // M-5: deactivating the last active admin would lock the fleet out.
+    if user.role == UserRole::Admin && user.is_active && active_admins.len() <= 1 {
+        return Err(ApiError::bad_request(
+            "cannot demote/deactivate the last admin",
+        ));
     }
-    crate::models::user::update(
-        &state.pool,
+    crate::models::user::update_in_tx(
+        &mut tx,
         user.id,
         UserPatch {
             is_active: Some(false),
@@ -330,6 +361,7 @@ async fn deactivate_user(
     )
     .await
     .map_err(db_err)?;
+    tx.commit().await.map_err(|e| db_err(e.into()))?;
     let mut new = AuditNew::new(
         ActorType::User,
         principal.actor_id.clone(),
@@ -494,27 +526,12 @@ async fn get_user_or_404(state: &AuthState, user_id: Uuid) -> Result<User, ApiEr
 // M-5: last-admin guard
 // ---------------------------------------------------------------------------
 
-/// Whether this update strips the target's admin capability — a role drop to
-/// operator/readonly or a deactivation (`is_active: false`).
+/// Whether this update strips an *active* admin of its admin capability — a
+/// role drop to operator/readonly or a deactivation (`is_active: false`).
 fn strips_admin(user: &User, body: &UserUpdate) -> bool {
-    user.role == UserRole::Admin
+    user.is_active
+        && user.role == UserRole::Admin
         && (body.role.is_some_and(|r| r != UserRole::Admin) || body.is_active == Some(false))
-}
-
-/// Refuse to demote or deactivate the only admin — the fleet would be locked
-/// out of every admin operation (user management, settings, enrollment).
-/// `count_admins` counts every admin row, so more than one must remain for
-/// the change to go through.
-async fn ensure_not_last_admin(state: &AuthState) -> Result<(), ApiError> {
-    let admins = crate::models::user::count_admins(&state.pool)
-        .await
-        .map_err(db_err)?;
-    if admins <= 1 {
-        return Err(ApiError::bad_request(
-            "cannot demote/deactivate the last admin",
-        ));
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -558,6 +575,16 @@ mod tests {
             ..ok
         };
         assert!(bad.validate().is_err());
+        for username in ["ali\0ce", "ali\nce"] {
+            let ctrl = UserCreate {
+                username: username.into(),
+                password: "p".repeat(12),
+                email: None,
+                role: UserRole::Readonly,
+                vm_ids: vec![],
+            };
+            assert!(ctrl.validate().is_err(), "{username:?} must be refused");
+        }
     }
 
     #[test]
@@ -599,12 +626,14 @@ mod tests {
             detail.unwrap(),
             json!({
                 "user_id": user.id.to_string(),
+                "fields": ["role", "is_active"],
                 "role": {"old": "readonly", "new": "admin"},
                 "is_active": {"old": true, "new": false},
             })
         );
 
-        // Email-only updates record nothing (Python quirk, kept).
+        // Email-only updates are audited with the changed field name, never
+        // the old or the new address.
         let body = UserUpdate {
             role: None,
             is_active: None,
@@ -612,7 +641,17 @@ mod tests {
         };
         let (patch, detail) = user_update_effect(&user, &body);
         assert_eq!(patch.email.as_deref(), Some("new@example.com"));
-        assert!(detail.is_none());
+        let detail = detail.unwrap();
+        assert_eq!(
+            detail,
+            json!({
+                "user_id": user.id.to_string(),
+                "fields": ["email"],
+            })
+        );
+        let text = detail.to_string();
+        assert!(!text.contains("alice@example.com"), "{text}");
+        assert!(!text.contains("new@example.com"), "{text}");
 
         // No fields → empty patch, no audit.
         let (patch, detail) = user_update_effect(&user, &UserUpdate::default());
@@ -829,6 +868,196 @@ mod tests {
             resp,
             json!({"detail": "cannot demote/deactivate the last admin"})
         );
+
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn deactivated_admins_do_not_count_as_the_last_admin() {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = crate::db::connect(&url, 4).await.expect("connect");
+        sqlx::query("DROP SCHEMA public CASCADE")
+            .execute(&pool)
+            .await
+            .expect("drop schema");
+        sqlx::query("CREATE SCHEMA public")
+            .execute(&pool)
+            .await
+            .expect("create schema");
+        crate::db::run_migrations(&pool).await.expect("migrations");
+
+        let state = AuthState::new(pool.clone(), crate::config::Config::default());
+        let active = crate::models::user::create(
+            &pool,
+            crate::models::user::UserNew {
+                username: "active-admin".into(),
+                password_hash: Some("h".into()),
+                role: UserRole::Admin,
+                is_active: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        crate::models::user::create(
+            &pool,
+            crate::models::user::UserNew {
+                username: "inactive-admin".into(),
+                password_hash: Some("h".into()),
+                role: UserRole::Admin,
+                is_active: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            crate::models::user::count_admins(&pool).await.unwrap(),
+            1,
+            "only active admins count"
+        );
+        let token = state
+            .security
+            .jwt()
+            .create_access_token(&active.id.to_string(), "admin", 60, active.session_epoch)
+            .unwrap();
+        let request = |body: serde_json::Value| {
+            axum::http::Request::builder()
+                .method("PUT")
+                .uri(format!("/api/users/{}", active.id))
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        for body in [json!({"role": "operator"}), json!({"is_active": false})] {
+            let response = crate::routes::authapi::router(state.clone())
+                .oneshot(request(body))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                http_body_util::BodyExt::collect(response.into_body())
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .as_ref(),
+                br#"{"detail":"cannot demote/deactivate the last admin"}"#
+            );
+        }
+        let still = crate::models::user::get_by_id(&pool, active.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(still.is_admin() && still.is_active);
+
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn concurrent_admin_removals_let_only_one_succeed() {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = crate::db::connect(&url, 4).await.expect("connect");
+        sqlx::query("DROP SCHEMA public CASCADE")
+            .execute(&pool)
+            .await
+            .expect("drop schema");
+        sqlx::query("CREATE SCHEMA public")
+            .execute(&pool)
+            .await
+            .expect("create schema");
+        crate::db::run_migrations(&pool).await.expect("migrations");
+
+        let state = AuthState::new(pool.clone(), crate::config::Config::default());
+        let make_admin = |username: &str| crate::models::user::UserNew {
+            username: username.into(),
+            password_hash: Some("h".into()),
+            role: UserRole::Admin,
+            is_active: true,
+            ..Default::default()
+        };
+        let a = crate::models::user::create(&pool, make_admin("admin-a"))
+            .await
+            .unwrap();
+        let b = crate::models::user::create(&pool, make_admin("admin-b"))
+            .await
+            .unwrap();
+        let token_a = state
+            .security
+            .jwt()
+            .create_access_token(&a.id.to_string(), "admin", 60, a.session_epoch)
+            .unwrap();
+        let token_b = state
+            .security
+            .jwt()
+            .create_access_token(&b.id.to_string(), "admin", 60, b.session_epoch)
+            .unwrap();
+        // Widen the gap between the admin count and the UPDATE so the old
+        // non-transactional guard lets both requests through.
+        sqlx::query(
+            "CREATE OR REPLACE FUNCTION test_slow_admin_update() RETURNS trigger AS $$ \
+             BEGIN PERFORM pg_sleep(0.2); RETURN NEW; END; \
+             $$ LANGUAGE plpgsql",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER test_slow_admin_update BEFORE UPDATE ON users \
+             FOR EACH ROW EXECUTE FUNCTION test_slow_admin_update()",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let demote = |id: uuid::Uuid, token: String| {
+            axum::http::Request::builder()
+                .method("PUT")
+                .uri(format!("/api/users/{id}"))
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from(json!({"role": "readonly"}).to_string()))
+                .unwrap()
+        };
+        async fn status(state: &AuthState, request: axum::http::Request<Body>) -> StatusCode {
+            crate::routes::authapi::router(state.clone())
+                .oneshot(request)
+                .await
+                .unwrap()
+                .status()
+        }
+        let (status_a, status_b) = tokio::join!(
+            status(&state, demote(a.id, token_a)),
+            status(&state, demote(b.id, token_b))
+        );
+        let statuses = [status_a, status_b];
+        assert_eq!(
+            statuses.iter().filter(|s| **s == StatusCode::OK).count(),
+            1,
+            "exactly one demotion may succeed: {statuses:?}"
+        );
+        assert_eq!(
+            statuses
+                .iter()
+                .filter(|s| **s == StatusCode::BAD_REQUEST)
+                .count(),
+            1,
+            "the other is refused as last admin: {statuses:?}"
+        );
+        let (remaining,): (i64,) = sqlx::query_as(
+            "SELECT count(*) FROM users WHERE role = 'admin'::user_role AND is_active",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(remaining, 1);
 
         drop(guard);
     }

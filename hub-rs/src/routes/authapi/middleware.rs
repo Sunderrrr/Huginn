@@ -71,6 +71,71 @@ pub struct RateLimiter {
     buckets: BucketMap,
 }
 
+/// A slot reserved in one fixed window, returned to [`RateLimiter::release`]
+/// when the guarded operation did not fail (a successful login).
+#[derive(Debug)]
+pub struct RateLimitReservation {
+    window_start: Instant,
+}
+
+/// The two login slots (per IP and per account) reserved for one attempt.
+/// Dropping the guard returns both slots unless [`Self::failed`] keeps them
+/// consumed for a failed authentication.
+pub struct LoginSlots<'a> {
+    ip_limiter: &'a RateLimiter,
+    ip_key: String,
+    ip_reservation: Option<RateLimitReservation>,
+    account_limiter: &'a RateLimiter,
+    account_key: String,
+    account_reservation: Option<RateLimitReservation>,
+    keep: bool,
+}
+
+impl<'a> LoginSlots<'a> {
+    /// Reserve one slot in both limiters. `None` when either budget is spent;
+    /// the guard returns any partial reservation through its `Drop`.
+    pub fn reserve(
+        ip_limiter: &'a RateLimiter,
+        ip_key: &str,
+        account_limiter: &'a RateLimiter,
+        account_key: &str,
+    ) -> Option<Self> {
+        let ip_reservation = ip_limiter.reserve(ip_key)?;
+        // Build the guard before the second reservation so its `Drop` returns
+        // the IP slot when the account budget is spent.
+        let mut slots = Self {
+            ip_limiter,
+            ip_key: ip_key.to_owned(),
+            ip_reservation: Some(ip_reservation),
+            account_limiter,
+            account_key: account_key.to_owned(),
+            account_reservation: None,
+            keep: false,
+        };
+        slots.account_reservation = Some(account_limiter.reserve(account_key)?);
+        Some(slots)
+    }
+
+    /// Keep both slots consumed: the attempt failed to authenticate.
+    pub fn failed(mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for LoginSlots<'_> {
+    fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
+        if let Some(reservation) = self.ip_reservation.take() {
+            self.ip_limiter.release(&self.ip_key, reservation);
+        }
+        if let Some(reservation) = self.account_reservation.take() {
+            self.account_limiter.release(&self.account_key, reservation);
+        }
+    }
+}
+
 impl RateLimiter {
     pub fn new(max_per_minute: u32) -> Self {
         Self::new_with_window(max_per_minute, Duration::from_secs(60))
@@ -108,6 +173,45 @@ impl RateLimiter {
         }
         *count += 1;
         true
+    }
+
+    /// Reserve one slot for `key`; `None` when the window's budget is spent.
+    /// Unlike [`Self::check`] + [`Self::allow`] this is one atomic step, so
+    /// concurrent attempts cannot all pass the check before any is counted.
+    pub fn reserve(&self, key: &str) -> Option<RateLimitReservation> {
+        let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if buckets.len() > MAX_TRACKED_BUCKETS {
+            buckets.retain(|_, (start, _)| now.duration_since(*start) < self.window);
+        }
+        let (start, count) = buckets.entry(key.to_owned()).or_insert((now, 0));
+        if now.duration_since(*start) >= self.window {
+            *start = now;
+            *count = 0;
+        }
+        if *count >= self.max_per_window {
+            return None;
+        }
+        *count += 1;
+        Some(RateLimitReservation {
+            window_start: *start,
+        })
+    }
+
+    /// Give back a slot reserved in the same still-active window. A slot
+    /// returned after its window ended does not touch the current window, and
+    /// the count never goes below zero.
+    pub fn release(&self, key: &str, reservation: RateLimitReservation) {
+        let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if let Some((start, count)) = buckets.get_mut(key) {
+            if *start == reservation.window_start
+                && now.duration_since(*start) < self.window
+                && *count > 0
+            {
+                *count -= 1;
+            }
+        }
     }
 
     /// Whole seconds until the current window resets (at least 1), for a
@@ -235,6 +339,76 @@ mod tests {
         assert!(!limiter.check("k"), "budget spent");
         assert!(!limiter.allow("k"), "budget spent");
         assert!(limiter.allow("other"), "budgets are per key");
+    }
+
+    #[test]
+    fn reservations_are_returned_and_never_underflow() {
+        let limiter = RateLimiter::new(2);
+        let first = limiter.reserve("k").unwrap();
+        let second = limiter.reserve("k").unwrap();
+        assert!(limiter.reserve("k").is_none(), "budget spent");
+        limiter.release("k", first);
+        let third = limiter.reserve("k").unwrap();
+        assert!(limiter.reserve("k").is_none());
+        limiter.release("k", second);
+        limiter.release("k", third);
+        assert!(limiter.reserve("k").is_some());
+        assert!(limiter.reserve("k").is_some());
+        assert!(limiter.reserve("k").is_none());
+    }
+
+    #[test]
+    fn login_slots_are_returned_on_drop_and_kept_after_failed() {
+        let ip = RateLimiter::new(1);
+        let account = RateLimiter::new(1);
+
+        {
+            let _slots = LoginSlots::reserve(&ip, "ip", &account, "acct").unwrap();
+            assert!(!ip.check("ip"), "reserving consumes the ip slot");
+            assert!(
+                !account.check("acct"),
+                "reserving consumes the account slot"
+            );
+        }
+        assert!(ip.check("ip"), "dropping returns the ip slot");
+        assert!(account.check("acct"), "dropping returns the account slot");
+
+        let slots = LoginSlots::reserve(&ip, "ip", &account, "acct").unwrap();
+        slots.failed();
+        assert!(!ip.check("ip"), "a failed attempt keeps the ip slot");
+        assert!(
+            !account.check("acct"),
+            "a failed attempt keeps the account slot"
+        );
+    }
+
+    #[test]
+    fn login_slots_refuse_and_return_the_partial_reservation() {
+        let ip = RateLimiter::new(1);
+        let account = RateLimiter::new(1);
+        let _held = account.reserve("acct").unwrap();
+        assert!(LoginSlots::reserve(&ip, "ip", &account, "acct").is_none());
+        assert!(
+            ip.check("ip"),
+            "the ip slot is returned when the account budget is spent"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reservation_released_after_its_window_does_not_count() {
+        let limiter = RateLimiter::new_with_window(2, Duration::from_millis(5));
+        let stale = limiter.reserve("k").unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let first = limiter.reserve("k").unwrap();
+        let second = limiter.reserve("k").unwrap();
+        limiter.release("k", stale);
+        assert!(
+            limiter.reserve("k").is_none(),
+            "a slot returned after the window ended must not free a current slot"
+        );
+        limiter.release("k", first);
+        limiter.release("k", second);
+        assert!(limiter.reserve("k").is_some());
     }
 
     #[tokio::test]
