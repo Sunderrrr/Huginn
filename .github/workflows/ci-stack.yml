@@ -49,7 +49,7 @@ jobs:
       HUGINN_MCP_SERVICE_TOKEN: "ci-stack-mcp-token-0123456789abcdef0123"
       HUGINN_SECRET_HASH_KEY: "ci-stack-hmac-key-0123456789abcdef012345"
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Start the stack
