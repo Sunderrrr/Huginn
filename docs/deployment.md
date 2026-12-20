@@ -79,13 +79,23 @@ header.
 
 ### Notes
 
-- `HUGINN_ENV=prod` makes the hub refuse to boot with placeholder/weak secrets,
+- `HUGINN_ENV` accepts `prod`, `production`, `dev`, `development`, or `test`
+  (case and surrounding spaces are ignored). Any other value stops the hub at
+  boot. The `prod` and `production` values enable the production checks below.
+- In production the hub refuses to boot with placeholder or weak secrets,
   including a placeholder or weak `HUGINN_BOOTSTRAP_ADMIN_PASSWORD` (set it to
-  at least 12 characters). Generate `HUGINN_JWT_SECRET`,
-  `HUGINN_SECRET_HASH_KEY`, `HUGINN_MCP_SERVICE_TOKEN`, and
-  `HUGINN_MFA_ENCRYPTION_KEY` with `openssl rand -hex 32`.
+  at least 12 characters). It also refuses secrets reused across variables and
+  secrets with fewer than 8 distinct characters. Generate each of these keys
+  separately with `openssl rand -hex 32`:
+  `HUGINN_JWT_SECRET`, `HUGINN_SECRET_HASH_KEY`, `HUGINN_MCP_SERVICE_TOKEN`,
+  `HUGINN_MFA_ENCRYPTION_KEY`.
+- `HUGINN_JWT_ALGORITHM` must be `HS256`. Any other value stops the hub at boot.
+- `HUGINN_DB_MAX_OVERFLOW` is ignored. The hub uses a fixed database pool and
+  logs a warning when this variable is set.
 - The hub sees `X-Forwarded-Proto: https` from Caddy, satisfying
-  `HUGINN_REQUIRE_TLS`.
+  `HUGINN_REQUIRE_TLS`. The forwarded header is only trusted when
+  `HUGINN_TRUST_FORWARDED_FOR=true`, as declared in
+  `deploy/docker-compose.prod.yml`.
 - `HUGINN_MCP_TRUSTED_PROXY_CIDRS` must list the proxy that connects to the
   MCP server. An invalid entry stops the MCP server at boot.
 - Workers enroll against `https://example.com`, and the dashboard is at the same URL.

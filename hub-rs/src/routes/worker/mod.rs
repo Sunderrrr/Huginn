@@ -213,19 +213,24 @@ async fn current_worker(state: &WorkerState, headers: &HeaderMap) -> Result<VM, 
 }
 
 /// In prod, refuse plaintext hub<->worker traffic (`worker.py:_enforce_tls`).
+/// `X-Forwarded-Proto` is only honoured behind a trusted proxy.
 fn enforce_tls(headers: &HeaderMap, uri: &Uri, config: &Config) -> Result<(), ApiError> {
     if !config.require_tls {
         return Ok(());
     }
-    let forwarded = header_str(headers, "x-forwarded-proto")
-        .map(|v| {
-            v.split(',')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase()
-        })
-        .unwrap_or_default();
+    let forwarded = if config.trust_forwarded_for {
+        header_str(headers, "x-forwarded-proto")
+            .map(|v| {
+                v.split(',')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase()
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let scheme = if forwarded.is_empty() {
         uri.scheme()
             .map(|s| s.as_str())
@@ -416,6 +421,7 @@ mod tests {
     fn enforce_tls_matches_the_python_helper() {
         let config = Config {
             require_tls: true,
+            trust_forwarded_for: true,
             ..Config::default()
         };
         let uri = Uri::from_static("http://hub/api/worker/heartbeat");
@@ -449,6 +455,28 @@ mod tests {
             ..Config::default()
         };
         assert!(enforce_tls(&HeaderMap::new(), &uri, &dev).is_ok());
+    }
+
+    #[test]
+    fn enforce_tls_ignores_forwarded_proto_without_a_trusted_proxy() {
+        let config = Config {
+            require_tls: true,
+            trust_forwarded_for: false,
+            ..Config::default()
+        };
+        let uri = Uri::from_static("http://hub/api/worker/heartbeat");
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-proto", "https".parse().unwrap());
+        assert!(
+            enforce_tls(&headers, &uri, &config).is_err(),
+            "spoofed forwarded header must not satisfy TLS when no proxy is trusted"
+        );
+
+        let https_uri = Uri::from_static("https://hub/api/worker/heartbeat");
+        assert!(
+            enforce_tls(&HeaderMap::new(), &https_uri, &config).is_ok(),
+            "direct TLS scheme is still accepted"
+        );
     }
 
     #[test]
