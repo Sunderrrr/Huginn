@@ -30,7 +30,9 @@ pub mod password;
 pub mod secret;
 pub mod totp;
 
-pub use audit::{canonical, compute_row_hash, verify_chain, AuditEntry, GENESIS_HASH};
+#[cfg(test)]
+pub use audit::verify_chain;
+pub use audit::{canonical, compute_row_hash, AuditEntry, GENESIS_HASH};
 pub use fernet::{
     decrypt as decrypt_secret, derive_key as derive_fernet_key,
     derive_key_b64 as derive_fernet_key_b64, encrypt as encrypt_secret, Fernet, FernetError,

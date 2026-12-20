@@ -188,7 +188,7 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(tables, 17, "baseline schema has 17 tables");
+        assert_eq!(tables, 18, "migrated schema has 18 tables");
         let (stamp,): (String,) = sqlx::query_as("SELECT version_num FROM public.alembic_version")
             .fetch_one(&pool)
             .await

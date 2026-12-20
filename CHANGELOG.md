@@ -7,6 +7,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Security
+- **Audit log tampering by changing an event date or deleting the newest rows
+  is now detected.** The audit page shows the reason when the chain does not
+  verify. Older audit entries remain valid, but their date is not protected.
+  Migration 0013 applies the new protection to new entries.
 - **Database backups are now taken from a consistent PostgreSQL snapshot.**
   A restore no longer fails on a foreign key when a tag and its link to a VM
   are created during the export: either both are backed up or neither. The

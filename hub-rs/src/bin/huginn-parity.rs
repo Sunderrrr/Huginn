@@ -45,6 +45,7 @@ fn normalize(v: &Value) -> Value {
             // (top-level HTTP `status`, other `expires_at` fields and
             // `{"status": "ok"}` stay compared).
             let mcp_token = map.contains_key("allowed_ip");
+            let audit_report = map.contains_key("intact");
             Value::Object(
                 map.iter()
                     // `backup_s3_*`, `backup_age_recipient`,
@@ -74,6 +75,18 @@ fn normalize(v: &Value) -> Value {
                             && key != "browser_enabled"
                             && key != "enrollment_base_url"
                             && key != "install_browser"
+                            // Added with audit chain v2 verification, only on
+                            // verify reports (objects carrying `intact`).
+                            && !(audit_report
+                                && matches!(
+                                    key,
+                                    "rows"
+                                        | "legacy_rows"
+                                        | "head_hash"
+                                        | "last_id"
+                                        | "reason"
+                                        | "at_id"
+                                ))
                     })
                     .map(|(k, val)| (k.clone(), normalize(val)))
                     .collect(),
@@ -588,6 +601,41 @@ mod tests {
             json!("active"),
             "an object without allowed_ip is not an MCP token"
         );
+    }
+
+    #[test]
+    fn normalize_strips_verify_fields_only_from_reports() {
+        let report = json!({
+            "intact": false,
+            "rows": 1,
+            "legacy_rows": 0,
+            "head_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+            "last_id": 4,
+            "reason": "broken_link",
+            "at_id": 2,
+        });
+        let out = normalize(&report);
+        let obj = out.as_object().unwrap();
+        for key in [
+            "rows",
+            "legacy_rows",
+            "head_hash",
+            "last_id",
+            "reason",
+            "at_id",
+        ] {
+            assert!(
+                !obj.contains_key(key),
+                "{key} must be stripped from a report"
+            );
+        }
+        assert_eq!(out["intact"], json!(false));
+
+        let other = json!({"reason": "kept", "last_id": 7, "at_id": 8});
+        let out = normalize(&other);
+        assert_eq!(out["reason"], json!("kept"));
+        assert_eq!(out["last_id"], json!(7));
+        assert_eq!(out["at_id"], json!(8));
     }
 
     #[test]
