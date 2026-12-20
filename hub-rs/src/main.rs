@@ -208,6 +208,17 @@ async fn main() {
     bootstrap_admin(&pool, &config).await;
     ensure_settings(&pool, &config).await;
 
+    // First start with retention: log the rows affected and wait 24 hours
+    // before the first cleanup deletes anything.
+    if let Err(e) = services::retention::init_first_start(
+        &pool,
+        services::retention::RetentionConfig::from_config(&config),
+    )
+    .await
+    {
+        tracing::warn!("task retention first-start check failed: {e}");
+    }
+
     // Best-effort: if the browser engine version is unset, record a proposal
     // from the latest Obscura release. The pin is never changed automatically.
     if let Ok(Some(settings)) = models::setting::get_settings_row(&pool).await {
@@ -506,6 +517,12 @@ async fn sweeper(pool: sqlx::PgPool, config: Config, events: Arc<TaskEvents>, bu
                 }
             })
             .await;
+        }
+
+        // 6. Task output and row retention (hourly, after the 24 h delay).
+        let retention_cfg = services::retention::RetentionConfig::from_config(&config);
+        if let Err(e) = services::retention::sweep_task_retention(&pool, retention_cfg).await {
+            tracing::warn!("task retention cleanup failed: {e}");
         }
     }
 }

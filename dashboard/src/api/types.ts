@@ -140,6 +140,7 @@ export interface Task {
   stdout: string | null;
   stderr: string | null;
   error: string | null;
+  output_deleted?: boolean;
   created_at: string;
   finished_at: string | null;
 }

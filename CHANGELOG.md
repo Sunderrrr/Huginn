@@ -25,6 +25,17 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and now logs a warning. `X-Forwarded-Proto` counts for `HUGINN_REQUIRE_TLS`
   only when `HUGINN_TRUST_FORWARDED_FOR` is on, as in the production compose
   file.
+- **Old task output and old finished tasks are deleted.** Task output may
+  contain personal data and can weigh several MB. The hub now clears the
+  output of finished tasks after `HUGINN_TASK_OUTPUT_RETENTION_DAYS` (30 days
+  by default), and the screenshots and steps of browser tasks after
+  `HUGINN_BROWSER_OUTPUT_RETENTION_DAYS` (7 days). It deletes finished tasks
+  after `HUGINN_TASK_RETENTION_DAYS` (365 days). Set a value to `0` to keep
+  that data. Unfinished tasks and the audit log are never touched. After the
+  upgrade, the hub logs how many rows match and waits 24 hours before the
+  first cleanup. Then it runs every hour, 500 rows at a time, and audits each
+  run that changed something (migration 0017). The task API returns
+  `output_deleted` and the dashboard shows "Output deleted".
 - **Caddy no longer asks Let's Encrypt for a certificate it does not need.**
   With the certificate files of `deploy/certs/`, it still sent requests for
   `HUGINN_DOMAIN`, failed and retried for 30 days. To use Let's Encrypt, remove

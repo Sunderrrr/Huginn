@@ -77,6 +77,12 @@ pub struct Config {
     pub rate_limit_vm_per_minute: u32,
     pub rate_limit_global_per_minute: u32,
     pub heartbeat_offline_seconds: u64,
+    /// Days before finished task output is wiped (0 = never).
+    pub task_output_retention_days: i64,
+    /// Days before finished task rows are deleted (0 = never).
+    pub task_retention_days: i64,
+    /// Days before browser captures and steps are wiped (0 = never).
+    pub browser_output_retention_days: i64,
 
     // Worker update / release source
     pub target_worker_version: String,
@@ -128,6 +134,9 @@ impl Default for Config {
             rate_limit_vm_per_minute: 60,
             rate_limit_global_per_minute: 600,
             heartbeat_offline_seconds: 120,
+            task_output_retention_days: 30,
+            task_retention_days: 365,
+            browser_output_retention_days: 7,
             target_worker_version: "v1.0.0".into(),
             // Upstream repository — the default release source for worker
             // self-updates; override with HUGINN_TARGET_RELEASE_REPO.
@@ -315,6 +324,16 @@ impl Config {
         if let Some(v) = get("HUGINN_HEARTBEAT_OFFLINE_SECONDS") {
             c.heartbeat_offline_seconds = v.parse().unwrap_or(c.heartbeat_offline_seconds);
         }
+        if let Some(v) = get("HUGINN_TASK_OUTPUT_RETENTION_DAYS") {
+            c.task_output_retention_days = parse_retention_days(&v, c.task_output_retention_days);
+        }
+        if let Some(v) = get("HUGINN_TASK_RETENTION_DAYS") {
+            c.task_retention_days = parse_retention_days(&v, c.task_retention_days);
+        }
+        if let Some(v) = get("HUGINN_BROWSER_OUTPUT_RETENTION_DAYS") {
+            c.browser_output_retention_days =
+                parse_retention_days(&v, c.browser_output_retention_days);
+        }
         if let Some(v) = get("HUGINN_TARGET_WORKER_VERSION") {
             c.target_worker_version = v;
         }
@@ -452,6 +471,14 @@ fn parse_rate_limit(name: &str, raw: &str) -> Result<u32, String> {
         return Err(format!("{name} must be a positive integer"));
     }
     Ok(value)
+}
+
+fn parse_retention_days(raw: &str, fallback: i64) -> i64 {
+    raw.trim()
+        .parse::<i64>()
+        .ok()
+        .filter(|value| *value >= 0)
+        .unwrap_or(fallback)
 }
 
 fn parse_bool(raw: &str, fallback: bool) -> bool {
@@ -895,5 +922,17 @@ mod tests {
         assert_eq!(config.rate_limit_enroll_per_minute, 30);
         assert_eq!(config.rate_limit_vm_per_minute, 60);
         assert_eq!(config.rate_limit_global_per_minute, 600);
+    }
+
+    #[test]
+    fn task_retention_defaults_and_parsing() {
+        let config = Config::default();
+        assert_eq!(config.task_output_retention_days, 30);
+        assert_eq!(config.task_retention_days, 365);
+        assert_eq!(config.browser_output_retention_days, 7);
+        assert_eq!(parse_retention_days("0", 30), 0);
+        assert_eq!(parse_retention_days(" 12 ", 30), 12);
+        assert_eq!(parse_retention_days("-1", 30), 30);
+        assert_eq!(parse_retention_days("bad", 30), 30);
     }
 }

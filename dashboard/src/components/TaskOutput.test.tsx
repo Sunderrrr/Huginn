@@ -95,4 +95,15 @@ describe("TaskResultView", () => {
     render(<TaskResultView task={{ ...taskWith("out"), status: "running", finished_at: null }} />);
     expect(screen.getByRole("status", { name: /loading/i })).toBeInTheDocument();
   });
+
+  it("shows that the output was deleted", () => {
+    const task = {
+      ...taskWith(""),
+      stdout: null,
+      stderr: null,
+      output_deleted: true,
+    } as Task;
+    render(<TaskResultView task={task} />);
+    expect(screen.getByText(/output deleted/i)).toBeInTheDocument();
+  });
 });

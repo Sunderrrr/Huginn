@@ -107,6 +107,11 @@ export function TaskResultView({ task }: { task: Task }) {
         {task.exit_code !== null && <span className="muted tiny">exit {task.exit_code}</span>}
         {IN_FLIGHT.has(task.status) && <Spinner />}
       </div>
+      {task.output_deleted && (
+        <div className="muted tiny" style={{ marginTop: 8 }}>
+          Output deleted
+        </div>
+      )}
       {task.stdout && <TaskOutput stdout={task.stdout} />}
       {task.stderr && (
         <pre className="codeblock" style={{ borderColor: "rgba(255,77,77,0.3)", marginTop: 8 }}>

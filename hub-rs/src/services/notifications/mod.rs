@@ -464,6 +464,7 @@ pub(crate) mod testing {
             finished_at: Some(Utc::now()),
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            output_deleted: false,
         }
     }
 

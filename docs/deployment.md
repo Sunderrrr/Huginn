@@ -109,6 +109,21 @@ header.
 Upgrades: re-run the same `docker compose … up -d --build` (the hub re-applies
 migrations on start).
 
+## Task retention
+
+Task output and finished task rows are deleted by an hourly background cleanup.
+The defaults keep task output for 30 days, browser captures and browser steps
+for 7 days, and finished task rows for 365 days. Set
+`HUGINN_TASK_OUTPUT_RETENTION_DAYS`, `HUGINN_BROWSER_OUTPUT_RETENTION_DAYS` or
+`HUGINN_TASK_RETENTION_DAYS` to `0` to keep that data forever. Unfinished tasks
+and audit rows are never deleted.
+
+This deletes existing data after an upgrade. On the first start with this
+version the hub logs how many output rows and task rows match the configured
+windows. The first cleanup waits 24 hours after that start, then runs every hour
+in batches of at most 500 rows and appends one audit entry with the counts only.
+The task API and dashboard mark scrubbed tasks as output deleted.
+
 ## Backup encryption
 
 Database backups are encrypted with [age](https://age-encryption.org) before
