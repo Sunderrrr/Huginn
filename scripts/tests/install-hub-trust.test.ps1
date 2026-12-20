@@ -113,7 +113,7 @@ function New-TestServerCertificate {
             [System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]::KeyEncipherment,
             $true))
     $eku = [System.Security.Cryptography.OidCollection]::new()
-    $eku.Add([System.Security.Cryptography.Oid]::new("1.3.6.1.5.5.7.3.1"))
+    $null = $eku.Add([System.Security.Cryptography.Oid]::new("1.3.6.1.5.5.7.3.1"))
     $request.CertificateExtensions.Add(
         [System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]::new($eku, $false))
     # Inside the validity of the CA: .NET refuses to issue past it.
