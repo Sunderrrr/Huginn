@@ -221,7 +221,7 @@ pub async fn update(pool: &PgPool, id: Uuid, patch: VmPatch) -> Result<Option<VM
          worker_version = COALESCE($6, worker_version), \
          worker_secret_hash = COALESCE($7, worker_secret_hash), \
          updated_at = $8 \
-         WHERE id = $1 RETURNING {COLUMNS}"
+         WHERE id = $1 AND state <> 'revoked'::vm_state RETURNING {COLUMNS}"
     ))
     .bind(id)
     .bind(patch.name)
@@ -243,7 +243,8 @@ pub async fn update_heartbeat(
     at: DateTime<Utc>,
 ) -> Result<Option<VM>, DbError> {
     let row = sqlx::query_as::<_, VM>(&format!(
-        "UPDATE vms SET last_heartbeat_at = $2, updated_at = $2 WHERE id = $1 RETURNING {COLUMNS}"
+        "UPDATE vms SET last_heartbeat_at = $2, updated_at = $2 \
+         WHERE id = $1 AND state <> 'revoked'::vm_state RETURNING {COLUMNS}"
     ))
     .bind(id)
     .bind(at)
@@ -263,7 +264,7 @@ pub async fn update_browser_engine_state(
 ) -> Result<Option<VM>, DbError> {
     let row = sqlx::query_as::<_, VM>(&format!(
         "UPDATE vms SET browser_engine_version = $2, browser_engine_reported_at = $3, \
-         updated_at = $3 WHERE id = $1 RETURNING {COLUMNS}"
+         updated_at = $3 WHERE id = $1 AND state <> 'revoked'::vm_state RETURNING {COLUMNS}"
     ))
     .bind(id)
     .bind(version)

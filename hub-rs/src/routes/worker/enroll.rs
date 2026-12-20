@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 
-use axum::extract::{rejection::JsonRejection, ConnectInfo, Extension, OriginalUri, State};
+use axum::extract::{ConnectInfo, Extension, OriginalUri, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
@@ -17,7 +17,7 @@ use crate::models::task::ActionTaskNew;
 use crate::models::{ActorType, VMState, WorkerArch};
 
 use super::{
-    client_ip, db_err, enforce_body_size, enforce_tls, map_json_rejection, validate_ip_literal,
+    client_ip, db_err, enforce_body_size, enforce_tls, read_json_body, validate_ip_literal,
     validate_os_info, WorkerState,
 };
 
@@ -90,7 +90,7 @@ pub(super) async fn enroll(
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-    body: Result<Json<WorkerEnrollRequest>, JsonRejection>,
+    body: axum::body::Body,
 ) -> Result<impl IntoResponse, ApiError> {
     enforce_tls(&headers, &uri, &state.config)?;
     let peer = peer.map(|Extension(ConnectInfo(addr))| addr);
@@ -105,7 +105,7 @@ pub(super) async fn enroll(
         );
     }
     enforce_body_size(&headers, state.config.max_body_bytes)?;
-    let body = body.map_err(map_json_rejection)?.0;
+    let body: WorkerEnrollRequest = read_json_body(body, state.config.max_body_bytes).await?;
     body.validate()?;
 
     let ip_address = body.ip_address.clone().or_else(|| ip.clone());
@@ -321,6 +321,18 @@ mod tests {
             req.validate().is_err(),
             "string values are capped at 256 chars"
         );
+        req.os_info = json!({"nested": ["x".repeat(5000)]});
+        assert!(
+            req.validate().is_err(),
+            "nested os_info must respect a total bound"
+        );
+        req.os_info = json!({});
+        req.worker_version = Some("v".repeat(65));
+        assert!(
+            req.validate().is_err(),
+            "worker_version is capped at 64 chars"
+        );
+        req.worker_version = None;
         let many: serde_json::Map<String, serde_json::Value> =
             (0..21).map(|i| (format!("k{i}"), json!(1))).collect();
         req.os_info = serde_json::Value::Object(many);
@@ -376,6 +388,23 @@ mod tests {
         assert_eq!(
             body_json(response).await,
             json!({"detail": "request body too large"})
+        );
+    }
+
+    #[tokio::test]
+    async fn enroll_rejects_oversized_chunked_bodies() {
+        let app = router(test_state(false));
+        let (request, bytes_read) =
+            crate::routes::worker::testing::chunked_request("POST", "/api/worker/enroll", 40, 2048);
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            body_json(response).await,
+            json!({"detail": "request body too large"})
+        );
+        assert!(
+            bytes_read.load(std::sync::atomic::Ordering::SeqCst) < 40 * 2048,
+            "the handler must stop reading once the byte cap is crossed"
         );
     }
 
