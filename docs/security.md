@@ -196,6 +196,22 @@ infrastructure: lock down the hub, use TLS, and keep the audit log.
 - **Nothing survives a task.** The engine and its process group are killed on
   every exit path, and no cookie or storage state is carried over.
 
+### Data retention
+- **Finished task content is removed eventually.** The hub clears `stdout`,
+  `stderr`, browser captures and browser steps from finished tasks after a
+  retention window. `HUGINN_TASK_OUTPUT_RETENTION_DAYS` defaults to 30 days.
+  `HUGINN_BROWSER_OUTPUT_RETENTION_DAYS` defaults to 7 days for browser tasks.
+  `HUGINN_TASK_RETENTION_DAYS` defaults to 365 days and deletes the finished
+  task rows themselves. Set a value to `0` to keep that data forever. A task
+  that has not finished is never touched.
+- **The audit log is never deleted by retention.** Each cleanup that changes at
+  least one row appends one audit entry with the counts only.
+- **The first cleanup warns before deleting.** On the first start with this
+  version the hub logs how many output rows and task rows match the configured
+  windows. The first cleanup waits 24 hours after that start. It then runs every
+  hour in batches of at most 500 rows. The task API returns `output_deleted` and
+  the dashboard shows "Output deleted" for scrubbed tasks.
+
 ### Auditability
 - **The audit log is hash-chained**: each row's SHA-256 covers the previous hash
   and the row's fields, and rows written since migration 0013 (hash version 2)

@@ -22,6 +22,7 @@ pub mod metrics;
 pub mod notifications;
 pub mod oidc;
 pub mod rate_limit;
+pub mod retention;
 pub mod versioning;
 pub mod webauthn;
 

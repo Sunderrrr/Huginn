@@ -125,6 +125,7 @@ pub struct TaskOut {
     pub stdout: Option<String>,
     pub stderr: Option<String>,
     pub error: Option<String>,
+    pub output_deleted: bool,
     #[serde(with = "ts")]
     pub created_at: chrono::DateTime<chrono::Utc>,
     #[serde(with = "ts_opt")]
@@ -143,6 +144,7 @@ impl From<Task> for TaskOut {
             stdout: task.stdout,
             stderr: task.stderr,
             error: task.error,
+            output_deleted: task.output_deleted,
             created_at: task.created_at,
             finished_at: task.finished_at,
         }
@@ -271,6 +273,7 @@ mod tests {
             finished_at: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
+            output_deleted: false,
         }
     }
 
@@ -391,11 +394,14 @@ mod tests {
         task.stderr = Some("err".into());
         task.error = Some("boom".into());
         task.finished_at = Some(task.created_at);
+        task.output_deleted = true;
         let out = serde_json::to_value(TaskOut::from(task)).unwrap();
         assert_eq!(out["type"], "action");
         assert_eq!(out["status"], "failed");
         assert_eq!(out["exit_code"], 3);
         assert_eq!(out["action_name"], "status");
+        assert_eq!(out["output_deleted"], true);
+        assert_eq!(out["stdout"], "out");
         assert!(out.get("payload").is_none(), "the payload is never exposed");
         assert!(out.get("created_by").is_none());
         assert_eq!(out["created_at"], out["finished_at"]);

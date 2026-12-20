@@ -47,6 +47,9 @@ fn normalize(v: &Value) -> Value {
             let mcp_token = map.contains_key("allowed_ip");
             let audit_report = map.contains_key("intact");
             let audit_list = map.get("path").and_then(Value::as_str) == Some("/api/audit?limit=5");
+            let task_row = map.contains_key("stdout")
+                && map.contains_key("stderr")
+                && map.contains_key("exit_code");
             Value::Object(
                 map.iter()
                     // `backup_s3_*`, `backup_age_recipient`,
@@ -91,6 +94,7 @@ fn normalize(v: &Value) -> Value {
                             && key != "browser_enabled"
                             && key != "enrollment_base_url"
                             && key != "install_browser"
+                            && !(task_row && key == "output_deleted")
                             // Added with audit chain v2 verification, only on
                             // verify reports (objects carrying `intact`).
                             && !(audit_report
@@ -789,6 +793,25 @@ mod tests {
             json!("browser_engine_check"),
             "only the audit list response is filtered"
         );
+    }
+
+    #[test]
+    fn normalize_strips_output_deleted_only_from_task_rows() {
+        let task = json!({
+            "id": "11111111-1111-1111-1111-111111111111",
+            "type": "command",
+            "status": "succeeded",
+            "exit_code": 0,
+            "stdout": "ok",
+            "stderr": null,
+            "output_deleted": true,
+        });
+        let out = normalize(&task);
+        assert!(out.get("output_deleted").is_none());
+        assert_eq!(out["stdout"], json!("ok"));
+
+        let other = json!({"output_deleted": true, "stdout": "not a task"});
+        assert_eq!(normalize(&other)["output_deleted"], json!(true));
     }
 
     #[test]

@@ -49,7 +49,7 @@ pub const MAX_CLAIM_CANCELLATIONS: usize = 50;
 
 const COLUMNS: &str = "id, vm_id, type, action_name, payload, status, stdout, stderr, exit_code, \
                       error, retries, created_by, idempotency_key, dispatched_at, started_at, \
-                      finished_at, created_at, updated_at";
+                      finished_at, created_at, updated_at, output_deleted";
 
 /// A queued (or running/finished) unit of work for one VM.
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
@@ -75,6 +75,9 @@ pub struct Task {
     pub finished_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// True once retention wiped the stored output and browser steps.
+    #[serde(default)]
+    pub output_deleted: bool,
 }
 
 /// Generic insert payload (all typed `create_*` helpers funnel here).
@@ -1593,6 +1596,7 @@ mod tests {
             finished_at: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            output_deleted: false,
         };
         let v = serde_json::to_value(&t).unwrap();
         assert_eq!(v["type"], "command");

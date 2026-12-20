@@ -510,6 +510,91 @@ mod tests {
         assert_eq!(v["result_status"], "succeeded");
     }
 
+    #[tokio::test]
+    async fn live_verify_pages_5000_rows_and_reports_the_tampered_row() {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let _guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = crate::db::connect(&url, 4).await.expect("connect");
+        sqlx::query("DROP SCHEMA public CASCADE")
+            .execute(&pool)
+            .await
+            .expect("drop schema");
+        sqlx::query("CREATE SCHEMA public")
+            .execute(&pool)
+            .await
+            .expect("create schema");
+        crate::db::run_migrations(&pool).await.expect("migrations");
+
+        let base = truncate_to_micros(Utc::now() - chrono::Duration::days(1));
+        let mut tx = pool.begin().await.unwrap();
+        let mut prev = GENESIS_HASH.to_owned();
+        let mut last_id = 0i64;
+        let mut tamper_id = 0i64;
+        for n in 1..=5000i64 {
+            let ts = base + chrono::Duration::microseconds(n);
+            let mut new = AuditNew::new(ActorType::System, "seed", "row");
+            new.detail = serde_json::json!({"n": n});
+            let fields = new.hash_fields_versioned(ts, HASH_VERSION_CHAINED);
+            let row_hash = crate::security::audit::compute_row_hash(&prev, &fields);
+            let (id,): (i64,) = sqlx::query_as(
+                "INSERT INTO audit_log (ts, actor_type, actor_id, event_type, vm_id, \
+                 action_name, command, result_status, exit_code, detail, source_ip, \
+                 prev_hash, row_hash, hash_version) \
+                 VALUES ($1, $2, $3, $4, NULL, NULL, NULL, NULL, NULL, $5, NULL, $6, $7, $8) \
+                 RETURNING id",
+            )
+            .bind(ts)
+            .bind(new.actor_type)
+            .bind(&new.actor_id)
+            .bind(&new.event_type)
+            .bind(&new.detail)
+            .bind(&prev)
+            .bind(&row_hash)
+            .bind(HASH_VERSION_CHAINED)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            prev = row_hash;
+            last_id = id;
+            if n == 4321 {
+                tamper_id = id;
+            }
+        }
+        sqlx::query(
+            "UPDATE audit_chain_head SET row_count = $1, last_id = $2, last_hash = $3, \
+             updated_at = now() WHERE id = 1",
+        )
+        .bind(5000i64)
+        .bind(last_id)
+        .bind(&prev)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let ok = verify_chain_report(&pool).await.unwrap();
+        assert!(ok.intact, "5000-row chain verifies: {ok:?}");
+        assert_eq!(ok.rows, 5000);
+        assert_eq!(ok.last_id, last_id);
+
+        sqlx::query("UPDATE audit_log SET event_type = 'tampered' WHERE id = $1")
+            .bind(tamper_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let bad = verify_chain_report(&pool).await.unwrap();
+        assert!(!bad.intact, "tampering must be detected: {bad:?}");
+        assert_eq!(bad.reason.as_deref(), Some("broken_link"));
+        assert_eq!(bad.at_id, Some(tamper_id), "tamper reported at row 4321");
+        assert_eq!(
+            bad.rows, 4321,
+            "verification stopped at the altered page row"
+        );
+    }
+
     #[test]
     fn hash_v2_commits_to_microsecond_ts_and_version() {
         let new = AuditNew::new(ActorType::User, "alice", "login");
