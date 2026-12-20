@@ -30,6 +30,9 @@ const SHA256_RE = /^[0-9a-fA-F]{64}$/;
 const TOKEN_RE = /^[A-Za-z0-9_-]+$/;
 const ORIGIN_RE =
   /^https?:\/\/(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)(?::[0-9]{1,5})?$/;
+const BASE_URL_RE =
+  /^https?:\/\/(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)(?::[0-9]{1,5})?(\/.*)?$/i;
+const PATH_SEGMENT_RE = /^[A-Za-z0-9._~-]+$/;
 
 function validateSha256(value: unknown, name: string): string {
   if (typeof value !== "string" || !SHA256_RE.test(value)) {
@@ -38,30 +41,48 @@ function validateSha256(value: unknown, name: string): string {
   return value.toLowerCase();
 }
 
-function validateOrigin(base: unknown): string {
+function validateBaseUrl(base: unknown): string {
   if (typeof base !== "string" || base.length === 0) {
-    throw new Error("install URL must be an origin such as https://hub.example");
+    throw new Error("install base URL must be a URL such as https://hub.example");
   }
   let url: URL;
   try {
     url = new URL(base);
   } catch {
-    throw new Error("install URL must be an origin such as https://hub.example");
+    throw new Error("install base URL must be a URL such as https://hub.example");
   }
   if (url.protocol !== "https:" && url.protocol !== "http:") {
-    throw new Error("install URL must use http or https");
+    throw new Error("install base URL must use http or https");
   }
   if (url.username || url.password || url.search || url.hash) {
-    throw new Error("install URL must not carry credentials, a query or a fragment");
+    throw new Error("install base URL must not carry credentials, a query or a fragment");
   }
-  if (url.pathname !== "/" && url.pathname !== "") {
-    throw new Error("install URL must be an origin without a path");
+  const match = BASE_URL_RE.exec(base);
+  if (!match) {
+    throw new Error("install base URL contains characters that are not allowed");
   }
   const origin = url.origin;
   if (!ORIGIN_RE.test(origin)) {
-    throw new Error("install URL contains characters that are not allowed in an origin");
+    throw new Error("install base URL contains characters that are not allowed in the host");
   }
-  return origin;
+  const rawPath = match[1] ?? "";
+  if (rawPath === "" || rawPath === "/") {
+    return origin;
+  }
+  const path = rawPath.endsWith("/") ? rawPath.slice(0, -1) : rawPath;
+  const segments = path.slice(1).split("/");
+  if (
+    segments.some(
+      (segment) =>
+        segment === "" ||
+        segment === "." ||
+        segment === ".." ||
+        !PATH_SEGMENT_RE.test(segment),
+    )
+  ) {
+    throw new Error("install base URL path contains characters that are not allowed");
+  }
+  return `${origin}${path}`;
 }
 
 function validateToken(token: unknown): string {
@@ -126,7 +147,7 @@ export function installCommand(
   token: string,
   fingerprints: CommandFingerprints,
 ): string {
-  const origin = validateOrigin(base);
+  const baseUrl = validateBaseUrl(base);
   const cleanToken = validateToken(token);
   const { scriptSha256, caSha256: ca } = normalizeFingerprints(fingerprints);
   if (os === "windows") {
@@ -137,17 +158,17 @@ export function installCommand(
     const caArg = ca ? ` -CaSha256 "${ca}"` : "";
     return powershellVerifiedCommand(
       "install",
-      origin,
+      baseUrl,
       scriptSha256,
-      `pwsh -NoProfile -ExecutionPolicy Bypass -File $installer -HUB_URL "${origin}" -Token "${cleanToken}"${caArg}`,
+      `pwsh -NoProfile -ExecutionPolicy Bypass -File $installer -HUB_URL "${baseUrl}" -Token "${cleanToken}"${caArg}`,
     );
   }
   const caEnv = ca ? ` CA_SHA256=${ca}` : "";
   return bashVerifiedCommand(
     "install",
-    origin,
+    baseUrl,
     scriptSha256,
-    `HUB_URL=${origin} TOKEN=${cleanToken}${caEnv} `,
+    `HUB_URL=${baseUrl} TOKEN=${cleanToken}${caEnv} `,
   );
 }
 
@@ -160,7 +181,7 @@ export function uninstallCommand(
   base: string,
   fingerprints: CommandFingerprints,
 ): string {
-  const origin = validateOrigin(base);
+  const baseUrl = validateBaseUrl(base);
   const { scriptSha256 } = normalizeFingerprints(fingerprints);
   if (os && os.toLowerCase() === "windows") {
     // Same rule as the installer: the script is run AS A FILE. `irm | iex`
@@ -168,10 +189,10 @@ export function uninstallCommand(
     // session before it can report anything.
     return powershellVerifiedCommand(
       "uninstall",
-      origin,
+      baseUrl,
       scriptSha256,
       `pwsh -NoProfile -ExecutionPolicy Bypass -File $uninstaller`,
     );
   }
-  return bashVerifiedCommand("uninstall", origin, scriptSha256, "");
+  return bashVerifiedCommand("uninstall", baseUrl, scriptSha256, "");
 }

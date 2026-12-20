@@ -35,6 +35,7 @@ interface StubOptions {
   scriptPending?: boolean;
   caPem?: string;
   caStatus?: number;
+  createdMaxUses?: number;
 }
 
 function stubApi(options: StubOptions = {}, onCall?: Handler) {
@@ -67,7 +68,7 @@ function stubApi(options: StubOptions = {}, onCall?: Handler) {
               id: "t1",
               token: SAMPLE_ENROLLMENT_TOKEN,
               label: "x",
-              max_uses: 1,
+              max_uses: options.createdMaxUses ?? 1,
               uses_count: 0,
               auto_approve: false,
               install_browser: false,
@@ -258,6 +259,39 @@ describe("AddVmModal", () => {
 
     rerender(tree(false));
     await waitFor(() => expect(scriptCall?.init?.signal?.aborted).toBe(true));
+  });
+
+  it("describes a single-use token and says it is shown only once", async () => {
+    stubApi({ createdMaxUses: 1 });
+    renderModal();
+    fireEvent.click(await screen.findByRole("button", { name: /Create invite/i }));
+    const text = await screen.findByText(/single-use/i);
+    expect(text).toHaveTextContent(/shown only once/i);
+  });
+
+  it("describes a reusable token and says it is shown only once", async () => {
+    stubApi({ createdMaxUses: 0 });
+    renderModal();
+    fireEvent.click(screen.getByRole("checkbox", { name: /Reusable/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Create invite/i }));
+    const text = await screen.findByText(/token is reusable/i);
+    expect(text).toHaveTextContent(/shown only once/i);
+    expect(text).not.toHaveTextContent(/single-use/i);
+  });
+
+  it("describes a 25-use token as valid for 25 enrollments, shown only once", async () => {
+    stubApi({ createdMaxUses: 25 });
+    renderModal();
+    fireEvent.click(
+      screen.getByRole("checkbox", { name: /Auto-approve enrolled VMs/i }),
+    );
+    fireEvent.change(screen.getByLabelText(/^uses$/i), {
+      target: { value: "25" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Create invite/i }));
+    const text = await screen.findByText(/valid for 25 enrollments/i);
+    expect(text).toHaveTextContent(/shown only once/i);
+    expect(text).not.toHaveTextContent(/single-use/i);
   });
 
   it("defaults auto-approve tokens to a one-hour, one-use token", async () => {
