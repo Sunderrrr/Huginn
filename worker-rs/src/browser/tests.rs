@@ -755,20 +755,16 @@ async fn network_filter_probe_distinguishes_timeout_success_and_local_errors() {
     );
 
     // A bind failure (source is not a local address) is a distinct probe
-    // failure too.
-    let err = verify_network_filter_from(
-        std::net::Ipv4Addr::new(192, 0, 2, 1),
-        address,
-        closed_port,
-        std::time::Duration::from_millis(300),
-    )
-    .await
-    .expect_err("bind failure must not prove the filter is active");
+    // failure too. Classify it directly: with `ip_nonlocal_bind=1` the bind
+    // would succeed on hosts that route 192.0.2.1.
+    let cause = "bind source 192.0.2.1: cannot assign requested address";
+    let err = network_filter_outcome(Err(ConnectError::Other(cause.to_owned())))
+        .expect_err("bind failure must not prove the filter is active");
     assert!(
         err.starts_with("could not check the network filter:"),
         "{err}"
     );
-    assert!(err.contains("bind source 192.0.2.1"), "{err}");
+    assert!(err.contains(cause), "{err}");
 }
 
 #[tokio::test]
