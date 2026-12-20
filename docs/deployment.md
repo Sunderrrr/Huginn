@@ -130,9 +130,10 @@ Some hosts stop containers on their own (a supervisor, a maintenance script).
 `restart: unless-stopped` does **not** bring back a container that was stopped
 explicitly, so the hub and the TLS edge can stay down for hours.
 
-`scripts/ensure-stack.sh` is an idempotent check that starts whatever is not
-running and recreates the project only if a container vanished. Run it as a
-systemd timer on the host:
+`scripts/ensure-stack.sh` works with Docker and Podman and honors
+`CONTAINER_ENGINE` like `deploy/manage.sh`. It is an idempotent check that
+starts whatever is not running and recreates the project only if a container
+vanished. Run it as a systemd timer on the host:
 
 ```bash
 systemctl enable --now huginn-ensure-stack.timer   # every two minutes

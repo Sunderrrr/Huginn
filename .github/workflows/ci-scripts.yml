@@ -38,7 +38,7 @@ jobs:
             sudo apt-get install -y --no-install-recommends shellcheck
           fi
           status=0
-          for file in scripts/*.sh scripts/tests/*.sh; do
+          for file in scripts/*.sh scripts/lib/*.sh scripts/tests/*.sh deploy/*.sh; do
             printf '%-28s ' "$file"
             if shellcheck -S warning "$file"; then
               echo "ok"
@@ -60,6 +60,9 @@ jobs:
             sudo apt-get install -y --no-install-recommends nginx
           fi
           bash scripts/tests/dashboard-edge-headers.test.sh
+      - name: Run ops scripts test
+        run: |
+          bash scripts/tests/ops-scripts.test.sh
       - name: Parse the PowerShell scripts
         # The Windows scripts are parsed with the real PowerShell parser
         # (pwsh is preinstalled on the runner): a syntax error is caught here

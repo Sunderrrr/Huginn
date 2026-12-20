@@ -30,6 +30,11 @@ if [ -z "$VERSION" ]; then
   echo "==> no version given, using latest tag ${VERSION}"
 fi
 
+if [[ ! "${VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+  echo "error: version must have the form vX.Y.Z with an optional pre-release suffix (got '${VERSION}')" >&2
+  exit 2
+fi
+
 if command -v sha256sum >/dev/null 2>&1; then
   SHA256_CMD=(sha256sum)
 elif command -v shasum >/dev/null 2>&1; then
@@ -43,8 +48,9 @@ here="$(cd "$(dirname "$0")" && pwd)"
 out="${here}/artifacts"
 rust_dir="$(cd "${here}/../worker-rs" 2>/dev/null && pwd || true)"
 mkdir -p "$out"
-# A signature from a previous build does not cover the new checksums.
-rm -f "${out}/checksums.txt.minisig"
+# Old workers and manifests must not leak into the new checksums; leave
+# anything else in the output directory alone. A stale signature is removed.
+rm -f "${out}"/huginn-worker-* "${out}"/checksums.txt "${out}"/checksums.txt.minisig
 
 build_rust() {
   [ -n "$rust_dir" ] || { echo "worker-rs/ not found" >&2; exit 1; }

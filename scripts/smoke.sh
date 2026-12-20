@@ -12,12 +12,53 @@
 # Exits 0 when everything answers, 1 otherwise (and prints what failed).
 set -u
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LIB_FILE="${SCRIPT_DIR}/lib/stack.sh"
+if [ ! -r "${LIB_FILE}" ]; then
+  echo "error: cannot load shared library: ${LIB_FILE}" >&2
+  exit 1
+fi
+# shellcheck source=lib/stack.sh
+. "${LIB_FILE}"
+
 BASE="${1:-}"
 if [ -z "$BASE" ]; then
-  BASE="$(grep -E '^HUGINN_DOMAIN=' /opt/huginn/deploy/.env.prod 2>/dev/null | cut -d= -f2- | tr -d '"')"
-  BASE="${BASE:-https://100.73.17.140}"
+  BASE="${HUGINN_DOMAIN:-}"
+  if [ -z "$BASE" ]; then
+    if [ -n "${HUGINN_DEPLOY_DIR:-}" ]; then
+      deploy_dirs="${HUGINN_DEPLOY_DIR}"
+    else
+      deploy_dirs="${SCRIPT_DIR}/../deploy /opt/huginn/deploy"
+    fi
+    for dir in ${deploy_dirs}; do
+      if [ -r "${dir}/.env.prod" ]; then
+        BASE="$(grep -E '^HUGINN_DOMAIN=' "${dir}/.env.prod" 2>/dev/null | cut -d= -f2- | tr -d '"' || true)"
+        [ -n "${BASE}" ] && break
+      fi
+    done
+  fi
+  if [ -z "${BASE}" ]; then
+    echo "error: no base URL given, HUGINN_DOMAIN is unset and no HUGINN_DOMAIN found in .env.prod" >&2
+    exit 2
+  fi
+  case "${BASE}" in
+    http://*|https://*) ;;
+    *) BASE="https://${BASE}" ;;
+  esac
 fi
 BASE="${BASE%/}"
+
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/huginn-smoke.XXXXXX")" || {
+  echo "error: cannot create a temporary directory" >&2
+  exit 1
+}
+cleanup() {
+  local rc=$?
+  trap - EXIT
+  rm -rf "${TMP_DIR}"
+  exit "${rc}"
+}
+trap cleanup EXIT
 
 # The dev compose publishes the three services on different ports; the
 # production one serves them from a single origin.
@@ -28,9 +69,11 @@ CURL_OPTS="-sSL"
 [ "${SMOKE_INSECURE:-0}" = "1" ] && CURL_OPTS="$CURL_OPTS -k"
 
 fail=0
-# The container engine: podman on the host, docker in the CI.
-ENGINE=docker
-command -v podman >/dev/null 2>&1 && ENGINE=podman
+# The container engine: same selection as manage.sh.
+ENGINE=""
+if [ -n "${CONTAINER_ENGINE:-}" ] || command -v podman >/dev/null 2>&1 || command -v docker >/dev/null 2>&1; then
+  ENGINE="$(huginn_pick_engine)" || exit 2
+fi
 ok()   { printf '  \033[32mok\033[0m   %s\n' "$1"; }
 bad()  { printf '  \033[31mFAIL\033[0m %s\n' "$1"; fail=1; }
 
@@ -79,7 +122,7 @@ is_script() {
   [ -s "$1" ] && ! grep -qi '<!doctype html' "$1"
 }
 
-reference="/tmp/smoke-script-reference"
+reference="${TMP_DIR}/script-reference"
 edge=0
 for f in install.sh install.ps1; do
   code=$(fetch_script "$f" "$reference")
@@ -91,7 +134,7 @@ done
 rm -f "$reference"
 
 for f in install.sh install.ps1 uninstall.sh uninstall.ps1; do
-  served="/tmp/smoke-script-$f"
+  served="${TMP_DIR}/script-$f"
   code=$(fetch_script "$f" "$served")
   if [ "$code" = "200" ] && is_script "$served"; then
     ok "GET /$f -> $code ($(wc -c <"$served" | tr -d ' ') bytes)"
@@ -105,7 +148,7 @@ for f in install.sh install.ps1 uninstall.sh uninstall.ps1; do
 done
 
 # 4. The manifest, and the Windows asset it must list.
-manifest=/tmp/smoke-checksums.txt
+manifest="${TMP_DIR}/checksums.txt"
 rm -f "$manifest"
 code=000
 tries=0
@@ -119,7 +162,7 @@ if [ "$code" = "200" ]; then
   ok "GET /dist/checksums.txt -> $code"
   missing=""
   for asset in huginn-worker-linux-amd64 huginn-worker-linux-arm64 huginn-worker-windows-amd64.exe; do
-    grep -q "  $asset\$" /tmp/smoke-checksums.txt || missing="$missing $asset"
+    grep -q "  $asset\$" "${manifest}" || missing="$missing $asset"
   done
   if [ -n "$missing" ]; then
     bad "the manifest has no entry for:$missing"
@@ -147,12 +190,12 @@ case "$code" in
 esac
 
 # 6. The database answers and the fleet is readable.
-if command -v "$ENGINE" >/dev/null 2>&1; then
+if [ -n "${ENGINE}" ] && command -v "${ENGINE}" >/dev/null 2>&1; then
   # The hub answers /healthz only when it can reach the database, so the
   # database is already covered above. The container states are reported for
   # the eye: a stack that does not run the same set of containers (the dev
   # stack has no TLS edge) is not a failure.
-  for c in huginn-postgres huginn-hub huginn-mcp huginn-dashboard huginn-caddy; do
+  for c in ${HUGINN_CONTAINERS}; do
     state=$($ENGINE inspect -f '{{.State.Status}}' "$c" 2>/dev/null || echo absent)
     health=$($ENGINE inspect -f '{{.State.Health.Status}}' "$c" 2>/dev/null || echo none)
     if [ "$state" = "running" ] && { [ "$health" = "healthy" ] || [ "$health" = "none" ]; }; then
@@ -168,4 +211,4 @@ if [ "$fail" = "0" ]; then
 else
   echo "==> smoke: FAILED"
 fi
-exit $fail
+exit "${fail}"

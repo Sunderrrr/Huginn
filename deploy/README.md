@@ -51,8 +51,11 @@ CONTAINER_ENGINE=docker ./manage.sh up
 CONTAINER_ENGINE=podman ./manage.sh up
 ```
 
-Everything below applies to both engines. If you call compose yourself,
-replace `docker compose` with `podman-compose` (or `podman compose`).
+`scripts/ensure-stack.sh` and `scripts/smoke.sh` use that same selection, and
+so does `scripts/backup-db.sh`. `CONTAINER_ENGINE` therefore applies to every
+operational script. Everything below applies to both engines. If you call
+compose yourself, replace `docker compose` with `podman-compose` (or
+`podman compose`).
 
 ## Podman
 
@@ -155,8 +158,9 @@ containers. `restart: unless-stopped` does **not** restart a container that was
 stopped explicitly, so the hub and the TLS edge can stay down for hours.
 
 `scripts/ensure-stack.sh` is an idempotent check that starts whatever is not
-running (and recreates the project only if a container vanished). Install it as
-a systemd timer on the host:
+running. It recreates the project only if a container vanished or an unhealthy
+one cannot be restarted, and it removes only the project's own containers.
+Install it as a systemd timer on the host:
 
 ```bash
 systemctl enable --now huginn-ensure-stack.timer   # every 2 minutes
