@@ -308,48 +308,27 @@ impl AdminStore for PgStore {
         patch: SchedulePatch,
     ) -> StoreFuture<'_, Result<Option<ScheduledCommand>, DbError>> {
         Box::pin(async move {
-            // `COALESCE` covers "leave untouched"; the boolean flags cover
-            // "explicitly sent as null" (`exclude_unset` + `setattr(None)` in
-            // the Python service) — clearing a column is the one case the
-            // models layer's COALESCE-only patch cannot express.
-            let clear_vm = patch.target_vm_id.is_some_and(|v| v.is_none());
-            let clear_tag = patch.target_tag_id.is_some_and(|v| v.is_none());
-            let clear_action = patch.action_name.as_ref().is_some_and(|v| v.is_none());
-            let clear_command = patch.command.as_ref().is_some_and(|v| v.is_none());
-            let row = sqlx::query_as::<_, ScheduledCommand>(
-                "UPDATE scheduled_commands SET \
-                 name = COALESCE($2, name), \
-                 enabled = COALESCE($3, enabled), \
-                 target_kind = COALESCE($4, target_kind), \
-                 target_vm_id = CASE WHEN $5 THEN NULL ELSE COALESCE($6, target_vm_id) END, \
-                 target_tag_id = CASE WHEN $7 THEN NULL ELSE COALESCE($8, target_tag_id) END, \
-                 task_kind = COALESCE($9, task_kind), \
-                 action_name = CASE WHEN $10 THEN NULL ELSE COALESCE($11, action_name) END, \
-                 params = COALESCE($12::json, params), \
-                 command = CASE WHEN $13 THEN NULL ELSE COALESCE($14, command) END, \
-                 cron_expression = COALESCE($15, cron_expression), \
-                 updated_at = $16 \
-                 WHERE id = $1 RETURNING *",
-            )
-            .bind(schedule_id)
-            .bind(&patch.name)
-            .bind(patch.enabled)
-            .bind(&patch.target_kind)
-            .bind(clear_vm)
-            .bind(patch.target_vm_id.flatten())
-            .bind(clear_tag)
-            .bind(patch.target_tag_id.flatten())
-            .bind(&patch.task_kind)
-            .bind(clear_action)
-            .bind(patch.action_name.as_ref().and_then(|v| v.as_deref()))
-            .bind(patch.params.clone())
-            .bind(clear_command)
-            .bind(patch.command.as_ref().and_then(|v| v.as_deref()))
-            .bind(&patch.cron_expression)
-            .bind(Utc::now())
-            .fetch_optional(&self.pool)
-            .await?;
-            Ok(row)
+            let clear_vm = matches!(patch.target_vm_id, Some(None));
+            let clear_tag = matches!(patch.target_tag_id, Some(None));
+            let clear_action = matches!(patch.action_name, Some(None));
+            let clear_command = matches!(patch.command, Some(None));
+            let model_patch = crate::models::scheduled_command::ScheduledCommandPatch {
+                name: patch.name,
+                enabled: patch.enabled,
+                target_kind: patch.target_kind,
+                target_vm_id: patch.target_vm_id.flatten(),
+                clear_target_vm_id: clear_vm,
+                target_tag_id: patch.target_tag_id.flatten(),
+                clear_target_tag_id: clear_tag,
+                task_kind: patch.task_kind,
+                action_name: patch.action_name.flatten(),
+                clear_action_name: clear_action,
+                params: patch.params,
+                command: patch.command.flatten(),
+                clear_command,
+                cron_expression: patch.cron_expression,
+            };
+            crate::models::scheduled_command::update(&self.pool, schedule_id, model_patch).await
         })
     }
 

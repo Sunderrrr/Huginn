@@ -402,8 +402,35 @@ async fn update_schedule(
     let body = json_body(body)?;
     body.validate()?;
 
-    if state.store.get_schedule(schedule_id).await?.is_none() {
+    let Some(existing) = state.store.get_schedule(schedule_id).await? else {
         return Err(RouteError::not_found("schedule not found"));
+    };
+    // Validate the merged row like creation, not only the fields sent.
+    let merged = ScheduleCreate {
+        name: body.name.clone().unwrap_or(existing.name),
+        enabled: body.enabled.unwrap_or(existing.enabled),
+        target_kind: body.target_kind.clone().unwrap_or(existing.target_kind),
+        target_vm_id: body.target_vm_id.unwrap_or(existing.target_vm_id),
+        target_tag_id: body.target_tag_id.unwrap_or(existing.target_tag_id),
+        task_kind: body.task_kind.clone().unwrap_or(existing.task_kind),
+        action_name: body.action_name.clone().unwrap_or(existing.action_name),
+        params: match &body.params {
+            Some(params) => params.clone(),
+            None => serde_json::from_value(existing.params).unwrap_or_default(),
+        },
+        command: body.command.clone().unwrap_or(existing.command),
+        cron_expression: body
+            .cron_expression
+            .clone()
+            .unwrap_or(existing.cron_expression),
+    };
+    merged.validate()?;
+    if merged.task_kind == "action" {
+        validate_action(
+            merged.action_name.as_deref().unwrap_or_default(),
+            &merged.params,
+        )
+        .map_err(RouteError::bad_request)?;
     }
     // `exclude_unset` so a PATCH-like edit only touches the fields the client
     // sent (and can explicitly clear target ids by sending null).
@@ -647,6 +674,148 @@ mod tests {
         assert_eq!(
             body_json(response).await,
             json!({"detail": "unknown action: 'reboot'"})
+        );
+    }
+
+    #[tokio::test]
+    async fn b4_update_validates_the_merged_schedule() {
+        let (_store, state, admin) = setup();
+        let cred = auth(&state, &admin);
+        let app = router(state.clone());
+        let request = json_request_with(
+            "POST",
+            "/api/schedules",
+            json!({
+                "name": "per-vm",
+                "target_kind": "vm",
+                "target_vm_id": Uuid::new_v4(),
+                "task_kind": "command",
+                "command": "uptime",
+                "cron_expression": "0 3 * * *"
+            }),
+            std::slice::from_ref(&cred),
+        );
+        let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let id = body_json(response).await["id"].as_str().unwrap().to_owned();
+
+        for (patch, detail) in [
+            (
+                json!({"command": null}),
+                "command required when task_kind=command",
+            ),
+            (
+                json!({"target_vm_id": null}),
+                "target_vm_id required when target_kind=vm",
+            ),
+        ] {
+            let app = router(state.clone());
+            let request = json_request_with(
+                "PUT",
+                &format!("/api/schedules/{id}"),
+                patch,
+                std::slice::from_ref(&cred),
+            );
+            let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(body_json(response).await, json!({"detail": detail}));
+        }
+
+        // The merge is validated like creation: unknown action / bad params.
+        let app = router(state.clone());
+        let request = json_request_with(
+            "PUT",
+            &format!("/api/schedules/{id}"),
+            json!({"task_kind": "action", "action_name": "reboot"}),
+            std::slice::from_ref(&cred),
+        );
+        let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body_json(response).await,
+            json!({"detail": "unknown action: 'reboot'"})
+        );
+    }
+
+    #[tokio::test]
+    async fn b4_reactivation_and_cron_change_do_not_use_old_last_run() {
+        let (store, state, admin) = setup();
+        let cred = auth(&state, &admin);
+        let old = Utc::now() - chrono::Duration::days(10);
+
+        let reactivated = Uuid::new_v4();
+        let cron_changed = Uuid::new_v4();
+        for (id, name) in [(reactivated, "reactivated"), (cron_changed, "cron-changed")] {
+            store.db.lock().unwrap().schedules.insert(
+                id,
+                ScheduledCommand {
+                    id,
+                    name: name.into(),
+                    enabled: true,
+                    target_kind: "all_active".into(),
+                    target_vm_id: None,
+                    target_tag_id: None,
+                    task_kind: "command".into(),
+                    action_name: None,
+                    params: json!({}),
+                    command: Some("uptime".into()),
+                    cron_expression: "0 3 * * *".into(),
+                    last_run_at: Some(old),
+                    run_base_at: None,
+                    created_by: None,
+                    created_at: old,
+                    updated_at: old,
+                },
+            );
+        }
+
+        let before = Utc::now();
+        for patch in [json!({"enabled": false}), json!({"enabled": true})] {
+            let app = router(state.clone());
+            let request = json_request_with(
+                "PUT",
+                &format!("/api/schedules/{reactivated}"),
+                patch,
+                std::slice::from_ref(&cred),
+            );
+            let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let app = router(state.clone());
+        let request = json_request_with(
+            "GET",
+            "/api/schedules",
+            serde_json::Value::Null,
+            std::slice::from_ref(&cred),
+        );
+        let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+        let rows = body_json(response).await;
+        let row = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == json!(reactivated.to_string()))
+            .unwrap();
+        let next: DateTime<Utc> = serde_json::from_value(row["next_run_at"].clone()).unwrap();
+        assert!(
+            next > before,
+            "reactivation must compute the next run after the activation, got {next}"
+        );
+
+        let app = router(state.clone());
+        let request = json_request_with(
+            "PUT",
+            &format!("/api/schedules/{cron_changed}"),
+            json!({"cron_expression": "15 4 * * *"}),
+            std::slice::from_ref(&cred),
+        );
+        let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let updated = body_json(response).await;
+        let next: DateTime<Utc> = serde_json::from_value(updated["next_run_at"].clone()).unwrap();
+        assert!(
+            next > before,
+            "a cron change must compute the next run after the change, got {next}"
         );
     }
 

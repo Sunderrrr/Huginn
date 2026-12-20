@@ -359,6 +359,7 @@ impl AdminStore for MockStore {
                 command: new.command,
                 cron_expression: new.cron_expression,
                 last_run_at: None,
+                run_base_at: None,
                 created_by: new.created_by,
                 created_at: now,
                 updated_at: now,
@@ -378,6 +379,12 @@ impl AdminStore for MockStore {
             let Some(row) = db.schedules.get_mut(&schedule_id) else {
                 return Ok(None);
             };
+            let now = Utc::now();
+            let was_enabled = row.enabled;
+            let cron_changed = patch
+                .cron_expression
+                .as_deref()
+                .is_some_and(|c| c != row.cron_expression);
             if let Some(v) = patch.name {
                 row.name = v;
             }
@@ -408,7 +415,10 @@ impl AdminStore for MockStore {
             if let Some(v) = patch.cron_expression {
                 row.cron_expression = v;
             }
-            row.updated_at = Utc::now();
+            if (!was_enabled && row.enabled) || cron_changed {
+                row.run_base_at = Some(now);
+            }
+            row.updated_at = now;
             Ok(Some(row.clone()))
         })
     }

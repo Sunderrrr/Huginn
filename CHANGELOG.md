@@ -569,6 +569,16 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   node name in the fleet table is a link. Error messages stay until you close
   them and are read out once. Buttons say when they are busy, and animations
   follow the system setting that asks for less motion.
+- **A schedule runs once per due time.** The hub claims the due time and
+  creates the tasks and their audit in one transaction, so a restart or a
+  second hub cannot run it twice. A failure on one VM no longer blocks the
+  others. Re-enabling a schedule or changing its cron no longer runs it at
+  once: the next run is counted from that change (migration 0015). Editing a
+  schedule is checked like creating one, and `null` clears a field. A very
+  large cron step no longer overflows, and a day field that starts with `*`
+  follows the usual cron rule. A panic in one background step is logged and
+  the others keep running. An `all_active` schedule logs and audits the
+  offline VMs it skips.
 - **Custom-action schedules run again:** the scheduler now queues them with their fixed commands payload, so the worker can claim and execute them instead of being refused.
 - **A Windows worker could keep running with a stale identity.** After a
   re-enrollment, the running service still held the previous (revoked)

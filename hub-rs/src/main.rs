@@ -20,11 +20,12 @@ use std::time::Duration;
 use axum::{routing::get, Json, Router};
 use chrono::Utc;
 use serde_json::json;
+use uuid::Uuid;
 
 use config::Config;
 use models::audit::AuditNew;
-use models::enums::{ActorType, UserRole, VMState};
-use models::task::{ActionTaskNew, CommandTaskNew, SweepConfig};
+use models::enums::{ActorType, TaskType, UserRole, VMState};
+use models::task::SweepConfig;
 use models::vm::VmListFilter;
 use routes::admin::{schedules as admin_schedules, AdminState};
 use routes::authapi::AuthState;
@@ -372,6 +373,32 @@ async fn ensure_settings(pool: &sqlx::PgPool, config: &Config) {
     }
 }
 
+/// Log the panic payload without hiding it, then let the sweeper continue.
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_owned()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
+/// Run one sweeper step in its own task so a panic is logged and contained.
+async fn run_sweeper_step<F>(name: &'static str, fut: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    match tokio::spawn(fut).await {
+        Ok(()) => {}
+        Err(e) if e.is_panic() => {
+            let msg = panic_message(e.into_panic());
+            tracing::error!("sweeper step {name} panicked: {msg}");
+        }
+        Err(e) => tracing::error!("sweeper step {name} failed: {e}"),
+    }
+}
+
 /// Background sweeper (port of `app/services/background.py`): task timeouts,
 /// offline VMs, and due scheduled commands. Runs every 30 s.
 async fn sweeper(pool: sqlx::PgPool, config: Config, events: Arc<TaskEvents>, bus: Arc<EventBus>) {
@@ -382,69 +409,110 @@ async fn sweeper(pool: sqlx::PgPool, config: Config, events: Arc<TaskEvents>, bu
 
         // 1. Timed-out dispatched tasks: idempotent actions are re-queued
         // (retry budget left) or dead-lettered; any other lost task fails.
-        let sweep_cfg = SweepConfig {
-            grace_seconds: config.default_task_timeout_seconds as i64 * 2 + 30,
-            dead_letter_retries: config.task_dead_letter_retries,
-        };
-        match models::task::sweep_timeouts(&pool, sweep_cfg).await {
-            Ok(res) => {
-                for vm_id in &res.requeued_vm_ids {
-                    events.notify_queue(&vm_id.to_string());
+        {
+            let pool = pool.clone();
+            let config = config.clone();
+            let events = events.clone();
+            let bus = bus.clone();
+            run_sweeper_step("sweep_timeouts", async move {
+                let sweep_cfg = SweepConfig {
+                    grace_seconds: config.default_task_timeout_seconds as i64 * 2 + 30,
+                    dead_letter_retries: config.task_dead_letter_retries,
+                };
+                match models::task::sweep_timeouts(&pool, sweep_cfg).await {
+                    Ok(res) => {
+                        for vm_id in &res.requeued_vm_ids {
+                            events.notify_queue(&vm_id.to_string());
+                        }
+                        for id in res.dead_lettered.iter().chain(res.failed.iter()) {
+                            events.notify(&id.to_string());
+                        }
+                        if !res.requeued_vm_ids.is_empty()
+                            || !res.dead_lettered.is_empty()
+                            || !res.failed.is_empty()
+                        {
+                            bus.publish_hint("tasks");
+                        }
+                    }
+                    Err(e) => tracing::warn!("sweep_timeouts failed: {e}"),
                 }
-                for id in res.dead_lettered.iter().chain(res.failed.iter()) {
-                    events.notify(&id.to_string());
-                }
-                if !res.requeued_vm_ids.is_empty()
-                    || !res.dead_lettered.is_empty()
-                    || !res.failed.is_empty()
-                {
-                    bus.publish_hint("tasks");
-                }
-            }
-            Err(e) => tracing::warn!("sweep_timeouts failed: {e}"),
+            })
+            .await;
         }
 
         // 2. Active VMs without a fresh heartbeat → offline (+ dashboard hint).
-        match models::vm::sweep_offline_vms(&pool, config.heartbeat_offline_seconds as i64).await {
-            Ok(vms) => {
-                if !vms.is_empty() {
-                    bus.publish_hint("vms");
+        {
+            let pool = pool.clone();
+            let config = config.clone();
+            let bus = bus.clone();
+            run_sweeper_step("sweep_offline_vms", async move {
+                match models::vm::sweep_offline_vms(&pool, config.heartbeat_offline_seconds as i64)
+                    .await
+                {
+                    Ok(vms) => {
+                        if !vms.is_empty() {
+                            bus.publish_hint("vms");
+                        }
+                    }
+                    Err(e) => tracing::warn!("sweep_offline_vms failed: {e}"),
                 }
-            }
-            Err(e) => tracing::warn!("sweep_offline_vms failed: {e}"),
+            })
+            .await;
         }
 
         // 3. Due scheduled commands.
-        run_due_schedules(&pool, &config, &events, &bus).await;
+        {
+            let pool = pool.clone();
+            let config = config.clone();
+            let events = events.clone();
+            let bus = bus.clone();
+            run_sweeper_step("run_due_schedules", async move {
+                run_due_schedules(&pool, &config, &events, &bus).await;
+            })
+            .await;
+        }
 
         // 4. Daily S3 backup + retention (best-effort: never breaks the loop).
-        let report = crate::services::backup::sweep_backup(&pool).await;
-        if let Some(reason) = report.skipped {
-            tracing::debug!("backup sweep skipped: {reason}");
+        {
+            let pool = pool.clone();
+            run_sweeper_step("sweep_backup", async move {
+                let report = crate::services::backup::sweep_backup(&pool).await;
+                if let Some(reason) = report.skipped {
+                    tracing::debug!("backup sweep skipped: {reason}");
+                }
+            })
+            .await;
         }
 
         // 5. Browser engine (Obscura) update check — best-effort, never breaks
         //    the loop. Records a proposal only; an admin approves it. Runs
         //    only when enabled, at the configured UTC time, at most daily.
-        if let Ok(Some(settings)) = crate::models::setting::get_settings_row(&pool).await {
-            let now = chrono::Utc::now();
-            if crate::services::browser_engine::should_check_now(
-                settings.browser_engine_auto_update,
-                &settings.browser_engine_check_time,
-                settings.browser_engine_last_check_at,
-                now,
-            ) {
-                match crate::services::browser_engine::check_for_update(&pool).await {
-                    Ok(msg) => tracing::info!("browser engine check: {msg}"),
-                    Err(e) => tracing::warn!("browser engine check failed: {e}"),
+        {
+            let pool = pool.clone();
+            run_sweeper_step("browser_engine_check", async move {
+                if let Ok(Some(settings)) = crate::models::setting::get_settings_row(&pool).await {
+                    let now = chrono::Utc::now();
+                    if crate::services::browser_engine::should_check_now(
+                        settings.browser_engine_auto_update,
+                        &settings.browser_engine_check_time,
+                        settings.browser_engine_last_check_at,
+                        now,
+                    ) {
+                        match crate::services::browser_engine::check_for_update(&pool).await {
+                            Ok(msg) => tracing::info!("browser engine check: {msg}"),
+                            Err(e) => tracing::warn!("browser engine check failed: {e}"),
+                        }
+                    }
                 }
-            }
+            })
+            .await;
         }
     }
 }
 
 /// Port of `scheduled_commands.run_due`: create tasks for every enabled
-/// schedule whose cron time has passed. Best-effort per VM/schedule.
+/// schedule whose cron time has passed. The due run is claimed atomically
+/// inside the task/audit transaction; each VM has its own savepoint.
 async fn run_due_schedules(
     pool: &sqlx::PgPool,
     config: &Config,
@@ -466,7 +534,102 @@ async fn run_due_schedules(
         if next > now {
             continue;
         }
+        let mut tx = match pool.begin().await {
+            Ok(tx) => tx,
+            Err(e) => {
+                tracing::warn!("schedule {} begin failed: {e}", sched.name);
+                continue;
+            }
+        };
+        let claimed: Result<Option<(Uuid,)>, sqlx::Error> = sqlx::query_as(
+            "UPDATE scheduled_commands SET last_run_at = $2 \
+             WHERE id = $1 AND last_run_at IS NOT DISTINCT FROM $3 AND enabled \
+             RETURNING id",
+        )
+        .bind(sched.id)
+        .bind(now)
+        .bind(sched.last_run_at)
+        .fetch_optional(&mut *tx)
+        .await;
+        match claimed {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                let _ = tx.rollback().await;
+                continue;
+            }
+            Err(e) => {
+                tracing::warn!("schedule {} claim failed: {e}", sched.name);
+                let _ = tx.rollback().await;
+                continue;
+            }
+        }
+
         let targets = resolve_schedule_targets(pool, &sched).await;
+
+        if sched.target_kind == "all_active" {
+            let skipped: Result<i64, sqlx::Error> =
+                sqlx::query_scalar("SELECT count(*) FROM vms WHERE state = $1")
+                    .bind(VMState::Offline)
+                    .fetch_one(&mut *tx)
+                    .await;
+            match skipped {
+                Ok(count) if count > 0 => {
+                    tracing::warn!(
+                        "schedule {} skipped {} offline VM(s) for all_active target",
+                        sched.name,
+                        count
+                    );
+                    let audit = AuditNew {
+                        actor_type: ActorType::System,
+                        actor_id: sched.name.clone(),
+                        event_type: "schedule_skipped".into(),
+                        vm_id: None,
+                        action_name: sched.action_name.clone(),
+                        command: sched.command.clone(),
+                        result_status: None,
+                        exit_code: None,
+                        detail: json!({
+                            "schedule_id": sched.id.to_string(),
+                            "skipped_offline_vms": count
+                        }),
+                        source_ip: None,
+                    };
+                    match sqlx::query("SAVEPOINT schedule_skipped")
+                        .execute(&mut *tx)
+                        .await
+                    {
+                        Ok(_) => match models::audit::append_chained_on(&mut tx, audit).await {
+                            Ok(_) => {
+                                let _ = sqlx::query("RELEASE SAVEPOINT schedule_skipped")
+                                    .execute(&mut *tx)
+                                    .await;
+                            }
+                            Err(e) => {
+                                tracing::warn!("schedule {} skipped audit failed: {e}", sched.name);
+                                let _ = sqlx::query("ROLLBACK TO SAVEPOINT schedule_skipped")
+                                    .execute(&mut *tx)
+                                    .await;
+                                let _ = sqlx::query("RELEASE SAVEPOINT schedule_skipped")
+                                    .execute(&mut *tx)
+                                    .await;
+                            }
+                        },
+                        Err(e) => {
+                            tracing::warn!(
+                                "schedule {} skipped audit savepoint failed: {e}",
+                                sched.name
+                            );
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!("schedule {} offline VM count failed: {e}", sched.name),
+            }
+        }
+
+        let created_by = format!("schedule:{}", sched.id);
+        let mut committed_vms: Vec<Uuid> = Vec::new();
+        let mut abort_tx = false;
         for vm in targets {
             // M-4: the scheduler must not bypass the exec-mode gate the API
             // enforces (routes/fleet/tasks/create.rs) — skip this VM.
@@ -480,66 +643,127 @@ async fn run_due_schedules(
                 );
                 continue;
             }
-            let Some(task) = create_scheduled_task(pool, config, &sched, &vm).await else {
+            let Some(task) = prepare_scheduled_task(pool, config, &sched, &vm).await else {
                 continue;
             };
-            // Record the trigger in the audit log (actor = schedule name, the
-            // id lives in detail), exactly like the Python service.
-            let audit = AuditNew {
-                actor_type: ActorType::System,
-                actor_id: sched.name.clone(),
-                event_type: if sched.task_kind == "action" {
-                    "scheduled_action".into()
-                } else {
-                    "scheduled_command".into()
-                },
-                vm_id: Some(vm.id),
-                action_name: sched.action_name.clone(),
-                command: sched.command.clone(),
-                result_status: None,
-                exit_code: None,
-                detail: json!({"schedule_id": sched.id.to_string(), "task_id": task.id.to_string()}),
-                source_ip: None,
-            };
-            if let Err(e) = models::audit::append_chained(pool, audit).await {
-                tracing::warn!("schedule audit append failed: {e}");
+            if let Err(e) = sqlx::query("SAVEPOINT schedule_vm").execute(&mut *tx).await {
+                tracing::warn!(
+                    "schedule {} savepoint failed for VM {}: {e}",
+                    sched.name,
+                    vm.id
+                );
+                abort_tx = true;
+                break;
             }
-            // The task is committed → this VM's parked long-poll may claim it.
-            events.notify_queue(&vm.id.to_string());
+            let result: Result<(), crate::db::DbError> = async {
+                let task_id =
+                    insert_scheduled_task_in_tx(&mut tx, vm.id, &created_by, &task).await?;
+                // Record the trigger in the audit log (actor = schedule name, the
+                // id lives in detail), exactly like the Python service.
+                let audit = AuditNew {
+                    actor_type: ActorType::System,
+                    actor_id: sched.name.clone(),
+                    event_type: if sched.task_kind == "action" {
+                        "scheduled_action".into()
+                    } else {
+                        "scheduled_command".into()
+                    },
+                    vm_id: Some(vm.id),
+                    action_name: sched.action_name.clone(),
+                    command: sched.command.clone(),
+                    result_status: None,
+                    exit_code: None,
+                    detail: json!({
+                        "schedule_id": sched.id.to_string(),
+                        "task_id": task_id.to_string()
+                    }),
+                    source_ip: None,
+                };
+                models::audit::append_chained_on(&mut tx, audit).await?;
+                Ok(())
+            }
+            .await;
+            match result {
+                Ok(()) => {
+                    if let Err(e) = sqlx::query("RELEASE SAVEPOINT schedule_vm")
+                        .execute(&mut *tx)
+                        .await
+                    {
+                        tracing::warn!(
+                            "schedule {} release savepoint failed for VM {}: {e}",
+                            sched.name,
+                            vm.id
+                        );
+                        abort_tx = true;
+                        break;
+                    }
+                    committed_vms.push(vm.id);
+                }
+                Err(e) => {
+                    tracing::warn!("schedule {} failed for VM {}: {e}", sched.name, vm.id);
+                    let rolled_back = sqlx::query("ROLLBACK TO SAVEPOINT schedule_vm")
+                        .execute(&mut *tx)
+                        .await;
+                    if let Err(re) = rolled_back {
+                        tracing::warn!(
+                            "schedule {} rollback failed for VM {}: {re}",
+                            sched.name,
+                            vm.id
+                        );
+                        abort_tx = true;
+                        break;
+                    }
+                    let _ = sqlx::query("RELEASE SAVEPOINT schedule_vm")
+                        .execute(&mut *tx)
+                        .await;
+                }
+            }
         }
-        bus.publish_hint("tasks");
-        if let Err(e) = models::scheduled_command::set_last_run_at(pool, sched.id, now).await {
-            tracing::warn!("set_last_run_at failed: {e}");
+        if abort_tx {
+            let _ = tx.rollback().await;
+            continue;
+        }
+        match tx.commit().await {
+            Ok(()) => {
+                if !committed_vms.is_empty() {
+                    for vm_id in committed_vms {
+                        events.notify_queue(&vm_id.to_string());
+                    }
+                    bus.publish_hint("tasks");
+                }
+            }
+            Err(e) => tracing::warn!("schedule {} commit failed: {e}", sched.name),
         }
     }
 }
 
-/// Create the queued task for one target VM of a due schedule. Returns `None`
-/// (after a warning) when a custom action is missing/disabled or not allowed
-/// on the VM, or when task creation fails.
-async fn create_scheduled_task(
+struct PreparedScheduledTask {
+    task_type: TaskType,
+    action_name: Option<String>,
+    payload: serde_json::Value,
+}
+
+/// Build the task for one target VM of a due schedule. Returns `None` (after a
+/// warning) when a custom action is missing/disabled or not allowed on the VM.
+async fn prepare_scheduled_task(
     pool: &sqlx::PgPool,
     config: &Config,
     sched: &models::scheduled_command::ScheduledCommand,
     vm: &models::vm::VM,
-) -> Option<models::task::Task> {
-    let created_by = format!("schedule:{}", sched.id);
+) -> Option<PreparedScheduledTask> {
     let timeout_seconds = config.default_task_timeout_seconds as i64;
-    let created = if sched.task_kind == "action" {
+    if sched.task_kind == "action" {
         let action_name = sched.action_name.clone().unwrap_or_default();
         if routes::fleet::tasks::action_spec(&action_name).is_some() {
-            models::task::create_action_task(
-                pool,
-                ActionTaskNew {
-                    vm_id: vm.id,
-                    action_name,
-                    params: sched.params.clone(),
-                    timeout_seconds,
-                    created_by,
-                    idempotency_key: None,
-                },
-            )
-            .await
+            Some(PreparedScheduledTask {
+                task_type: TaskType::Action,
+                action_name: Some(action_name.clone()),
+                payload: json!({
+                    "action": action_name,
+                    "params": sched.params.clone(),
+                    "timeout": timeout_seconds
+                }),
+            })
         } else {
             let action = match models::custom_action::get_by_name(pool, &action_name).await {
                 Ok(Some(action)) if action.enabled => action,
@@ -595,39 +819,58 @@ async fn create_scheduled_task(
                 &action.commands,
                 timeout_seconds,
             );
-            models::task::insert_idempotent(
-                pool,
-                models::task::TaskNew {
-                    vm_id: vm.id,
-                    task_type: models::enums::TaskType::Action,
-                    action_name: Some(action.name.clone()),
-                    payload,
-                    created_by,
-                    idempotency_key: None,
-                },
-            )
-            .await
+            Some(PreparedScheduledTask {
+                task_type: TaskType::Action,
+                action_name: Some(action.name),
+                payload,
+            })
         }
     } else {
-        models::task::create_command_task(
-            pool,
-            CommandTaskNew {
-                vm_id: vm.id,
-                command: sched.command.clone().unwrap_or_default(),
-                timeout_seconds,
-                created_by,
-                idempotency_key: None,
-            },
-        )
-        .await
-    };
-    match created {
-        Ok(task) => Some(task),
-        Err(e) => {
-            tracing::warn!("schedule {} task creation failed: {e}", sched.name);
-            None
-        }
+        Some(PreparedScheduledTask {
+            task_type: TaskType::Command,
+            action_name: None,
+            payload: json!({
+                "command": sched.command.clone().unwrap_or_default(),
+                "timeout": timeout_seconds
+            }),
+        })
     }
+}
+
+/// Insert a scheduled task inside the scheduler's transaction/savepoint.
+async fn insert_scheduled_task_in_tx(
+    conn: &mut sqlx::PgConnection,
+    vm_id: Uuid,
+    created_by: &str,
+    task: &PreparedScheduledTask,
+) -> Result<Uuid, crate::db::DbError> {
+    let vm_state: Option<(VMState,)> =
+        sqlx::query_as("SELECT state FROM vms WHERE id = $1 FOR SHARE")
+            .bind(vm_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if matches!(vm_state, Some((VMState::Revoked,))) {
+        return Err(crate::db::DbError::VmRevoked);
+    }
+    let id = Uuid::new_v4();
+    let now = Utc::now();
+    sqlx::query(
+        "INSERT INTO tasks (id, vm_id, type, action_name, payload, status, stdout, stderr, \
+         exit_code, error, retries, created_by, idempotency_key, dispatched_at, started_at, \
+         finished_at, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, 'pending'::task_status, NULL, NULL, NULL, NULL, 0, \
+         $6, NULL, NULL, NULL, NULL, $7, $7)",
+    )
+    .bind(id)
+    .bind(vm_id)
+    .bind(task.task_type)
+    .bind(&task.action_name)
+    .bind(&task.payload)
+    .bind(created_by)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    Ok(id)
 }
 
 /// M-4: whether a due schedule may create its task on `vm` — the scheduler
@@ -869,10 +1112,43 @@ mod tests {
             command: Some("ls".into()),
             cron_expression: "0 3 * * *".into(),
             last_run_at: None,
+            run_base_at: None,
             created_by: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
+    }
+
+    #[tokio::test]
+    async fn b4_sweeper_survives_a_panicking_step() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let ran_next = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = ran_next.clone();
+        run_sweeper_step("panicking", async {
+            panic!("simulated sweeper panic");
+        })
+        .await;
+        run_sweeper_step("following", async move {
+            flag.store(true, Ordering::SeqCst);
+        })
+        .await;
+        assert!(
+            ran_next.load(Ordering::SeqCst),
+            "the sweeper must run the next step after a panic"
+        );
+    }
+
+    async fn make_schedule_due(pool: &sqlx::PgPool, schedule_id: Uuid, old: chrono::DateTime<Utc>) {
+        sqlx::query(
+            "UPDATE scheduled_commands SET created_at = $2, updated_at = $2, last_run_at = $2 \
+             WHERE id = $1",
+        )
+        .bind(schedule_id)
+        .bind(old)
+        .execute(pool)
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -931,6 +1207,7 @@ mod tests {
             command: Some("ls".into()),
             cron_expression: "0 3 * * *".into(),
             last_run_at: None,
+            run_base_at: None,
             created_by: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
@@ -1049,9 +1326,7 @@ mod tests {
         .await
         .unwrap();
         let old = Utc::now() - chrono::Duration::days(2);
-        models::scheduled_command::set_last_run_at(&pool, sched.id, old)
-            .await
-            .unwrap();
+        make_schedule_due(&pool, sched.id, old).await;
 
         run_due_schedules(&pool, &config, &events, &bus).await;
 
@@ -1089,9 +1364,7 @@ mod tests {
         )
         .await
         .unwrap();
-        models::scheduled_command::set_last_run_at(&pool, sched.id, old)
-            .await
-            .unwrap();
+        make_schedule_due(&pool, sched.id, old).await;
         run_due_schedules(&pool, &config, &events, &bus).await;
         let count: (i64,) = sqlx::query_as("SELECT count(*) FROM tasks")
             .fetch_one(&pool)
@@ -1111,9 +1384,7 @@ mod tests {
         .await
         .unwrap();
         models::tag::set_vm_tags(&pool, vm.id, &[]).await.unwrap();
-        models::scheduled_command::set_last_run_at(&pool, sched.id, old)
-            .await
-            .unwrap();
+        make_schedule_due(&pool, sched.id, old).await;
         run_due_schedules(&pool, &config, &events, &bus).await;
         let count: (i64,) = sqlx::query_as("SELECT count(*) FROM tasks")
             .fetch_one(&pool)
@@ -1214,9 +1485,7 @@ mod tests {
             )
             .await
             .unwrap();
-            models::scheduled_command::set_last_run_at(&pool, sched.id, old)
-                .await
-                .unwrap();
+            make_schedule_due(&pool, sched.id, old).await;
         }
 
         run_due_schedules(&pool, &config, &events, &bus).await;
@@ -1247,5 +1516,293 @@ mod tests {
                 "scheduled task {id} was not handed out"
             );
         }
+    }
+
+    async fn reset_schedule_test_db() -> Option<(sqlx::PgPool, tokio::sync::MutexGuard<'static, ()>)>
+    {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return None;
+        };
+        let guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = crate::db::connect(&url, 8).await.expect("connect");
+        sqlx::query("DROP SCHEMA public CASCADE")
+            .execute(&pool)
+            .await
+            .expect("drop schema");
+        sqlx::query("CREATE SCHEMA public")
+            .execute(&pool)
+            .await
+            .expect("create schema");
+        crate::db::run_migrations(&pool).await.expect("migrations");
+        Some((pool, guard))
+    }
+
+    async fn command_schedule(
+        pool: &sqlx::PgPool,
+        name: &str,
+        target_kind: &str,
+        target_vm_id: Option<Uuid>,
+    ) -> ScheduledCommand {
+        models::scheduled_command::create(
+            pool,
+            models::scheduled_command::ScheduledCommandNew {
+                name: name.into(),
+                enabled: true,
+                target_kind: target_kind.into(),
+                target_vm_id,
+                target_tag_id: None,
+                task_kind: "command".into(),
+                action_name: None,
+                params: json!({}),
+                command: Some("echo hi".into()),
+                cron_expression: "0 3 * * *".into(),
+                created_by: None,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn b4_model_update_clears_nullable_fields_and_sets_run_base() {
+        let Some((pool, _guard)) = reset_schedule_test_db().await else {
+            return;
+        };
+        let sched = command_schedule(&pool, "model-update", "vm", Some(Uuid::new_v4())).await;
+        assert!(sched.run_base_at.is_none());
+
+        let cleared = models::scheduled_command::update(
+            &pool,
+            sched.id,
+            models::scheduled_command::ScheduledCommandPatch {
+                command: None,
+                clear_command: true,
+                target_vm_id: None,
+                clear_target_vm_id: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(cleared.command.is_none(), "explicit null clears command");
+        assert!(
+            cleared.target_vm_id.is_none(),
+            "explicit null clears target_vm_id"
+        );
+
+        use chrono::DurationRound;
+        let before = Utc::now()
+            .duration_trunc(chrono::Duration::microseconds(1))
+            .unwrap();
+        let cron_changed = models::scheduled_command::update(
+            &pool,
+            sched.id,
+            models::scheduled_command::ScheduledCommandPatch {
+                cron_expression: Some("15 4 * * *".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            cron_changed.run_base_at.unwrap() >= before,
+            "a cron change moves the next-run base"
+        );
+
+        let disabled = models::scheduled_command::update(
+            &pool,
+            sched.id,
+            models::scheduled_command::ScheduledCommandPatch {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            disabled.run_base_at, cron_changed.run_base_at,
+            "disabling does not move the base"
+        );
+        let before_activation = Utc::now()
+            .duration_trunc(chrono::Duration::microseconds(1))
+            .unwrap();
+        let reactivated = models::scheduled_command::update(
+            &pool,
+            sched.id,
+            models::scheduled_command::ScheduledCommandPatch {
+                enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            reactivated.run_base_at.unwrap() >= before_activation,
+            "re-activation moves the next-run base"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn b4_concurrent_due_runs_create_one_task_per_vm() {
+        let Some((pool, _guard)) = reset_schedule_test_db().await else {
+            return;
+        };
+        let config = crate::config::Config::default();
+        let events = crate::services::task_events::TaskEvents::new();
+        let bus = crate::routes::fleet::events::EventBus::new_default();
+
+        let mut vm_new = models::vm::VmNew::new("worker-concurrent", WorkerArch::Amd64);
+        vm_new.state = VMState::Active;
+        vm_new.exec_mode = ExecMode::Unrestricted;
+        let vm = models::vm::create(&pool, vm_new).await.unwrap();
+        let sched = command_schedule(&pool, "concurrent", "vm", Some(vm.id)).await;
+        let old = Utc::now() - chrono::Duration::days(2);
+        make_schedule_due(&pool, sched.id, old).await;
+
+        tokio::join!(
+            run_due_schedules(&pool, &config, &events, &bus),
+            run_due_schedules(&pool, &config, &events, &bus)
+        );
+
+        let (tasks,): (i64,) = sqlx::query_as("SELECT count(*) FROM tasks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(tasks, 1, "two concurrent hubs must create one task per VM");
+        let (audits,): (i64,) =
+            sqlx::query_as("SELECT count(*) FROM audit_log WHERE event_type = 'scheduled_command'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(audits, 1, "the task audit must follow the single claim");
+    }
+
+    #[tokio::test]
+    async fn b4_failed_vm_does_not_block_or_rerun_the_other() {
+        let Some((pool, _guard)) = reset_schedule_test_db().await else {
+            return;
+        };
+        let config = crate::config::Config::default();
+        let events = crate::services::task_events::TaskEvents::new();
+        let bus = crate::routes::fleet::events::EventBus::new_default();
+
+        let mut good_new = models::vm::VmNew::new("worker-good", WorkerArch::Amd64);
+        good_new.state = VMState::Active;
+        good_new.exec_mode = ExecMode::Unrestricted;
+        let good = models::vm::create(&pool, good_new).await.unwrap();
+        let mut bad_new = models::vm::VmNew::new("worker-bad", WorkerArch::Amd64);
+        bad_new.state = VMState::Active;
+        bad_new.exec_mode = ExecMode::Unrestricted;
+        let bad = models::vm::create(&pool, bad_new).await.unwrap();
+
+        sqlx::query(&format!(
+            "CREATE OR REPLACE FUNCTION fail_bad_vm_audit() RETURNS trigger AS $$ \
+             BEGIN IF NEW.vm_id = '{}' THEN RAISE EXCEPTION 'simulated audit failure'; \
+             END IF; RETURN NEW; END; $$ LANGUAGE plpgsql",
+            bad.id
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER fail_bad_vm_audit BEFORE INSERT ON audit_log \
+             FOR EACH ROW EXECUTE FUNCTION fail_bad_vm_audit()",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let sched = command_schedule(&pool, "partial-failure", "all_active", None).await;
+        let old = Utc::now() - chrono::Duration::days(2);
+        make_schedule_due(&pool, sched.id, old).await;
+        run_due_schedules(&pool, &config, &events, &bus).await;
+
+        let (total,): (i64,) = sqlx::query_as("SELECT count(*) FROM tasks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            total, 1,
+            "the failed VM is rolled back, the other keeps its task"
+        );
+        let (good_tasks,): (i64,) = sqlx::query_as("SELECT count(*) FROM tasks WHERE vm_id = $1")
+            .bind(good.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(good_tasks, 1);
+        let (bad_audits,): (i64,) =
+            sqlx::query_as("SELECT count(*) FROM audit_log WHERE vm_id = $1")
+                .bind(bad.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(bad_audits, 0);
+
+        let row = models::scheduled_command::get(&pool, sched.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(row.last_run_at.is_some());
+        assert!(row.last_run_at.unwrap() > old);
+
+        // A second tick must not re-create the already committed task.
+        run_due_schedules(&pool, &config, &events, &bus).await;
+        let (after,): (i64,) = sqlx::query_as("SELECT count(*) FROM tasks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            after, 1,
+            "the schedule is not rerun after its committed claim"
+        );
+    }
+
+    #[tokio::test]
+    async fn b4_all_active_logs_and_audits_skipped_offline_vms() {
+        let Some((pool, _guard)) = reset_schedule_test_db().await else {
+            return;
+        };
+        let config = crate::config::Config::default();
+        let events = crate::services::task_events::TaskEvents::new();
+        let bus = crate::routes::fleet::events::EventBus::new_default();
+
+        let mut active_new = models::vm::VmNew::new("worker-active", WorkerArch::Amd64);
+        active_new.state = VMState::Active;
+        active_new.exec_mode = ExecMode::Unrestricted;
+        let active = models::vm::create(&pool, active_new).await.unwrap();
+        let mut offline_new = models::vm::VmNew::new("worker-offline", WorkerArch::Amd64);
+        offline_new.state = VMState::Offline;
+        let offline = models::vm::create(&pool, offline_new).await.unwrap();
+
+        let sched = command_schedule(&pool, "all-active", "all_active", None).await;
+        let old = Utc::now() - chrono::Duration::days(2);
+        make_schedule_due(&pool, sched.id, old).await;
+        run_due_schedules(&pool, &config, &events, &bus).await;
+
+        let rows: Vec<(Uuid,)> = sqlx::query_as("SELECT vm_id FROM tasks")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, active.id);
+        assert_ne!(rows[0].0, offline.id);
+
+        let audit: Option<(String, serde_json::Value)> = sqlx::query_as(
+            "SELECT event_type, detail FROM audit_log \
+             WHERE event_type = 'schedule_skipped' AND detail->>'schedule_id' = $1",
+        )
+        .bind(sched.id.to_string())
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        let (event_type, detail) = audit.expect("skipped offline VMs must be audited");
+        assert_eq!(event_type, "schedule_skipped");
+        assert_eq!(detail["skipped_offline_vms"], json!(1));
     }
 }
