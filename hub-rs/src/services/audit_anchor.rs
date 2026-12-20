@@ -30,6 +30,7 @@ pub fn sensitive_event_types() -> &'static [&'static str] {
         "toggle_browser",
         "browser_task",
         "browser_install_task",
+        "browser_engine_approved",
         // Settings.
         "settings_update",
         // Users, roles and credentials.

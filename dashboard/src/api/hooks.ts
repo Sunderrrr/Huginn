@@ -260,6 +260,26 @@ export function useRunBrowserTask() {
   });
 }
 
+// Admin-only: approve the exact browser engine proposal.
+export function useApproveBrowserEngine() {
+  const invalidate = useInvalidate(["settings", "audit"]);
+  return useMutation({
+    mutationFn: (vars: { version: string; sha256_amd64: string; sha256_arm64: string }) =>
+      api.post<{ result: string; version: string }>("/api/browser-engine/approve", vars),
+    onSuccess: invalidate,
+  });
+}
+
+// Admin-only: dismiss the exact browser engine proposal coordinates.
+export function useDismissBrowserEngine() {
+  const invalidate = useInvalidate(["settings", "audit"]);
+  return useMutation({
+    mutationFn: (vars: { version: string; sha256_amd64: string; sha256_arm64: string }) =>
+      api.post<{ result: string }>("/api/browser-engine/dismiss", vars),
+    onSuccess: invalidate,
+  });
+}
+
 export function useCreateToken() {
   const invalidate = useInvalidate(["tokens"]);
   return useMutation({

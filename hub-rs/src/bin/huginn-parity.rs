@@ -52,8 +52,9 @@ fn normalize(v: &Value) -> Value {
                     // `backup_allow_unencrypted`, `enrollment_base_url`,
                     // `browser_engine_*` and `browser_enabled` were added after
                     // the reference goldens were captured; the parity suite
-                    // predates them. Use exact names for the backup settings so
-                    // neither masks other `backup_*` fields.
+                    // predates them. Use exact names for the backup and browser
+                    // engine settings so neither masks future fields with the
+                    // same prefix.
                     .filter(|(k, _)| {
                         let key = k.as_str();
                         if mcp_token
@@ -71,7 +72,21 @@ fn normalize(v: &Value) -> Value {
                         !key.starts_with("backup_s3_")
                             && key != "backup_age_recipient"
                             && key != "backup_allow_unencrypted"
-                            && !key.starts_with("browser_engine_")
+                            && !matches!(
+                                key,
+                                "browser_engine_version"
+                                    | "browser_engine_sha256_amd64"
+                                    | "browser_engine_sha256_arm64"
+                                    | "browser_engine_auto_update"
+                                    | "browser_engine_check_time"
+                                    | "browser_engine_last_check_at"
+                                    | "browser_engine_last_check_result"
+                                    | "browser_engine_proposal_version"
+                                    | "browser_engine_proposal_sha256_amd64"
+                                    | "browser_engine_proposal_sha256_arm64"
+                                    | "browser_engine_proposal_at"
+                                    | "browser_engine_proposal_digest_changed"
+                            )
                             && key != "browser_enabled"
                             && key != "enrollment_base_url"
                             && key != "install_browser"
@@ -560,6 +575,36 @@ mod tests {
         assert!(!obj.contains_key("backup_age_recipient"));
         assert!(!obj.contains_key("backup_allow_unencrypted"));
         assert_eq!(obj.get("backup_other"), Some(&json!("kept")));
+    }
+
+    #[test]
+    fn normalize_strips_engine_proposal_fields_by_exact_name() {
+        let input = json!({
+            "browser_engine_version": "v0.2.4",
+            "browser_engine_sha256_amd64": "a".repeat(64),
+            "browser_engine_proposal_version": "v0.2.5",
+            "browser_engine_proposal_sha256_amd64": "b".repeat(64),
+            "browser_engine_proposal_at": "2026-01-01T00:00:00Z",
+            "browser_engine_proposal_digest_changed": true,
+            "browser_engine_future_field": "kept",
+        });
+        let out = normalize(&input);
+        let obj = out.as_object().unwrap();
+        for key in [
+            "browser_engine_version",
+            "browser_engine_sha256_amd64",
+            "browser_engine_proposal_version",
+            "browser_engine_proposal_sha256_amd64",
+            "browser_engine_proposal_at",
+            "browser_engine_proposal_digest_changed",
+        ] {
+            assert!(!obj.contains_key(key), "{key} must be stripped");
+        }
+        assert_eq!(
+            obj.get("browser_engine_future_field"),
+            Some(&json!("kept")),
+            "only exact names are stripped"
+        );
     }
 
     #[test]

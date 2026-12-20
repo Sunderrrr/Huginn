@@ -154,35 +154,68 @@ pub(super) async fn enroll(
             vm.id
         );
     }
+    let mut browser_install_detail: Option<serde_json::Value> = None;
     if auto_approved && install_browser {
-        // Resolve the pin (fetch latest if unset) before queueing.
-        if let Err(e) = crate::services::browser_engine::check_for_update(&state.pool).await {
-            tracing::warn!("browser install pin resolution failed: {e}");
-        }
-        let settings = crate::models::setting::get_settings_row(&state.pool)
-            .await
-            .ok()
-            .flatten();
-        if let Some(settings) = settings {
-            let task = crate::models::task::create_browser_install_task(
-                &state.pool,
-                crate::models::task::BrowserInstallTaskNew {
-                    vm_id: vm.id,
-                    version: settings.browser_engine_version.clone(),
-                    sha256: serde_json::json!({
-                        "amd64": settings.browser_engine_sha256_amd64,
-                        "arm64": settings.browser_engine_sha256_arm64,
-                    }),
-                    created_by: "system:auto-enroll".to_owned(),
-                },
-            )
-            .await;
-            match task {
-                Ok(t) => {
-                    state.events.notify_queue_on_commit(&vm.id.to_string());
-                    tracing::info!("queued browser_install {} for vm {}", t.id, vm.id);
+        // Use the approved pin as-is — enrollment never runs a release check.
+        match crate::models::setting::get_settings_row(&state.pool).await {
+            Ok(Some(settings)) if !settings.browser_engine_version.is_empty() => {
+                let version = settings.browser_engine_version.clone();
+                let task = crate::models::task::create_browser_install_task(
+                    &state.pool,
+                    crate::models::task::BrowserInstallTaskNew {
+                        vm_id: vm.id,
+                        version: settings.browser_engine_version.clone(),
+                        sha256: serde_json::json!({
+                            "amd64": settings.browser_engine_sha256_amd64,
+                            "arm64": settings.browser_engine_sha256_arm64,
+                        }),
+                        created_by: "system:auto-enroll".to_owned(),
+                    },
+                )
+                .await;
+                match task {
+                    Ok(t) => {
+                        state.events.notify_queue_on_commit(&vm.id.to_string());
+                        tracing::info!("queued browser_install {} for vm {}", t.id, vm.id);
+                        browser_install_detail = Some(serde_json::json!({
+                            "requested": true,
+                            "queued": true,
+                            "version": version,
+                            "task_id": t.id.to_string(),
+                        }));
+                    }
+                    Err(e) => {
+                        tracing::warn!("could not queue browser_install for vm {}: {}", vm.id, e);
+                        browser_install_detail = Some(serde_json::json!({
+                            "requested": true,
+                            "queued": false,
+                            "reason": "could not queue browser install task",
+                        }));
+                    }
                 }
-                Err(e) => tracing::warn!("could not queue browser_install for vm {}: {}", vm.id, e),
+            }
+            Ok(_) => {
+                tracing::warn!(
+                    "browser install skipped for vm {}: no approved engine version",
+                    vm.id
+                );
+                browser_install_detail = Some(serde_json::json!({
+                    "requested": true,
+                    "queued": false,
+                    "reason": "no approved engine version",
+                }));
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "browser install skipped for vm {}: settings lookup failed: {}",
+                    vm.id,
+                    e
+                );
+                browser_install_detail = Some(serde_json::json!({
+                    "requested": true,
+                    "queued": false,
+                    "reason": "settings lookup failed",
+                }));
             }
         }
     }
@@ -193,12 +226,16 @@ pub(super) async fn enroll(
     // GET /api/audit).
     let mut new = AuditNew::new(ActorType::System, "enrollment", "worker_enrolled");
     new.vm_id = Some(vm.id);
-    new.detail = serde_json::json!({
+    let mut detail = serde_json::json!({
         "name": vm.name,
         "arch": vm.arch.as_str(),
         "auto_approved": auto_approved,
         "auto_approve_ignored": auto_approve_ignored,
     });
+    if let Some(install) = browser_install_detail {
+        detail["browser_install"] = install;
+    }
+    new.detail = detail;
     new.source_ip = ip;
     // Best-effort: the VM is registered and the one-time worker secret was
     // already generated — failing the request here would strand the worker.
@@ -536,6 +573,136 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(refreshes, 2, "status + metrics refresh");
+
+        drop(guard);
+    }
+
+    /// Enrollment must not run a release check or change the engine pin: it
+    /// uses the approved pin as-is. With no pin, no install task is queued and
+    /// the enrollment audit records why.
+    #[tokio::test]
+    async fn enrollment_uses_existing_pin_and_skips_install_when_unset() {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = reset_test_db(&url).await;
+        let config = Config {
+            require_tls: false,
+            ..Config::default()
+        };
+        let state = WorkerState::new(pool.clone(), config);
+        let app = router(state.clone());
+
+        // Empty pin: no task and an explicit reason in the enrollment audit.
+        crate::models::setting::upsert(&pool, crate::models::setting::SettingValues::default())
+            .await
+            .unwrap();
+        let plaintext = "join-empty-pin";
+        crate::models::enrollment::create_token(
+            &pool,
+            crate::models::enrollment::EnrollmentTokenNew {
+                token_hash: state.security.hash_secret(plaintext),
+                label: "empty-pin".into(),
+                created_by: Uuid::new_v4(),
+                ttl_seconds: 3600,
+                max_uses: 1,
+                auto_approve: true,
+                install_browser: true,
+            },
+        )
+        .await
+        .unwrap();
+        let response = app
+            .oneshot(json_request(
+                "POST",
+                "/api/worker/enroll",
+                json!({
+                    "token": plaintext,
+                    "name": "vm-empty-pin",
+                    "arch": "amd64",
+                    "install_browser": true
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let (installs,): (i64,) =
+            sqlx::query_as("SELECT count(*) FROM tasks WHERE type = 'browser_install'::task_type")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(installs, 0, "an unset pin must not queue an install");
+        let row = crate::models::setting::get_settings_row(&pool)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.browser_engine_version, "", "the pin stays empty");
+        let entries = crate::models::audit::list_filtered(&pool, None, Some("worker_enrolled"), 10)
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        let detail = entries[0].detail.to_string();
+        assert!(
+            detail.contains("no approved engine version"),
+            "the audit must explain the skipped install: {detail}"
+        );
+
+        // Non-empty pin: the task carries that exact pin and the pin is unchanged.
+        let pin = crate::models::setting::SettingValues {
+            browser_engine_version: "v0.2.4".into(),
+            browser_engine_sha256_amd64: "a".repeat(64),
+            browser_engine_sha256_arm64: "b".repeat(64),
+            ..crate::models::setting::SettingValues::default()
+        };
+        crate::models::setting::upsert(&pool, pin).await.unwrap();
+        let plaintext = "join-pinned";
+        crate::models::enrollment::create_token(
+            &pool,
+            crate::models::enrollment::EnrollmentTokenNew {
+                token_hash: state.security.hash_secret(plaintext),
+                label: "pinned".into(),
+                created_by: Uuid::new_v4(),
+                ttl_seconds: 3600,
+                max_uses: 1,
+                auto_approve: true,
+                install_browser: true,
+            },
+        )
+        .await
+        .unwrap();
+        let response = router(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/api/worker/enroll",
+                json!({
+                    "token": plaintext,
+                    "name": "vm-pinned",
+                    "arch": "amd64",
+                    "install_browser": true
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let (payload,): (serde_json::Value,) = sqlx::query_as(
+            "SELECT payload FROM tasks WHERE type = 'browser_install'::task_type \
+             ORDER BY created_at DESC LIMIT 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(payload["version"], json!("v0.2.4"));
+        assert_eq!(payload["sha256"]["amd64"], json!("a".repeat(64)));
+        assert_eq!(payload["sha256"]["arm64"], json!("b".repeat(64)));
+        let row = crate::models::setting::get_settings_row(&pool)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.browser_engine_version, "v0.2.4");
+        assert_eq!(row.browser_engine_sha256_amd64, "a".repeat(64));
+        assert_eq!(row.browser_engine_sha256_arm64, "b".repeat(64));
 
         drop(guard);
     }

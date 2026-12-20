@@ -530,6 +530,14 @@ pub(crate) mod testing {
             browser_engine_check_time: "03:00".to_owned(),
             browser_engine_last_check_at: None,
             browser_engine_last_check_result: String::new(),
+            browser_engine_proposal_version: String::new(),
+            browser_engine_proposal_sha256_amd64: String::new(),
+            browser_engine_proposal_sha256_arm64: String::new(),
+            browser_engine_proposal_at: None,
+            browser_engine_proposal_digest_changed: false,
+            browser_engine_dismissed_version: String::new(),
+            browser_engine_dismissed_sha256_amd64: String::new(),
+            browser_engine_dismissed_sha256_arm64: String::new(),
         }
     }
 }

@@ -740,6 +740,24 @@ mod tests {
                 json!(null),
             ),
             ("POST", "/api/browser-engine/check".into(), json!(null)),
+            (
+                "POST",
+                "/api/browser-engine/approve".into(),
+                json!({
+                    "version": "v0.2.5",
+                    "sha256_amd64": "a".repeat(64),
+                    "sha256_arm64": "b".repeat(64)
+                }),
+            ),
+            (
+                "POST",
+                "/api/browser-engine/dismiss".into(),
+                json!({
+                    "version": "v0.2.5",
+                    "sha256_amd64": "a".repeat(64),
+                    "sha256_arm64": "b".repeat(64)
+                }),
+            ),
             ("GET", "/api/audit/verify".into(), json!(null)),
         ];
         for (method, uri, body) in &cases {

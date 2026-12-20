@@ -32,22 +32,54 @@ the worker host).
    is on. It is the browser equivalent of the exec-mode gate.
 2. **Install the engine** — the dashboard button, or
    `POST /api/vms/{id}/browser-install` (admin only, audited as
-   `browser_install_task`, MCP tool `browser_install`). The worker downloads the
-   **hub-pinned** release (fleet settings: `browser_engine_version` plus
-   per-arch `browser_engine_sha256_*`, default Obscura v0.2.4) from GitHub
-   through the allowlist-validated client, verifies the SHA-256, and extracts
-   it strictly into `/opt/huginn/obscura/<version>/` with the Apache-2.0
-   license and a third-party notice. The worker then smoke-tests
-   `obscura --version` before publishing the directory, so a failed install
-   leaves nothing behind. `uninstall` removes the engine along with the rest of
-   the worker.
+   `browser_install_task`). The worker downloads the **hub-pinned** release
+   (fleet settings: `browser_engine_version` plus per-arch
+   `browser_engine_sha256_*`, default Obscura v0.2.4) from GitHub through the
+   allowlist-validated client, verifies the SHA-256, and extracts it strictly
+   into `/opt/huginn/obscura/<version>/` with the Apache-2.0 license and a
+   third-party notice. The worker then smoke-tests `obscura --version` before
+   publishing the directory, so a failed install leaves nothing behind.
+   `uninstall` removes the engine along with the rest of the worker. With no
+   approved pin the install route answers 409 `no approved engine version`.
 
-The hub can check for a newer release on demand (`POST /api/browser-engine/check`,
-MCP tool `browser_engine_check`) and re-pin the fleet settings when one ships.
-A daily check does the same at the configured hour, but only when an admin
-enables it: `browser_engine_auto_update` is off by default and
-`browser_engine_check_time` holds the hour. Both are editable in the
-dashboard.
+A release check never changes the pin. `POST /api/browser-engine/check` (human
+admin only) and the daily check (`browser_engine_auto_update`, off by default,
+at `browser_engine_check_time` UTC) fetch the latest release, compute the
+SHA-256 of both arch archives and record a **proposal**: version, both digests
+and date. If the release matches the pin exactly, no proposal is recorded.
+If the version matches the pin but a digest differs, the proposal is marked
+`digest_changed` and the hub logs a warning.
+
+A proposal is applied only by a human admin: `POST /api/browser-engine/approve`
+with `{"version", "sha256_amd64", "sha256_arm64"}` must match the current
+proposal exactly (409 otherwise). The pin changes and the proposal is cleared
+in the same transaction, audited as `browser_engine_approved` (a sensitive
+event that triggers an audit anchor). `POST /api/browser-engine/dismiss` takes
+the same body and must match the current proposal exactly (409 otherwise,
+including when there is no proposal). It clears the proposal, remembers its
+content so the same release is not proposed again, and is audited as
+`browser_engine_dismissed` with the version and both digests. The dashboard
+engine settings show the current pin, the proposal with both digests, the
+`digest_changed` warning, and Approve / Dismiss buttons.
+
+### What is verified and trust on first download
+
+- **Verified by the hub**: release metadata and both archives are fetched over
+  HTTPS only from allow-listed GitHub hosts, every redirect hop is
+  re-validated, metadata and archive sizes are capped, and each archive is
+  hashed while it streams. The version tag is path-safe. The check computes
+  the digests recorded in the proposal. Approval pins exactly those digests.
+- **Verified by the worker**: the `browser_install` task carries the pinned
+  version and per-arch SHA-256. The worker re-validates them, hashes the
+  downloaded archive and refuses any mismatch before extracting into the
+  version directory, then smoke-tests `obscura --version`.
+- **Trust on first download**: the digest proves the archive matches what the
+  upstream project published on GitHub, not that the upstream build is
+  faithful or safe: the hub does not rebuild Obscura from source or audit its
+  binary. Approving a proposal (including the default pin seeded by migration
+  0005) is trust in the upstream project (`h4ckf0r0day/obscura`) and its
+  GitHub release account. A digest change for an already pinned version is
+  flagged so an admin can stop and review instead of silently trusting it.
 
 **How do I know whether a node has the engine?** The engine lives on the
 worker's filesystem, so the worker reports it: every heartbeat carries the
@@ -191,9 +223,10 @@ The hub's validator is the canonical gate: a step it rejects comes back as a
   enable it (like `unrestricted` mode), audited as `toggle_browser`. Operators
   can then run browser tasks, read-only users never can.
 - **Hub-pinned install**: the engine version and the per-arch SHA-256 digests
-  live in the fleet settings (admin-updatable), and the worker refuses any
-  download that does not hash to the pin. Version tags are path-safe on both
-  sides, so the install directory cannot be escaped.
+  live in the fleet settings. Release checks only record a proposal. Only a
+  human admin can approve the exact proposal (audited), and the worker refuses
+  any download that does not hash to the pin. Version tags are path-safe on
+  both sides, so the install directory cannot be escaped.
 - **Sandboxed per-task engine**: each task runs in a transient systemd unit
   with `DynamicUser=yes`, no capabilities, `NoNewPrivileges=yes`,
   `ProtectSystem=strict`, kernel/control-group/clock/hostname protection,

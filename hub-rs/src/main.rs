@@ -204,14 +204,15 @@ async fn main() {
     bootstrap_admin(&pool, &config).await;
     ensure_settings(&pool, &config).await;
 
-    // Best-effort: if the browser engine version is unset, fetch the latest
-    // Obscura release from GitHub so `browser_install` works out of the box
-    // ("latest by default" — no manual pin needed).
+    // Best-effort: if the browser engine version is unset, record a proposal
+    // from the latest Obscura release. The pin is never changed automatically.
     if let Ok(Some(settings)) = models::setting::get_settings_row(&pool).await {
         if settings.browser_engine_version.is_empty() {
             match services::browser_engine::check_for_update(&pool).await {
-                Ok(msg) => tracing::info!("browser engine bootstrap: {msg}"),
-                Err(e) => tracing::warn!("browser engine bootstrap failed (will retry later): {e}"),
+                Ok(msg) => tracing::info!("browser engine startup check: {msg}"),
+                Err(e) => {
+                    tracing::warn!("browser engine startup check failed (will retry later): {e}")
+                }
             }
         }
     }
@@ -417,9 +418,9 @@ async fn sweeper(pool: sqlx::PgPool, config: Config, events: Arc<TaskEvents>, bu
             tracing::debug!("backup sweep skipped: {reason}");
         }
 
-        // 5. Browser engine (Obscura) auto-update check — best-effort, never
-        //    breaks the loop. Runs only when the admin enabled it, at the
-        //    configured UTC time, at most once per day.
+        // 5. Browser engine (Obscura) update check — best-effort, never breaks
+        //    the loop. Records a proposal only; an admin approves it. Runs
+        //    only when enabled, at the configured UTC time, at most daily.
         if let Ok(Some(settings)) = crate::models::setting::get_settings_row(&pool).await {
             let now = chrono::Utc::now();
             if crate::services::browser_engine::should_check_now(
