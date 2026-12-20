@@ -271,6 +271,21 @@ describe("installCommand", () => {
     expect(windows).not.toContain("münchen");
   });
 
+  it("accepts an underscore in the host for Linux and Windows", () => {
+    const base = "https://huginn_hub:8443";
+    const linux = installCommand("linux", base, "tok", {
+      scriptSha256: SCRIPT_SHA,
+    });
+    expect(linux).toContain(`curl -fsSLk ${base}/install.sh -o "$tmp"`);
+    expect(linux).toContain(`HUB_URL=${base} TOKEN=tok`);
+
+    const windows = installCommand("windows", base, "tok", {
+      scriptSha256: SCRIPT_SHA,
+    });
+    expect(windows).toContain(`Invoke-WebRequest -Uri "${base}/install.ps1"`);
+    expect(windows).toContain(`-HUB_URL "${base}" -Token "tok"`);
+  });
+
   it("refuses base URLs with embedded whitespace, a missing authority or a backslash", () => {
     for (const base of [
       "https://hub.example\\evil",

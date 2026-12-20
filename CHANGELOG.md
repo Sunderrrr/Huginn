@@ -39,7 +39,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   kept root-only as `hub-ca.crt` in the state directory and passed to the
   worker through `HUB_CA_CERT`, including for self-updates; existing
   installations whose CA is in the OS store keep working, and the uninstallers
-  still remove it from that store.
+  still remove it from that store. On Windows, re-running the installer on an
+  existing identity now stores the validated CA path in `worker.json`
+  (`huginn-worker set-hub-ca <path> --state-dir <dir>`) so the service still
+  reaches a private-CA hub. On Linux, downloads from `BINARY_BASE_URL` on the
+  same hub host (another path or port) also validate against the hub CA while
+  other hosts keep the system trust store, and the dashboard accepts an
+  underscore in the hub hostname.
 - **Audit log tampering is now detectable even if the whole database is
   rewritten.** The hub prints short anchor lines off the database at startup,
   every 15 minutes, and after sensitive events. Send those lines to another

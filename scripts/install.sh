@@ -146,20 +146,67 @@ detect_arch() {
   esac
 }
 
-# Downloads from the hub validate against the fetched CA only when one was
+# Prints the lowercased host of an https URL (IPv6 brackets removed, port,
+# path, query and fragment dropped). Prints nothing for another scheme, a URL
+# carrying credentials, or a malformed authority.
+url_host() {
+  local url="$1"
+  local rest authority host after port
+  case "$url" in
+    [Hh][Tt][Tt][Pp][Ss]://*) ;;
+    *) return 0 ;;
+  esac
+  rest="${url#*://}"
+  authority="${rest%%[/?#]*}"
+  case "$authority" in
+    *@*) return 0 ;;
+  esac
+  if [[ "$authority" == \[*\]* ]]; then
+    after="${authority#*\]}"
+    case "$after" in
+      "") ;;
+      :[0-9]*) ;;
+      *) return 0 ;;
+    esac
+    host="${authority#\[}"
+    host="${host%%\]*}"
+  else
+    case "$authority" in
+      *:*)
+        host="${authority%:*}"
+        port="${authority##*:}"
+        case "$port" in
+          "" | *[!0-9]*) return 0 ;;
+        esac
+        case "$host" in
+          "" | *:*) return 0 ;;
+        esac
+        ;;
+      *) host="$authority" ;;
+    esac
+  fi
+  [ -n "$host" ] || return 0
+  printf '%s\n' "${host,,}"
+}
+
+# Downloads from the hub host validate against the fetched CA only when one was
 # fetched; other hosts (BINARY_BASE_URL) keep normal system validation.
 hub_curl() {
   local url="$1"
   shift
-  if [ -n "${HUB_CA_CURL_PATH:-}" ] && [[ "$url" == "$HUB_URL/"* ]]; then
+  local host hub_host
+  host="$(url_host "$url")"
+  hub_host="$(url_host "$HUB_URL")"
+  if [ -n "${HUB_CA_CURL_PATH:-}" ] && [ -n "$host" ] && [ -n "$hub_host" ] && [ "$host" = "$hub_host" ]; then
     curl --cacert "$HUB_CA_CURL_PATH" "$@" "$url"
   else
     curl "$@" "$url"
   fi
 }
 
-# An old installation put the hub CA in the OS trust store. Keep passing that
-# path to rustls, which does not read the OS store.
+# An old installation put the hub CA in the OS trust store. The worker reads
+# the system trust store (rustls-tls-native-roots), but we still pass the path
+# explicitly so it does not depend on that store.
 find_legacy_hub_ca_store_file() {
   local candidate
   for candidate in \

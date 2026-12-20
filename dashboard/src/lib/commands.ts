@@ -29,7 +29,7 @@ export function scriptFile(
 const SHA256_RE = /^[0-9a-fA-F]{64}$/;
 const TOKEN_RE = /^[A-Za-z0-9_-]+$/;
 const ORIGIN_RE =
-  /^https?:\/\/(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)(?::[0-9]{1,5})?$/;
+  /^https?:\/\/(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9_](?:[A-Za-z0-9._-]*[A-Za-z0-9_])?)(?::[0-9]{1,5})?$/;
 const BASE_URL_RE = /^https?:\/\/[^/\\?#@\s]+(\/.*)?$/i;
 const PATH_SEGMENT_RE = /^[A-Za-z0-9._~-]+$/;
 
