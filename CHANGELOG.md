@@ -113,6 +113,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   nothing about it is updated. Worker requests are authenticated before their
   body is read, chunked bodies stop at the size limit, and `os_info` is
   limited to 4 KB. Older workers keep working: they ignore the new field.
+- **The worker no longer follows redirects and quotes its service paths.** A
+  redirect from the hub address could send the worker's id and secret to
+  another host. The systemd unit now quotes the binary and state paths, so a
+  space or a `$` in them no longer changes the command. Other fixes: a browser
+  task stays within its declared timeout, including the engine start. An
+  invalid `press_key` step no longer repeats the key in the error. PowerShell
+  actions run non-interactive. A non-empty list of release domains from the
+  hub replaces the built-in one. An approved prerelease engine version is
+  found after its install. Each result carries the task's attempt number.
 - **The hub no longer re-queues an automatic worker update that the worker
   refuses or that keeps failing.** It skips automatic update tasks when the
   target version is older than the worker's reported version (semver order,

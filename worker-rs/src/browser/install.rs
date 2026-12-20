@@ -58,6 +58,7 @@ pub async fn run_browser_install_task(task: &Task, state_dir: &str) -> TaskResul
             stdout: log.join("\n"),
             stderr: String::new(),
             error: String::new(),
+            attempt: None,
         },
         Err(e) => TaskResult {
             status: "failed".into(),
@@ -65,6 +66,7 @@ pub async fn run_browser_install_task(task: &Task, state_dir: &str) -> TaskResul
             stdout: log.join("\n"),
             stderr: String::new(),
             error: e,
+            attempt: None,
         },
     }
 }

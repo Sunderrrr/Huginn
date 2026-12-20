@@ -189,6 +189,7 @@ fn install_task(version: &str) -> Task {
         .as_object()
         .cloned()
         .unwrap_or_default(),
+        attempt: None,
     }
 }
 
@@ -230,6 +231,7 @@ fn browser_task(steps: serde_json::Value, timeout: u64) -> Task {
             .as_object()
             .cloned()
             .unwrap_or_default(),
+        attempt: None,
     }
 }
 

@@ -120,16 +120,24 @@ pub fn shell_argv(shell: &str, command: &str) -> Vec<String> {
     }
     #[cfg(windows)]
     {
-        vec![
-            shell.into(),
-            "-NoProfile".into(),
-            "-NonInteractive".into(),
-            "-ExecutionPolicy".into(),
-            "Bypass".into(),
-            "-Command".into(),
-            command.into(),
-        ]
+        powershell_argv(shell, command)
     }
+}
+
+/// PowerShell flags shared by free commands and Windows whitelisted actions:
+/// no profile, non-interactive, execution policy bypass, and the command in
+/// a single argv slot.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn powershell_argv(shell: &str, command: &str) -> Vec<String> {
+    vec![
+        shell.into(),
+        "-NoProfile".into(),
+        "-NonInteractive".into(),
+        "-ExecutionPolicy".into(),
+        "Bypass".into(),
+        "-Command".into(),
+        command.into(),
+    ]
 }
 
 /// Prefers PowerShell 7 at its machine install location or on PATH, else uses
@@ -608,6 +616,22 @@ mod tests {
     fn test_unrestricted_shell_is_a_known_powershell() {
         assert!(
             unrestricted_shell().ends_with("pwsh.exe") || unrestricted_shell() == "powershell.exe"
+        );
+    }
+
+    #[test]
+    fn powershell_argv_always_uses_the_non_interactive_flags() {
+        assert_eq!(
+            powershell_argv("pwsh", "Write-Output hi"),
+            vec![
+                "pwsh",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                "Write-Output hi"
+            ]
         );
     }
 

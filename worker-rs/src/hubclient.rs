@@ -50,7 +50,11 @@ fn build_http_client(
     _allow_insecure: bool,
     ca_cert_path: Option<&str>,
 ) -> Result<reqwest::Client, Error> {
-    let mut builder = reqwest::Client::builder().timeout(HTTP_TIMEOUT);
+    let mut builder = reqwest::Client::builder()
+        .timeout(HTTP_TIMEOUT)
+        // The hub never redirects. Following one would forward the worker
+        // credentials on a host change; a 3xx is reported as a clear error.
+        .redirect(reqwest::redirect::Policy::none());
     if let Some(path) = ca_cert_path {
         let cert = load_ca_certificate(path)?;
         builder = builder.add_root_certificate(cert);
@@ -80,6 +84,11 @@ pub enum Error {
     /// Transport policy violation (plaintext hub URL without allow_insecure).
     Policy(String),
     Api(APIError),
+    /// The hub answered with a 3xx; redirects are never followed.
+    Redirect {
+        status_code: u16,
+        location: Option<String>,
+    },
     Http(reqwest::Error),
     Encode(String),
     Decode(String),
@@ -98,6 +107,19 @@ impl fmt::Display for Error {
         match self {
             Error::Policy(msg) => write!(f, "{msg}"),
             Error::Api(err) => write!(f, "{err}"),
+            Error::Redirect {
+                status_code,
+                location,
+            } => match location {
+                Some(location) => write!(
+                    f,
+                    "hub returned redirect {status_code} to {location}; redirects are not followed"
+                ),
+                None => write!(
+                    f,
+                    "hub returned redirect {status_code}; redirects are not followed"
+                ),
+            },
             Error::CaCert { path, detail } => {
                 write!(f, "hub CA certificate {path}: {detail}")
             }
@@ -248,11 +270,22 @@ impl Client {
                 .header("X-Worker-Secret", &self.worker_secret);
         }
         let mut resp = req.send().await.map_err(Error::Http)?;
+        let status = resp.status().as_u16();
+        if (300..400).contains(&status) {
+            let location = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            return Err(Error::Redirect {
+                status_code: status,
+                location,
+            });
+        }
 
         let data = read_capped(&mut resp, MAX_RESPONSE_BYTES)
             .await
             .map_err(Error::Http)?;
-        let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
             return Err(Error::Api(APIError {
                 status_code: status,
@@ -412,6 +445,9 @@ pub struct Task {
     pub action_name: String,
     #[serde(default, deserialize_with = "null_to_default")]
     pub payload: serde_json::Map<String, Value>,
+    /// Attempt number sent by the hub. Absent with an older hub.
+    #[serde(default)]
+    pub attempt: Option<i32>,
 }
 
 /// TaskResult is submitted back to the hub. Empty optional strings are omitted
@@ -428,6 +464,8 @@ pub struct TaskResult {
     pub stderr: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<i32>,
 }
 
 #[cfg(test)]
@@ -716,6 +754,55 @@ mod tests {
         assert_eq!(percent_encode_path_segment("a?b#c"), "a%3Fb%23c");
         assert_eq!(percent_encode_path_segment("a b"), "a%20b");
         assert_eq!(percent_encode_path_segment("%"), "%25");
+    }
+
+    /// The hub never redirects: a 3xx answer must fail clearly and must never
+    /// forward the worker credentials to another server.
+    #[tokio::test]
+    async fn redirects_are_not_followed_and_credentials_never_leak() {
+        let target = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/stolen"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "target_worker_version": "v1.0.0",
+                "exec_mode": "whitelist",
+                "allowed_release_domains": []
+            })))
+            .mount(&target)
+            .await;
+
+        let hub = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/worker/heartbeat"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{}/stolen", target.uri())),
+            )
+            .mount(&hub)
+            .await;
+
+        let client = Client::new(Options {
+            base_url: hub.uri(),
+            worker_id: "vm-1".into(),
+            worker_secret: "sekret".into(),
+            allow_insecure: true,
+            ca_cert_path: None,
+        })
+        .expect("client");
+        let result = client.heartbeat(HeartbeatRequest::default()).await;
+
+        let received = target.received_requests().await.expect("received requests");
+        assert!(
+            received.is_empty(),
+            "the redirect target must receive nothing, got {} request(s)",
+            received.len()
+        );
+        let err = result.expect_err("a 3xx response must be an error");
+        let message = err.to_string().to_lowercase();
+        assert!(
+            message.contains("redirect") || message.contains("302"),
+            "the redirect error must be clear: {message}"
+        );
     }
 
     #[tokio::test]
