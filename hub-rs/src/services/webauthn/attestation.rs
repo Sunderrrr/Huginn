@@ -571,15 +571,21 @@ mod tests {
         ));
     }
 
+    /// A self-signed X.509 leaf certificate signed by `key_pair`.
+    fn self_signed_cert(key_pair: &rcgen::KeyPair) -> Vec<u8> {
+        rcgen::CertificateParams::new(vec!["webauthn.test".into()])
+            .unwrap()
+            .self_signed(key_pair)
+            .unwrap()
+            .der()
+            .to_vec()
+    }
+
     /// A self-signed X.509 leaf certificate + its P-256 signing key, for the
     /// `x5c` attestation paths.
     fn self_signed_leaf() -> (Vec<u8>, p256::ecdsa::SigningKey) {
         let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-        let cert = rcgen::CertificateParams::new(vec!["webauthn.test".into()])
-            .unwrap()
-            .self_signed(&key_pair)
-            .unwrap();
-        let der = cert.der().to_vec();
+        let der = self_signed_cert(&key_pair);
         use p256::pkcs8::DecodePrivateKey;
         let secret = p256::SecretKey::from_pkcs8_pem(&key_pair.serialize_pem()).unwrap();
         (der, p256::ecdsa::SigningKey::from(secret))
@@ -682,6 +688,65 @@ mod tests {
             Some((&aaguid, credential_id, key.cose())),
         );
         let att = attestation_object("fido-u2f", stmt, &auth_data);
+        let credential = registration_credential(credential_id, &cdj, &att, None);
+        assert!(matches!(
+            verify_registration(&credential, challenge, RP_ID, ORIGIN, true),
+            Err(WebAuthnError::RegistrationFailed)
+        ));
+    }
+
+    #[test]
+    fn register_accepts_packed_x5c_rsa_leaf_and_rejects_modified_signature() {
+        use rsa::pkcs8::EncodePrivateKey;
+        let signing_key = generate_rsa_key(2048);
+        let pkcs8 = signing_key.to_pkcs8_der().unwrap();
+        let rcgen_key = rcgen::KeyPair::try_from(pkcs8.as_bytes()).unwrap();
+        let leaf_der = self_signed_cert(&rcgen_key);
+
+        let challenge = b"a 32-byte registration challenge!";
+        let credential_id = b"credential-id-32-bytes-long!!";
+        let aaguid = [0x11u8; 16];
+        let cdj = client_data_json("webauthn.create", challenge, ORIGIN);
+        let key = FabricatedKey::es256();
+        let auth_data = auth_data_bytes(
+            RP_ID,
+            FLAG_UP | FLAG_UV | FLAG_AT,
+            0,
+            Some((&aaguid, credential_id, key.cose())),
+        );
+        let mut verification_data = auth_data.clone();
+        verification_data.extend_from_slice(&sha256(&cdj));
+        let hashed = sha256(&verification_data);
+        let signature = signing_key
+            .sign(
+                rsa::pkcs1v15::Pkcs1v15Sign::new::<rsa::sha2::Sha256>(),
+                &hashed,
+            )
+            .unwrap();
+
+        let stmt = Value::Map(vec![
+            (Value::Text("alg".into()), Value::Integer((-257_i64).into())),
+            (Value::Text("sig".into()), Value::Bytes(signature.clone())),
+            (
+                Value::Text("x5c".into()),
+                Value::Array(vec![Value::Bytes(leaf_der.clone())]),
+            ),
+        ]);
+        let att = attestation_object("packed", stmt, &auth_data);
+        let credential = registration_credential(credential_id, &cdj, &att, None);
+        assert!(verify_registration(&credential, challenge, RP_ID, ORIGIN, true).is_ok());
+
+        let mut bad = signature;
+        bad[0] ^= 0x01;
+        let stmt = Value::Map(vec![
+            (Value::Text("alg".into()), Value::Integer((-257_i64).into())),
+            (Value::Text("sig".into()), Value::Bytes(bad)),
+            (
+                Value::Text("x5c".into()),
+                Value::Array(vec![Value::Bytes(leaf_der)]),
+            ),
+        ]);
+        let att = attestation_object("packed", stmt, &auth_data);
         let credential = registration_credential(credential_id, &cdj, &att, None);
         assert!(matches!(
             verify_registration(&credential, challenge, RP_ID, ORIGIN, true),
