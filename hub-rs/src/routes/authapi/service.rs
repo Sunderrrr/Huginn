@@ -49,9 +49,16 @@ pub(crate) async fn authenticate(
         if crate::security::needs_rehash(hash) {
             let new_hash = crate::security::hash_password(password)
                 .map_err(|e| ApiError::internal(e.to_string()))?;
-            crate::models::user::update_password(&state.pool, user.id, Some(&new_hash))
-                .await
-                .map_err(db_err)?;
+            if let Err(err) =
+                crate::models::user::replace_password_hash(&state.pool, user.id, hash, &new_hash)
+                    .await
+            {
+                tracing::warn!(
+                    error = %err,
+                    user_id = %user.id,
+                    "could not rehash password; continuing with the existing hash"
+                );
+            }
         }
     }
     Ok(Some(user))

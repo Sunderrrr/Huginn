@@ -212,6 +212,28 @@ pub async fn update_password(
     Ok(row)
 }
 
+/// Replace the stored hash after a transparent rehash at login, keeping the
+/// session and credential epochs. The guard on `old_hash` makes a concurrent
+/// password change win instead of being overwritten.
+pub async fn replace_password_hash(
+    pool: &PgPool,
+    id: Uuid,
+    old_hash: &str,
+    new_hash: &str,
+) -> Result<Option<User>, DbError> {
+    let row = sqlx::query_as::<_, User>(&format!(
+        "UPDATE users SET password_hash = $3, updated_at = $4 \
+         WHERE id = $1 AND password_hash = $2 RETURNING {COLUMNS}"
+    ))
+    .bind(id)
+    .bind(old_hash)
+    .bind(new_hash)
+    .bind(Utc::now())
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
 /// Invalidate every session of this user: bump the session epoch, so all
 /// access tokens issued before this call stop being accepted (audit finding
 /// F-08). Returns the new epoch.

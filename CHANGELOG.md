@@ -7,6 +7,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Security
+- **Password rehashing at login no longer signs the user out or revokes
+  their MCP tokens.** When an account still carried an older Argon2 hash,
+  the transparent upgrade used to bump both session and credential epochs,
+  so the token issued by that very login was refused and every other session
+  and existing MCP token stopped working even though the password had not
+  changed. The rehash now only replaces the hash (and `updated_at`), and only
+  if the stored hash is still the one that was verified, so a concurrent
+  password change is never overwritten; a failed rehash is logged and the
+  login still succeeds.
 - **MCP tool calls now surface hub rate limits without retrying, and bulk
   actions are restricted to named actions.** A 429 from the hub used to look
   like a generic tool error with no wait hint, so an agent could immediately

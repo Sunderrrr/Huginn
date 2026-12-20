@@ -264,6 +264,152 @@ async fn an_mfa_reset_revokes_the_sessions_opened_with_the_factor() {
     assert_eq!(me_status(&state, &token).await, StatusCode::UNAUTHORIZED);
 }
 
+/// A valid hash produced with older Argon2 parameters (triggers rehash).
+fn old_params_password_hash() -> String {
+    crate::security::hash_password_with(
+        PASSWORD,
+        crate::security::PasswordParams {
+            time_cost: 1,
+            memory_cost: 4096,
+            parallelism: 1,
+            hash_len: 32,
+            salt_len: 16,
+        },
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_transparent_rehash_at_login_keeps_sessions_and_mcp_tokens_alive() {
+    let Some((state, _guard)) = fresh_state().await else {
+        return;
+    };
+    let old_hash = old_params_password_hash();
+    assert!(crate::security::needs_rehash(&old_hash));
+    let user = crate::models::user::create(
+        &state.pool,
+        UserNew {
+            username: "admin".into(),
+            password_hash: Some(old_hash.clone()),
+            role: UserRole::Admin,
+            is_active: true,
+            ..UserNew::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let mcp_plaintext = "existing-mcp-token";
+    crate::models::mcp_token::create(
+        &state.pool,
+        crate::models::mcp_token::McpTokenNew {
+            user_id: user.id,
+            token_hash: state.security.hash_secret(mcp_plaintext),
+            name: "cli".into(),
+            allowed_ip: None,
+            expires_in_days: 90,
+        },
+    )
+    .await
+    .unwrap();
+
+    let token = login(&state).await;
+    assert_eq!(
+        me_status(&state, &token).await,
+        StatusCode::OK,
+        "the token issued right after the rehash must be accepted"
+    );
+
+    let after = crate::models::user::get_by_id(&state.pool, user.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let new_hash = after.password_hash.clone().unwrap();
+    assert_ne!(new_hash, old_hash, "the stored hash was refreshed");
+    assert!(!crate::security::needs_rehash(&new_hash));
+    assert!(crate::security::verify_password(PASSWORD, Some(&new_hash)));
+    assert_eq!(after.session_epoch, user.session_epoch);
+    assert_eq!(after.credential_epoch, user.credential_epoch);
+
+    let app = crate::routes::authapi::router(state.clone());
+    let response = tower::ServiceExt::oneshot(
+        app,
+        axum::http::Request::builder()
+            .uri("/api/auth/me")
+            .header(
+                "x-mcp-service-token",
+                state.config.mcp_service_token.clone(),
+            )
+            .header("x-mcp-on-behalf-of", mcp_plaintext)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "an existing MCP token must survive a transparent rehash"
+    );
+}
+
+#[tokio::test]
+async fn a_rehash_does_not_overwrite_a_concurrent_password_change() {
+    let Some((state, _guard)) = fresh_state().await else {
+        return;
+    };
+    let old_hash = old_params_password_hash();
+    let user = crate::models::user::create(
+        &state.pool,
+        UserNew {
+            username: "admin".into(),
+            password_hash: Some(old_hash),
+            role: UserRole::Admin,
+            is_active: true,
+            ..UserNew::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Simulate a password change racing between the hash check and the
+    // rehash write: touch_last_login runs right before the rehash update.
+    sqlx::query(
+        "CREATE OR REPLACE FUNCTION test_concurrent_password_change() RETURNS trigger AS $$ \
+         BEGIN \
+             IF NEW.last_login_at IS DISTINCT FROM OLD.last_login_at THEN \
+                 NEW.password_hash := 'changed-concurrently'; \
+             END IF; \
+             RETURN NEW; \
+         END; \
+         $$ LANGUAGE plpgsql",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER test_concurrent_password_change \
+         BEFORE UPDATE OF last_login_at ON users \
+         FOR EACH ROW EXECUTE FUNCTION test_concurrent_password_change()",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    let _token = login(&state).await;
+    let after = crate::models::user::get_by_id(&state.pool, user.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after.password_hash.as_deref(),
+        Some("changed-concurrently"),
+        "the rehash must not overwrite a hash changed after it was verified"
+    );
+    assert_eq!(after.session_epoch, user.session_epoch);
+    assert_eq!(after.credential_epoch, user.credential_epoch);
+}
+
 #[tokio::test]
 async fn a_password_alone_does_not_open_an_account_that_has_a_passkey() {
     // Audit C5: with a passkey registered, the password login must not hand
