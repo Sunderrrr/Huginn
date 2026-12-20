@@ -16,19 +16,21 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   version. Downgrades are refused using semver precedence unless the root-only
   `allow_downgrade_to` field in `worker.json` matches the requested version
   exactly, set or cleared with `huginn-worker set-allow-downgrade-to
-  <version|--clear>` and erased under the state lock after a successful update.
-  Workers built without a provisioned release key refuse updates with a clear
-  message pointing to the documentation and keep running. `enroll` now also
-  takes the `worker.json.lock` around its state write. Tagging a release now
-  fails before anything is built unless `worker-rs/release-keys/current.pub`
-  holds a key, the GitHub release is created as a draft, and CI never signs or
-  holds a signing secret. A maintainer signs the draft checksums from an
-  offline workstation with `scripts/sign-release.sh`, which verifies the
-  binary hashes and uploads `checksums.txt.minisig` before the manual
-  publication command. Self-hosted `/dist` artifacts are signed the same way,
-  `deploy/build-artifacts.sh` defaults to the latest git tag and removes a
-  stale signature, and `docs/releases.md` documents key creation, rotation,
-  loss, compromise and intentional rollbacks.
+  <version|--clear>` (stored as `vX.Y.Z`, pre-releases and build metadata are
+  refused) and erased under the state lock after a successful update. Workers built without a provisioned release key
+  refuse updates with a clear message pointing to the documentation and keep
+  running. `enroll` now holds `worker.json.lock`, so a local setting changed at
+  the same time is not lost. Tagging a release now fails before anything is
+  built unless both `worker-rs/release-keys/current.pub` and `next.pub` match
+  the worker's minisign public-key syntax and `current.pub` holds a key, the
+  GitHub release is created as a draft, and CI never signs or holds a signing
+  secret. A maintainer signs the draft checksums from an offline workstation
+  with `scripts/sign-release.sh`, which verifies the binary hashes and uploads
+  `checksums.txt.minisig` before the manual publication command. Self-hosted
+  `/dist` artifacts are signed the same way, `deploy/build-artifacts.sh`
+  defaults to the latest git tag and removes a stale signature, and
+  `docs/releases.md` documents key creation, rotation, loss, compromise and
+  intentional rollbacks.
 - **Browser engine release checks now record a proposal instead of re-pinning
   the fleet, and only a human admin can approve it.** Enrollment and the
   install route no longer call the update check: enrollment uses the approved

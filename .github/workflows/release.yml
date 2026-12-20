@@ -22,12 +22,52 @@ jobs:
           # No token left in .git/config — a build script must not be able
           # to exfiltrate the job's GITHUB_TOKEN.
           persist-credentials: false
-      - name: Require a worker release public key
+      - name: Validate worker release public keys
         run: |
-          if ! grep -Eq '^RW[A-Za-z0-9+/]{54}$' worker-rs/release-keys/current.pub; then
-            echo "::error file=worker-rs/release-keys/current.pub::no worker release signing key is provisioned; add the minisign public key (a 56-character base64 line starting with RW) - see docs/releases.md" >&2
-            exit 1
-          fi
+          check_key_file() {
+            local file="$1"
+            local require_key="$2"
+            local keys=0 comments=0 line trimmed
+            if [ ! -f "$file" ]; then
+              echo "::error file=$file::missing worker release public key file" >&2
+              return 1
+            fi
+            while IFS= read -r line || [ -n "$line" ]; do
+              line="${line%$'\r'}"
+              trimmed="$(printf '%s' "$line" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+              if [ -z "$trimmed" ] || [[ "$trimmed" == \#* ]]; then
+                continue
+              fi
+              if [[ "$trimmed" == "untrusted comment:"* ]]; then
+                comments=$((comments + 1))
+                if [ "$comments" -gt 1 ] || [ "$keys" -gt 0 ]; then
+                  echo "::error file=$file::invalid minisign public key file: unexpected line '$line'" >&2
+                  return 1
+                fi
+                continue
+              fi
+              if [[ "$trimmed" =~ ^RW[A-Za-z0-9+/]{54}$ ]]; then
+                keys=$((keys + 1))
+                if [ "$keys" -gt 1 ]; then
+                  echo "::error file=$file::invalid minisign public key file: more than one key" >&2
+                  return 1
+                fi
+                continue
+              fi
+              echo "::error file=$file::invalid line in minisign public key file: '$line' (expected comments or one 56-character key starting with RW)" >&2
+              return 1
+            done < "$file"
+            if [ "$comments" -gt 0 ] && [ "$keys" -eq 0 ]; then
+              echo "::error file=$file::invalid minisign public key file: untrusted comment without a key" >&2
+              return 1
+            fi
+            if [ "$require_key" = "yes" ] && [ "$keys" -eq 0 ]; then
+              echo "::error file=$file::no worker release signing key is provisioned; add the minisign public key (a 56-character base64 line starting with RW) - see docs/releases.md" >&2
+              return 1
+            fi
+          }
+          check_key_file worker-rs/release-keys/current.pub yes
+          check_key_file worker-rs/release-keys/next.pub no
 
   build-worker-rs:
     needs: release-key

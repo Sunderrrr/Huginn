@@ -31,7 +31,10 @@ exactly as generated, including its `untrusted comment:` line and the
 56-character base64 key line starting with `RW`. Store the `next` key pair
 offline for rotation. The `next.pub` file stays a placeholder until the
 rotation below starts, or you can provision it early. The release workflow
-fails before building anything when `current.pub` has no valid key.
+validates both `current.pub` and `next.pub` with the same minisign public-key
+syntax (blank lines, `#` comments, an optional `untrusted comment:` line, and
+at most one 56-character key line starting with `RW`). It fails before
+building anything when a file is malformed or when `current.pub` has no key.
 
 The worker embeds both `current.pub` and `next.pub` at compile time and accepts
 a signature verified by either key.
@@ -39,10 +42,10 @@ a signature verified by either key.
 ## Signing a GitHub release
 
 Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`. The `release-key`
-job fails clearly when `current.pub` has no key. The build jobs depend on it,
-then publish the container images. The worker job builds the binaries and
-`checksums.txt` and creates the GitHub release as a draft. CI never signs and
-never has a signing secret.
+job fails clearly when either key file is malformed or `current.pub` has no key.
+The build jobs depend on it, then publish the container images. The worker job
+builds the binaries and `checksums.txt` and creates the GitHub release as a
+draft. CI never signs and never has a signing secret.
 
 On the maintainer workstation, once the workflow has created the draft release:
 
@@ -169,7 +172,10 @@ scripts/sign-release.sh --key ~/.minisign/huginn-worker.key \
   --file deploy/artifacts/checksums.txt --version v1.2.3
 ```
 
-Then, as root on the worker host, allow the one target version:
+Then, as root on the worker host, allow the one target version. The version
+must be a final `vX.Y.Z` release tag. `1.2.3` and `v1.2.3` are both accepted and
+stored as `v1.2.3`, while pre-releases (`-rc1`) and build metadata (`+x`) are
+refused because the hub and `sign-release.sh` only use `vX.Y.Z`:
 
 ```bash
 huginn-worker set-allow-downgrade-to v1.2.3 --state-dir /var/lib/huginn
