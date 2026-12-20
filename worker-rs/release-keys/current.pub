@@ -1,0 +1,3 @@
+# No production worker release public key has been provisioned yet.
+# Put the current minisign public key here (untrusted comment + base64 key)
+# when the production signing key exists. Until then, updates are refused.

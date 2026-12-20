@@ -7,6 +7,19 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Security
+- **Worker self-updates now verify a minisign signature of the release
+  checksums before trusting a hash or downloading a binary.** The worker
+  downloads `<checksums_url>.minisig` from the same allowlisted host and checks
+  it against the embedded `current.pub` / `next.pub` release keys (legacy
+  signatures and key-rotation bypasses are refused); the signed trusted comment
+  must be exactly `huginn-worker version=<tag>` and match the hub-requested
+  version. Downgrades are refused using semver precedence unless the root-only
+  `allow_downgrade_to` field in `worker.json` matches the requested version
+  exactly, set or cleared with `huginn-worker set-allow-downgrade-to
+  <version|--clear>` and erased under the state lock after a successful update.
+  Workers built without a provisioned release key refuse updates with a clear
+  message pointing to the documentation and keep running. `enroll` now also
+  takes the `worker.json.lock` around its state write.
 - **Auto-approving enrollment tokens now require a short expiry and a use
   limit.** `auto_approve` tokens must set `ttl_seconds` between 1 second and 7
   days and `max_uses` above 0 (other tokens still allow never-expiring or

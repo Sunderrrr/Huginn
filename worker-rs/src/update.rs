@@ -1,10 +1,14 @@
 // Performs atomic, rollback-safe worker self-updates. The new binary is
 // downloaded next to the current one, its SHA-256 is verified against the
-// published checksums, then swapped in atomically. If the post-restart health
-// check fails, the previous binary is restored. All download hosts (including
+// published checksums, then swapped in atomically. The checksums file must
+// carry a minisign signature from an embedded release key, and its trusted
+// comment must name the requested version. Downgrades are refused unless a
+// one-shot local exception matches exactly. If the post-restart health check
+// fails, the previous binary is restored. All download hosts (including
 // redirect hops) are checked against an allowlist to prevent SSRF.
 //
 // Rust port of worker/internal/update.
+use std::cmp::Ordering;
 use std::fmt;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -13,11 +17,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
+use minisign_verify::{PublicKey, Signature};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use crate::config;
+
 /// checksums.txt is read with a hard 1 MiB cap.
 const CHECKSUMS_MAX_BYTES: usize = 1 << 20;
+/// checksums.txt.minisig is read with a hard 64 KiB cap.
+const MINISIG_MAX_BYTES: usize = 64 << 10;
+const CURRENT_RELEASE_KEY: &str = include_str!("../release-keys/current.pub");
+const NEXT_RELEASE_KEY: &str = include_str!("../release-keys/next.pub");
+const NO_RELEASE_KEY_MESSAGE: &str =
+    "no release signing key is embedded in this worker; updates are refused - see docs/releases.md (worker release signing)";
 /// Whole-request timeout for update downloads (mirrors http.Client{Timeout: 5m}).
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// Staging filename written next to the target binary before the atomic swap.
@@ -72,6 +85,9 @@ pub struct Updater {
     allowed_domains: Vec<String>,
     restart: Option<Hook>,
     health: Option<Hook>,
+    release_keys: Result<Vec<PublicKey>, String>,
+    current_version: String,
+    state_path: Option<PathBuf>,
 }
 
 impl Updater {
@@ -93,6 +109,9 @@ impl Updater {
             allowed_domains,
             restart,
             health,
+            release_keys: embedded_release_keys(),
+            current_version: config::VERSION.to_string(),
+            state_path: None,
         })
     }
 
@@ -110,7 +129,58 @@ impl Updater {
             allowed_domains,
             restart,
             health,
+            release_keys: embedded_release_keys(),
+            current_version: config::VERSION.to_string(),
+            state_path: None,
         }
+    }
+
+    /// Sets the local state file used to read and clear a downgrade exception.
+    pub fn with_state_path(mut self, path: PathBuf) -> Self {
+        self.state_path = Some(path);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_http_test_settings(
+        http: reqwest::Client,
+        allowed_domains: Vec<String>,
+        restart: Option<Hook>,
+        health: Option<Hook>,
+        keys: Vec<PublicKey>,
+        current_version: &str,
+        state_path: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            http,
+            allowed_domains,
+            restart,
+            health,
+            release_keys: Ok(keys),
+            current_version: current_version.to_string(),
+            state_path,
+        }
+    }
+
+    #[cfg(test)]
+    fn try_new_test_settings(
+        allowed_domains: Vec<String>,
+        restart: Option<Hook>,
+        health: Option<Hook>,
+        ca_cert_path: Option<&str>,
+        keys: Vec<PublicKey>,
+        current_version: &str,
+        state_path: Option<PathBuf>,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            http: validating_client(&allowed_domains, ca_cert_path)?,
+            allowed_domains,
+            restart,
+            health,
+            release_keys: Ok(keys),
+            current_version: current_version.to_string(),
+            state_path,
+        })
     }
 
     /// Apply runs the full update with rollback on failure.
@@ -118,10 +188,28 @@ impl Updater {
         validate_url(&spec.binary_url, &self.allowed_domains)?;
         validate_url(&spec.checksums_url, &self.allowed_domains)?;
 
-        let expected = self
-            .fetch_expected_checksum(&spec.checksums_url, &spec.asset_name)
-            .await
-            .map_err(|e| Error::msg(format!("checksum lookup: {e}")))?;
+        let downgrade_exception = self.check_version(&spec.version)?;
+
+        let (checksums, signature) = match self.fetch_signed_checksums(&spec.checksums_url).await {
+            Ok(value) => value,
+            Err(Error::HostNotAllowed(h)) => return Err(Error::HostNotAllowed(h)),
+            Err(Error::Msg(m)) => return Err(Error::msg(format!("release signature: {m}"))),
+        };
+        let comment = signature.trusted_comment();
+        let tag = comment
+            .strip_prefix("huginn-worker version=")
+            .ok_or_else(|| {
+                Error::msg(format!(
+                    "release trusted comment must be 'huginn-worker version=<tag>', got {comment:?}"
+                ))
+            })?;
+        if tag != spec.version {
+            return Err(Error::msg(format!(
+                "release signature is for version {tag:?}, requested {:?}",
+                spec.version
+            )));
+        }
+        let expected = expected_checksum_from(&checksums, &spec.asset_name)?;
 
         let binary_path = PathBuf::from(&spec.binary_path);
         let dir = binary_path
@@ -131,6 +219,7 @@ impl Updater {
         let tmp = dir.join(NEW_BINARY_NAME);
         let _ = tokio::fs::remove_file(&tmp).await; // create_new is exclusive
         if let Err(e) = self.download(&spec.binary_url, &tmp).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
             return Err(match e {
                 Error::HostNotAllowed(_) => e,
                 Error::Msg(m) => Error::msg(format!("download: {m}")),
@@ -141,7 +230,54 @@ impl Updater {
         // Mirror Go's `defer os.Remove(tmp)` — a no-op once the file has been
         // renamed into place (or never existed on failure paths).
         let _ = tokio::fs::remove_file(&tmp).await;
-        result
+        result?;
+        if downgrade_exception {
+            if let Err(e) = self.clear_allow_downgrade_to(&spec.version) {
+                eprintln!(
+                    "huginn-worker: warning: update installed but failed to clear the downgrade exception for {}: {e}; run `huginn-worker set-allow-downgrade-to --clear` to clear it",
+                    spec.version
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn check_version(&self, requested_raw: &str) -> Result<bool, Error> {
+        let current = parse_worker_version(&self.current_version)
+            .map_err(|e| Error::msg(format!("cannot read current worker version: {e}")))?;
+        let requested = parse_worker_version(requested_raw)
+            .map_err(|e| Error::msg(format!("cannot read requested version: {e}")))?;
+        if requested.cmp_precedence(&current) != Ordering::Less {
+            return Ok(false);
+        }
+        let exception = self
+            .state_path
+            .as_ref()
+            .and_then(|path| config::load(path).ok())
+            .and_then(|state| state.allow_downgrade_to);
+        if exception.as_deref() == Some(requested_raw) {
+            return Ok(true);
+        }
+        Err(Error::msg(format!(
+            "refusing downgrade from {} to {}; use `huginn-worker set-allow-downgrade-to {} --state-dir ...` on the host if intended",
+            self.current_version, requested_raw, requested_raw
+        )))
+    }
+
+    fn clear_allow_downgrade_to(&self, version: &str) -> Result<(), Error> {
+        let Some(path) = &self.state_path else {
+            return Ok(());
+        };
+        config::with_state_lock(path, true, |state| {
+            if state.allow_downgrade_to.as_deref() == Some(version) {
+                state.allow_downgrade_to = None;
+                Ok(((), true))
+            } else {
+                Ok(((), false))
+            }
+        })
+        .map(|_| ())
+        .map_err(|e| Error::msg(format!("clear allow_downgrade_to: {e}")))
     }
 
     async fn swap_and_verify(&self, spec: &Spec, tmp: &Path, expected: &str) -> Result<(), Error> {
@@ -237,19 +373,31 @@ impl Updater {
         Ok(())
     }
 
-    async fn fetch_expected_checksum(&self, url: &str, asset: &str) -> Result<String, Error> {
-        let data = self.get_capped(url, CHECKSUMS_MAX_BYTES).await?;
-        for line in String::from_utf8_lossy(&data).lines() {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            if fields.len() != 2 {
-                continue;
-            }
-            // sha256sum format: "<hash>  <filename>"; match on basename.
-            if base_name(fields[1]) == asset {
-                return Ok(fields[0].to_lowercase());
+    async fn fetch_signed_checksums(&self, url: &str) -> Result<(Vec<u8>, Signature), Error> {
+        let keys = match &self.release_keys {
+            Ok(keys) if keys.is_empty() => return Err(Error::msg(NO_RELEASE_KEY_MESSAGE)),
+            Ok(keys) => keys,
+            Err(e) => return Err(Error::msg(format!("{e}; {NO_RELEASE_KEY_MESSAGE}"))),
+        };
+        let sig_url = minisig_url(url, &self.allowed_domains)?;
+        let checksums = self.get_capped(url, CHECKSUMS_MAX_BYTES).await?;
+        let sig_bytes = self.get_capped(&sig_url, MINISIG_MAX_BYTES).await?;
+        let sig_text = std::str::from_utf8(&sig_bytes)
+            .map_err(|e| Error::msg(format!("signature is not UTF-8: {e}")))?;
+        let signature = Signature::decode(sig_text)
+            .map_err(|e| Error::msg(format!("decode {sig_url}: {e}")))?;
+        let mut last_error = None;
+        for key in keys {
+            match key.verify(&checksums, &signature, false) {
+                Ok(()) => return Ok((checksums, signature)),
+                Err(e) => last_error = Some(e),
             }
         }
-        Err(Error::msg(format!("no checksum entry for {asset:?}")))
+        Err(Error::msg(format!(
+            "no embedded release key verifies {}: {}",
+            sig_url,
+            last_error.map(|e| e.to_string()).unwrap_or_default()
+        )))
     }
 
     /// Upper bound for a downloaded worker binary — a hostile/compromised
@@ -344,6 +492,67 @@ pub(crate) async fn download_bytes(
 pub fn validate_url(raw: &str, allowed: &[String]) -> Result<(), Error> {
     let parsed = reqwest::Url::parse(raw).map_err(|e| Error::msg(e.to_string()))?;
     validate_host(&parsed, allowed)
+}
+
+fn minisig_url(raw: &str, allowed: &[String]) -> Result<String, Error> {
+    let mut url = reqwest::Url::parse(raw).map_err(|e| Error::msg(e.to_string()))?;
+    let path = format!("{}.minisig", url.path());
+    url.set_path(&path);
+    validate_host(&url, allowed)?;
+    Ok(url.to_string())
+}
+
+fn parse_release_key_file(contents: &str, name: &str) -> Result<Option<PublicKey>, String> {
+    let lines: Vec<&str> = contents
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    if lines.is_empty() {
+        return Ok(None);
+    }
+    let key_b64 = match lines.as_slice() {
+        [only] if !only.starts_with("untrusted comment:") => *only,
+        [comment, encoded] if comment.starts_with("untrusted comment:") => *encoded,
+        _ => {
+            return Err(format!(
+                "invalid minisign public key file {name}: expected an optional untrusted comment line and one base64 key"
+            ))
+        }
+    };
+    PublicKey::from_base64(key_b64)
+        .map(Some)
+        .map_err(|e| format!("invalid minisign public key in {name}: {e}"))
+}
+
+fn embedded_release_keys() -> Result<Vec<PublicKey>, String> {
+    let mut keys = Vec::new();
+    if let Some(key) = parse_release_key_file(CURRENT_RELEASE_KEY, "release-keys/current.pub")? {
+        keys.push(key);
+    }
+    if let Some(key) = parse_release_key_file(NEXT_RELEASE_KEY, "release-keys/next.pub")? {
+        keys.push(key);
+    }
+    Ok(keys)
+}
+
+pub(crate) fn parse_worker_version(raw: &str) -> Result<semver::Version, String> {
+    let without_v = raw.strip_prefix('v').unwrap_or(raw);
+    semver::Version::parse(without_v).map_err(|e| format!("invalid version {raw:?}: {e}"))
+}
+
+fn expected_checksum_from(data: &[u8], asset: &str) -> Result<String, Error> {
+    for line in String::from_utf8_lossy(data).lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() != 2 {
+            continue;
+        }
+        // sha256sum format: "<hash>  <filename>"; match on basename.
+        if base_name(fields[1]) == asset {
+            return Ok(fields[0].to_lowercase());
+        }
+    }
+    Err(Error::msg(format!("no checksum entry for {asset:?}")))
 }
 
 fn validate_host(url: &reqwest::Url, allowed: &[String]) -> Result<(), Error> {
@@ -533,6 +742,7 @@ mod tests {
         url: String,
         pem: String,
         handle: tokio::task::JoinHandle<()>,
+        requests: Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     impl TestTlsServer {
@@ -542,6 +752,10 @@ mod tests {
 
         fn localhost_url(&self) -> String {
             self.url.replacen("127.0.0.1", "localhost", 1)
+        }
+
+        fn requested_paths(&self) -> Vec<String> {
+            self.requests.lock().expect("requests").clone()
         }
     }
 
@@ -590,6 +804,8 @@ mod tests {
         let acceptor = TlsAcceptor::from(Arc::new(config));
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().expect("addr").port();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let server_requests = requests.clone();
         let handle = tokio::spawn(async move {
             loop {
                 let (stream, _) = match listener.accept().await {
@@ -598,6 +814,7 @@ mod tests {
                 };
                 let acceptor = acceptor.clone();
                 let routes = routes.clone();
+                let requests = server_requests.clone();
                 tokio::spawn(async move {
                     use tokio::io::{AsyncReadExt, AsyncWriteExt};
                     let mut tls = match acceptor.accept(stream).await {
@@ -619,6 +836,7 @@ mod tests {
                     }
                     let head = String::from_utf8_lossy(&buf);
                     let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    requests.lock().expect("requests").push(path.clone());
                     if let Some(response) = routes.get(&path) {
                         let _ = tls.write_all(response).await;
                     } else {
@@ -636,6 +854,7 @@ mod tests {
             url: format!("https://127.0.0.1:{port}"),
             pem: cert_pem,
             handle,
+            requests,
         }
     }
 
@@ -680,12 +899,83 @@ mod tests {
             .expect("client")
     }
 
-    async fn release_server(binary: &[u8], checksum: &str) -> TestTlsServer {
+    fn test_updater(
+        keys: Vec<PublicKey>,
+        current_version: &str,
+        state_path: Option<PathBuf>,
+    ) -> Updater {
+        Updater::with_http_test_settings(
+            test_http_client(),
+            vec!["127.0.0.1".to_string()],
+            None,
+            ok_health(),
+            keys,
+            current_version,
+            state_path,
+        )
+    }
+
+    struct TestSigner {
+        keypair: minisign::KeyPair,
+        public_key: PublicKey,
+    }
+
+    impl TestSigner {
+        fn new() -> Self {
+            let keypair =
+                minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
+                    .expect("generate test keypair");
+            let pk_box = keypair.pk.to_box().expect("public key box").to_string();
+            let public_key = parse_release_key_file(&pk_box, "test key")
+                .expect("parse test public key")
+                .expect("test public key present");
+            Self {
+                keypair,
+                public_key,
+            }
+        }
+
+        fn sign(&self, data: &[u8], version: &str) -> String {
+            self.sign_with_comment(data, &format!("huginn-worker version={version}"))
+        }
+
+        fn sign_with_comment(&self, data: &[u8], comment: &str) -> String {
+            minisign::sign(
+                Some(&self.keypair.pk),
+                &self.keypair.sk,
+                std::io::Cursor::new(data),
+                Some(comment),
+                None,
+            )
+            .expect("sign test data")
+            .into_string()
+        }
+    }
+
+    fn release_routes(
+        binary: &[u8],
+        checksum: &str,
+        signer: &TestSigner,
+        version: &str,
+    ) -> HashMap<String, Vec<u8>> {
         let mut routes = HashMap::new();
         routes.insert("/bin".to_string(), http_ok(binary));
         let checksums = format!("{checksum}  {ASSET_NAME}\n");
         routes.insert("/checksums.txt".to_string(), http_ok(checksums.as_bytes()));
-        spawn_tls_server(routes).await
+        routes.insert(
+            "/checksums.txt.minisig".to_string(),
+            http_ok(signer.sign(checksums.as_bytes(), version).as_bytes()),
+        );
+        routes
+    }
+
+    async fn release_server(
+        binary: &[u8],
+        checksum: &str,
+        signer: &TestSigner,
+        version: &str,
+    ) -> TestTlsServer {
+        spawn_tls_server(release_routes(binary, checksum, signer, version)).await
     }
 
     fn spec_for(server: &TestTlsServer, path: &str, version: &str) -> Spec {
@@ -696,6 +986,44 @@ mod tests {
             version: version.to_string(),
             binary_path: path.to_string(),
         }
+    }
+
+    async fn refused_apply(
+        label: &str,
+        server: &TestTlsServer,
+        keys: Vec<PublicKey>,
+        current_version: &str,
+        requested: &str,
+    ) -> String {
+        let dir = temp_dir(label);
+        let path = write_current_binary(&dir).await;
+        let updater = test_updater(keys, current_version, None);
+        let err = updater
+            .apply(spec_for(server, &path, requested))
+            .await
+            .expect_err("update must be refused");
+        let got = tokio::fs::read(&path).await.expect("read binary");
+        assert_eq!(got, b"OLD-BINARY", "{label}: old binary must be untouched");
+        assert!(
+            !dir.join(NEW_BINARY_NAME).exists(),
+            "{label}: a refused update must leave no staged file"
+        );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        err.to_string()
+    }
+
+    fn save_state_with_downgrade(path: &Path, allow_downgrade_to: Option<&str>) {
+        crate::config::save(
+            path,
+            &crate::config::State {
+                hub_url: "https://hub.invalid".into(),
+                worker_id: "w1".into(),
+                worker_secret: "s1".into(),
+                allow_downgrade_to: allow_downgrade_to.map(str::to_string),
+                ..Default::default()
+            },
+        )
+        .expect("save state");
     }
 
     fn chain_contains(err: &(dyn std::error::Error + 'static), needle: &str) -> bool {
@@ -710,18 +1038,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_apply_refuses_an_update_without_a_release_key() {
+        let new_bin = elf_bytes(b"NEW-BINARY-CONTENT");
+        let signer = TestSigner::new();
+        let server = release_server(&new_bin, &sha256_hex(&new_bin), &signer, "v1.2.3").await;
+
+        let err = refused_apply("update-no-key", &server, Vec::new(), "v1.0.0", "v1.2.3").await;
+        assert!(err.contains("docs/releases.md"), "err: {err}");
+        assert!(
+            !server.requested_paths().iter().any(|p| p == "/bin"),
+            "binary must not be downloaded without a release key"
+        );
+    }
+
+    #[tokio::test]
     async fn test_apply_success_swaps_binary() {
         let new_bin = elf_bytes(b"NEW-BINARY-CONTENT");
-        let server = release_server(&new_bin, &sha256_hex(&new_bin)).await;
+        let signer = TestSigner::new();
+        let server = release_server(&new_bin, &sha256_hex(&new_bin), &signer, "v1.2.3").await;
 
         let dir = temp_dir("update-success");
         let path = write_current_binary(&dir).await;
-        let updater = Updater::with_http(
-            test_http_client(),
-            vec!["127.0.0.1".to_string()],
-            None,
-            ok_health(),
-        );
+        let updater = test_updater(vec![signer.public_key.clone()], "v1.0.0", None);
 
         updater
             .apply(spec_for(&server, &path, "v1.2.3"))
@@ -740,7 +1078,8 @@ mod tests {
     #[tokio::test]
     async fn test_apply_trusts_the_hub_ca_cert_path() {
         let new_bin = elf_bytes(b"NEW-BINARY-CONTENT");
-        let server = release_server(&new_bin, &sha256_hex(&new_bin)).await;
+        let signer = TestSigner::new();
+        let server = release_server(&new_bin, &sha256_hex(&new_bin), &signer, "v1.2.3").await;
         let dir = temp_dir("update-ca");
         let ca_path = dir.join("hub-ca.crt");
         std::fs::write(&ca_path, server.pem.as_bytes()).expect("write CA");
@@ -753,11 +1092,14 @@ mod tests {
             version: "v1.2.3".to_string(),
             binary_path: path.clone(),
         };
-        let updater = Updater::try_new(
+        let updater = Updater::try_new_test_settings(
             vec!["localhost".to_string()],
             None,
             ok_health(),
             Some(ca_path.to_str().expect("ca path")),
+            vec![signer.public_key.clone()],
+            "v1.0.0",
+            None,
         )
         .expect("updater with hub CA");
         updater
@@ -776,19 +1118,15 @@ mod tests {
     #[tokio::test]
     async fn test_apply_refuses_a_non_elf_payload() {
         let script = b"#!/bin/sh\necho 'huginn-worker dev ok'\n".to_vec();
-        let server = release_server(&script, &sha256_hex(&script)).await;
+        let signer = TestSigner::new();
+        let server = release_server(&script, &sha256_hex(&script), &signer, "v1.2.3").await;
 
         let dir = temp_dir("update-script");
         let path = write_current_binary(&dir).await;
-        let updater = Updater::with_http(
-            test_http_client(),
-            vec!["127.0.0.1".to_string()],
-            None,
-            ok_health(),
-        );
+        let updater = test_updater(vec![signer.public_key.clone()], "v1.0.0", None);
 
         let err = updater
-            .apply(spec_for(&server, &path, ""))
+            .apply(spec_for(&server, &path, "v1.2.3"))
             .await
             .expect_err("a script must not be installed as the worker");
         assert!(err.to_string().contains("not an ELF"), "err: {err}");
@@ -802,19 +1140,15 @@ mod tests {
     async fn test_apply_checksum_mismatch_keeps_old_binary() {
         let new_bin = elf_bytes(b"NEW-BINARY-CONTENT");
         // Bad checksum on purpose.
-        let server = release_server(&new_bin, &sha256_hex(b"WRONG")).await;
+        let signer = TestSigner::new();
+        let server = release_server(&new_bin, &sha256_hex(b"WRONG"), &signer, "v1.2.3").await;
 
         let dir = temp_dir("update-checksum");
         let path = write_current_binary(&dir).await;
-        let updater = Updater::with_http(
-            test_http_client(),
-            vec!["127.0.0.1".to_string()],
-            None,
-            ok_health(),
-        );
+        let updater = test_updater(vec![signer.public_key.clone()], "v1.0.0", None);
 
         let err = updater
-            .apply(spec_for(&server, &path, ""))
+            .apply(spec_for(&server, &path, "v1.2.3"))
             .await
             .expect_err("expected checksum mismatch error");
         assert!(err.to_string().contains("checksum mismatch"), "err: {err}");
@@ -830,19 +1164,23 @@ mod tests {
     #[tokio::test]
     async fn test_apply_rolls_back_on_health_failure() {
         let new_bin = elf_bytes(b"NEW-BINARY-CONTENT");
-        let server = release_server(&new_bin, &sha256_hex(&new_bin)).await;
+        let signer = TestSigner::new();
+        let server = release_server(&new_bin, &sha256_hex(&new_bin), &signer, "v1.2.3").await;
 
         let dir = temp_dir("update-rollback");
         let path = write_current_binary(&dir).await;
-        let updater = Updater::with_http(
+        let updater = Updater::with_http_test_settings(
             test_http_client(),
             vec!["127.0.0.1".to_string()],
             None,
             failing_health(),
+            vec![signer.public_key.clone()],
+            "v1.0.0",
+            None,
         );
 
         let err = updater
-            .apply(spec_for(&server, &path, ""))
+            .apply(spec_for(&server, &path, "v1.2.3"))
             .await
             .expect_err("expected health-check failure error");
         assert!(err.to_string().contains("rolled back"), "err: {err}");
@@ -896,10 +1234,8 @@ mod tests {
         // Extra parity coverage (contract: allowlist is enforced on EVERY
         // redirect hop): /redir redirects to a non-allowlisted host.
         let new_bin = elf_bytes(b"NEW-BINARY-CONTENT");
-        let mut routes = HashMap::new();
-        routes.insert("/bin".to_string(), http_ok(&new_bin));
-        let checksums = format!("{}  {ASSET_NAME}\n", sha256_hex(&new_bin));
-        routes.insert("/checksums.txt".to_string(), http_ok(checksums.as_bytes()));
+        let signer = TestSigner::new();
+        let mut routes = release_routes(&new_bin, &sha256_hex(&new_bin), &signer, "v1.2.3");
         routes.insert(
             "/redir".to_string(),
             http_redirect("https://evil.example.com/bin"),
@@ -921,7 +1257,15 @@ mod tests {
             ))
             .build()
             .expect("client");
-        let updater = Updater::with_http(client, allowed, None, ok_health());
+        let updater = Updater::with_http_test_settings(
+            client,
+            allowed,
+            None,
+            ok_health(),
+            vec![signer.public_key.clone()],
+            "v1.0.0",
+            None,
+        );
 
         let dir = temp_dir("update-redirect");
         let path = write_current_binary(&dir).await;
@@ -929,7 +1273,7 @@ mod tests {
             binary_url: format!("{}/redir", server.url()),
             checksums_url: format!("{}/checksums.txt", server.url()),
             asset_name: ASSET_NAME.to_string(),
-            version: String::new(),
+            version: "v1.2.3".to_string(),
             binary_path: path.clone(),
         };
         let err = updater
@@ -943,6 +1287,416 @@ mod tests {
         let got = tokio::fs::read(&path).await.expect("read binary");
         assert_eq!(got, b"OLD-BINARY", "binary must be untouched");
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn test_apply_accepts_signatures_from_current_and_next_keys() {
+        let first = TestSigner::new();
+        let second = TestSigner::new();
+        let keys = vec![first.public_key.clone(), second.public_key.clone()];
+        let new_bin = elf_bytes(b"NEW-BINARY-CONTENT");
+        let checksum = sha256_hex(&new_bin);
+
+        for (label, signer) in [("current", &first), ("next", &second)] {
+            let server = release_server(&new_bin, &checksum, signer, "v1.2.3").await;
+            let dir = temp_dir(&format!("update-key-{label}"));
+            let path = write_current_binary(&dir).await;
+            let updater = test_updater(keys.clone(), "v1.0.0", None);
+            updater
+                .apply(spec_for(&server, &path, "v1.2.3"))
+                .await
+                .unwrap_or_else(|e| panic!("{label} key signature must be accepted: {e}"));
+            let got = tokio::fs::read(&path).await.expect("read swapped binary");
+            assert_eq!(got, new_bin, "{label}: binary content should be swapped");
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_apply_refuses_missing_signature_without_downloading_binary() {
+        let signer = TestSigner::new();
+        let new_bin = elf_bytes(b"NEW-BINARY-CONTENT");
+        let mut routes = release_routes(&new_bin, &sha256_hex(&new_bin), &signer, "v1.2.3");
+        routes.remove("/checksums.txt.minisig");
+        let server = spawn_tls_server(routes).await;
+
+        let err = refused_apply(
+            "signature-absent",
+            &server,
+            vec![signer.public_key.clone()],
+            "v1.0.0",
+            "v1.2.3",
+        )
+        .await;
+        assert!(err.contains("release signature"), "err: {err}");
+        assert!(
+            !server.requested_paths().iter().any(|p| p == "/bin"),
+            "binary must not be downloaded when the signature is missing"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_apply_refuses_false_signature_without_downloading_binary() {
+        let signer = TestSigner::new();
+        let new_bin = elf_bytes(b"NEW-BINARY-CONTENT");
+        let mut routes = release_routes(&new_bin, &sha256_hex(&new_bin), &signer, "v1.2.3");
+        routes.insert(
+            "/checksums.txt.minisig".to_string(),
+            http_ok(signer.sign(b"different data", "v1.2.3").as_bytes()),
+        );
+        let server = spawn_tls_server(routes).await;
+
+        let err = refused_apply(
+            "signature-false",
+            &server,
+            vec![signer.public_key.clone()],
+            "v1.0.0",
+            "v1.2.3",
+        )
+        .await;
+        assert!(err.contains("release signature"), "err: {err}");
+        assert!(
+            !server.requested_paths().iter().any(|p| p == "/bin"),
+            "binary must not be downloaded when the signature is false"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_apply_refuses_signature_from_another_key_without_downloading_binary() {
+        let trusted = TestSigner::new();
+        let other = TestSigner::new();
+        let new_bin = elf_bytes(b"NEW-BINARY-CONTENT");
+        let server = release_server(&new_bin, &sha256_hex(&new_bin), &other, "v1.2.3").await;
+
+        let err = refused_apply(
+            "signature-other-key",
+            &server,
+            vec![trusted.public_key.clone()],
+            "v1.0.0",
+            "v1.2.3",
+        )
+        .await;
+        assert!(err.contains("release signature"), "err: {err}");
+        assert!(
+            !server.requested_paths().iter().any(|p| p == "/bin"),
+            "binary must not be downloaded when signed by another key"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_apply_refuses_modified_checksums_without_downloading_binary() {
+        let signer = TestSigner::new();
+        let new_bin = elf_bytes(b"NEW-BINARY-CONTENT");
+        let mut routes = release_routes(&new_bin, &sha256_hex(&new_bin), &signer, "v1.2.3");
+        let modified = format!("{}  {ASSET_NAME}\n", sha256_hex(b"OTHER"));
+        routes.insert("/checksums.txt".to_string(), http_ok(modified.as_bytes()));
+        let server = spawn_tls_server(routes).await;
+
+        let err = refused_apply(
+            "signature-checksums-modified",
+            &server,
+            vec![signer.public_key.clone()],
+            "v1.0.0",
+            "v1.2.3",
+        )
+        .await;
+        assert!(err.contains("release signature"), "err: {err}");
+        assert!(
+            !server.requested_paths().iter().any(|p| p == "/bin"),
+            "binary must not be downloaded when the checksums were modified"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_apply_refuses_modified_trusted_comment_without_downloading_binary() {
+        let signer = TestSigner::new();
+        let new_bin = elf_bytes(b"NEW-BINARY-CONTENT");
+        let checksums = format!("{}  {ASSET_NAME}\n", sha256_hex(&new_bin));
+        let mut routes = release_routes(&new_bin, &sha256_hex(&new_bin), &signer, "v1.2.3");
+        // A real signature of another release, relabelled as the requested one.
+        let modified = signer.sign(checksums.as_bytes(), "v0.9.0").replace(
+            "trusted comment: huginn-worker version=v0.9.0",
+            "trusted comment: huginn-worker version=v1.2.3",
+        );
+        assert!(modified.contains("version=v1.2.3"));
+        routes.insert(
+            "/checksums.txt.minisig".to_string(),
+            http_ok(modified.as_bytes()),
+        );
+        let server = spawn_tls_server(routes).await;
+
+        let err = refused_apply(
+            "signature-comment-modified",
+            &server,
+            vec![signer.public_key.clone()],
+            "v1.0.0",
+            "v1.2.3",
+        )
+        .await;
+        assert!(err.contains("release signature"), "err: {err}");
+        assert!(
+            !server.requested_paths().iter().any(|p| p == "/bin"),
+            "binary must not be downloaded when the trusted comment was modified"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_apply_refuses_trusted_comment_for_another_version() {
+        let signer = TestSigner::new();
+        let new_bin = elf_bytes(b"NEW-BINARY-CONTENT");
+        let server = release_server(&new_bin, &sha256_hex(&new_bin), &signer, "v9.9.9").await;
+
+        let err = refused_apply(
+            "signature-comment-version",
+            &server,
+            vec![signer.public_key.clone()],
+            "v1.0.0",
+            "v1.2.3",
+        )
+        .await;
+        assert!(err.contains("v9.9.9"), "err: {err}");
+        assert!(
+            !server.requested_paths().iter().any(|p| p == "/bin"),
+            "binary must not be downloaded when the signed version differs"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_apply_refuses_a_downgrade() {
+        let signer = TestSigner::new();
+        let new_bin = elf_bytes(b"NEW-BINARY-CONTENT");
+        let server = release_server(&new_bin, &sha256_hex(&new_bin), &signer, "v1.9.9").await;
+
+        let err = refused_apply(
+            "update-downgrade",
+            &server,
+            vec![signer.public_key.clone()],
+            "v2.0.0",
+            "v1.9.9",
+        )
+        .await;
+        assert!(err.contains("downgrade"), "err: {err}");
+        assert!(
+            !server.requested_paths().iter().any(|p| p == "/bin"),
+            "binary must not be downloaded on downgrade refusal"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_apply_accepts_equal_and_higher_versions() {
+        let signer = TestSigner::new();
+        let new_bin = elf_bytes(b"NEW-BINARY-CONTENT");
+        let server = release_server(&new_bin, &sha256_hex(&new_bin), &signer, "v1.2.3").await;
+
+        for (label, current) in [("equal", "v1.2.3"), ("higher", "v1.2.2")] {
+            let dir = temp_dir(&format!("update-{label}"));
+            let path = write_current_binary(&dir).await;
+            let updater = test_updater(vec![signer.public_key.clone()], current, None);
+            updater
+                .apply(spec_for(&server, &path, "v1.2.3"))
+                .await
+                .unwrap_or_else(|e| panic!("{label} version must be accepted: {e}"));
+            let got = tokio::fs::read(&path).await.expect("read swapped binary");
+            assert_eq!(got, new_bin, "{label}: binary content should be swapped");
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_apply_refuses_unreadable_current_or_requested_version() {
+        let signer = TestSigner::new();
+        let new_bin = elf_bytes(b"NEW-BINARY-CONTENT");
+        let server = release_server(&new_bin, &sha256_hex(&new_bin), &signer, "v1.2.3").await;
+
+        let err = refused_apply(
+            "version-current-invalid",
+            &server,
+            vec![signer.public_key.clone()],
+            "dev",
+            "v1.2.3",
+        )
+        .await;
+        assert!(err.contains("current worker version"), "err: {err}");
+
+        let err = refused_apply(
+            "version-requested-invalid",
+            &server,
+            vec![signer.public_key.clone()],
+            "v1.0.0",
+            "not-a-version",
+        )
+        .await;
+        assert!(err.contains("requested version"), "err: {err}");
+    }
+
+    #[tokio::test]
+    async fn test_local_downgrade_exception_must_match_and_is_cleared_after_success() {
+        let signer = TestSigner::new();
+        let new_bin = elf_bytes(b"NEW-BINARY-CONTENT");
+        let server = release_server(&new_bin, &sha256_hex(&new_bin), &signer, "v1.9.0").await;
+
+        let dir = temp_dir("update-downgrade-exception");
+        let path = write_current_binary(&dir).await;
+        let state_path = dir.join("worker.json");
+        save_state_with_downgrade(&state_path, Some("v1.9.1"));
+        let updater = test_updater(
+            vec![signer.public_key.clone()],
+            "v2.0.0",
+            Some(state_path.clone()),
+        );
+
+        let err = updater
+            .apply(spec_for(&server, &path, "v1.9.0"))
+            .await
+            .expect_err("a non-matching downgrade exception must not allow the update");
+        assert!(err.to_string().contains("downgrade"), "err: {err}");
+        assert_eq!(
+            crate::config::load(&state_path)
+                .expect("load state")
+                .allow_downgrade_to,
+            Some("v1.9.1".to_string()),
+            "the non-matching exception must stay untouched"
+        );
+        assert_eq!(
+            tokio::fs::read(&path).await.expect("read binary"),
+            b"OLD-BINARY"
+        );
+
+        save_state_with_downgrade(&state_path, Some("v1.9.0"));
+        updater
+            .apply(spec_for(&server, &path, "v1.9.0"))
+            .await
+            .expect("the exact local downgrade exception must allow the update");
+        assert_eq!(tokio::fs::read(&path).await.expect("read binary"), new_bin);
+        assert_eq!(
+            crate::config::load(&state_path)
+                .expect("load state")
+                .allow_downgrade_to,
+            None,
+            "the downgrade exception must be cleared after a successful update"
+        );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn test_apply_succeeds_when_clearing_downgrade_exception_fails() {
+        let signer = TestSigner::new();
+        let new_bin = elf_bytes(b"NEW-BINARY-CONTENT");
+        let server = release_server(&new_bin, &sha256_hex(&new_bin), &signer, "v1.9.0").await;
+
+        let dir = temp_dir("update-downgrade-clear-fails");
+        let path = write_current_binary(&dir).await;
+        let state_path = dir.join("worker.json");
+        save_state_with_downgrade(&state_path, Some("v1.9.0"));
+        std::fs::create_dir(dir.join("worker.json.lock")).expect("create lock directory");
+        let updater = test_updater(
+            vec![signer.public_key.clone()],
+            "v2.0.0",
+            Some(state_path.clone()),
+        );
+
+        updater
+            .apply(spec_for(&server, &path, "v1.9.0"))
+            .await
+            .expect("a failed downgrade-exception cleanup must not fail the update");
+        assert_eq!(
+            tokio::fs::read(&path).await.expect("read binary"),
+            new_bin,
+            "binary content should be swapped"
+        );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn test_local_downgrade_exception_still_requires_valid_signature() {
+        let signer = TestSigner::new();
+        let new_bin = elf_bytes(b"NEW-BINARY-CONTENT");
+        let mut routes = release_routes(&new_bin, &sha256_hex(&new_bin), &signer, "v1.9.0");
+        routes.remove("/checksums.txt.minisig");
+        let server = spawn_tls_server(routes).await;
+
+        let dir = temp_dir("update-downgrade-unsigned");
+        let path = write_current_binary(&dir).await;
+        let state_path = dir.join("worker.json");
+        save_state_with_downgrade(&state_path, Some("v1.9.0"));
+        let updater = test_updater(
+            vec![signer.public_key.clone()],
+            "v2.0.0",
+            Some(state_path.clone()),
+        );
+
+        let err = updater
+            .apply(spec_for(&server, &path, "v1.9.0"))
+            .await
+            .expect_err("an older binary must still be signed");
+        assert!(err.to_string().contains("release signature"), "err: {err}");
+        assert_eq!(
+            tokio::fs::read(&path).await.expect("read binary"),
+            b"OLD-BINARY"
+        );
+        assert_eq!(
+            crate::config::load(&state_path)
+                .expect("load state")
+                .allow_downgrade_to,
+            Some("v1.9.0".to_string()),
+            "a failed update must not clear the exception"
+        );
+        assert!(
+            !server.requested_paths().iter().any(|p| p == "/bin"),
+            "binary must not be downloaded when the signature is missing"
+        );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn test_embedded_release_keys_are_empty_or_valid() {
+        for (name, contents) in [
+            ("release-keys/current.pub", CURRENT_RELEASE_KEY),
+            ("release-keys/next.pub", NEXT_RELEASE_KEY),
+        ] {
+            let _ = parse_release_key_file(contents, name)
+                .unwrap_or_else(|e| panic!("invalid embedded release key in {name}: {e}"));
+        }
+        assert!(parse_release_key_file("# only a comment\n", "comment")
+            .expect("comment-only key file is empty")
+            .is_none());
+        assert!(
+            parse_release_key_file("not-a-key\n", "invalid").is_err(),
+            "a non-empty invalid key file must be rejected"
+        );
+    }
+
+    #[test]
+    fn test_minisig_url_appends_to_path_and_preserves_query() {
+        let allowed = vec!["github.com".to_string()];
+        assert_eq!(
+            minisig_url(
+                "https://github.com/releases/checksums.txt?token=abc&x=1",
+                &allowed
+            )
+            .expect("minisig url"),
+            "https://github.com/releases/checksums.txt.minisig?token=abc&x=1"
+        );
+        assert_eq!(
+            minisig_url("https://github.com/checksums.txt", &allowed).expect("minisig url"),
+            "https://github.com/checksums.txt.minisig"
+        );
+        assert!(matches!(
+            minisig_url("https://evil.example.com/checksums.txt", &allowed),
+            Err(Error::HostNotAllowed(_))
+        ));
+    }
+
+    #[test]
+    fn test_parse_worker_version_strips_one_v_and_ignores_build_metadata() {
+        assert_eq!(
+            parse_worker_version("v1.2.3").expect("version").to_string(),
+            "1.2.3"
+        );
+        assert!(parse_worker_version("vv1.2.3").is_err());
+        let first = parse_worker_version("v1.2.3+build.1").expect("version");
+        let second = parse_worker_version("1.2.3+build.2").expect("version");
+        assert_eq!(first.cmp_precedence(&second), Ordering::Equal);
     }
 
     #[test]

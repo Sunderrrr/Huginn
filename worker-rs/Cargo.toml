@@ -24,6 +24,8 @@ thiserror = "2"
 sha2 = "0.10"
 hex = "0.4"
 regex = "1"
+minisign-verify = "0.3.2"
+semver = "1.0.28"
 
 # Platform-specific dependencies: a Linux build pulls none of the Windows
 # crates, and a Windows build pulls no libc.
@@ -61,6 +63,7 @@ windows-sys = { version = "0.52", features = [
 wiremock = "0.6"
 tempfile = "3"
 rcgen = "0.13"
+minisign = "0.11"
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
 
 [profile.release]

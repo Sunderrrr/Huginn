@@ -11,6 +11,8 @@
 //!     set-browser-allow-private-network
 //!                     toggle browser private-network access in worker.json
 //!     set-hub-ca      set the hub CA certificate path in worker.json
+//!     set-allow-downgrade-to
+//!                     allow one exact older version update, or --clear
 //!
 //! Rust port of the Go worker; identical CLI, wire protocol, and state file
 //! on Linux and Windows.
@@ -32,7 +34,7 @@ use std::io::Write;
 use std::sync::Arc;
 use tokio::sync::watch;
 
-const USAGE: &str = "usage: huginn-worker <enroll|run|install-service|healthcheck|version|set-max-exec-mode|set-browser-allow-private-network|set-hub-ca> [--state-dir DIR]\n       huginn-worker enroll [--max-exec-mode whitelist|custom|unrestricted] [--state-dir DIR]\n       huginn-worker set-max-exec-mode <whitelist|custom|unrestricted> [--state-dir DIR]\n       huginn-worker set-browser-allow-private-network <true|false> [--state-dir DIR]\n       huginn-worker set-hub-ca <path> [--state-dir DIR]";
+const USAGE: &str = "usage: huginn-worker <enroll|run|install-service|healthcheck|version|set-max-exec-mode|set-browser-allow-private-network|set-hub-ca|set-allow-downgrade-to> [--state-dir DIR]\n       huginn-worker enroll [--max-exec-mode whitelist|custom|unrestricted] [--state-dir DIR]\n       huginn-worker set-max-exec-mode <whitelist|custom|unrestricted> [--state-dir DIR]\n       huginn-worker set-browser-allow-private-network <true|false> [--state-dir DIR]\n       huginn-worker set-hub-ca <path> [--state-dir DIR]\n       huginn-worker set-allow-downgrade-to <version> [--state-dir DIR]\n       huginn-worker set-allow-downgrade-to --clear [--state-dir DIR]";
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -56,6 +58,7 @@ fn main() {
             cmd_set_browser_allow_private_network(&state_dir, &rest)
         }
         "set-hub-ca" => cmd_set_hub_ca(&state_dir, &rest),
+        "set-allow-downgrade-to" => cmd_set_allow_downgrade_to(&state_dir, &rest),
         "healthcheck" => {
             println!("huginn-worker {} ok", config::VERSION);
             0
@@ -174,6 +177,12 @@ fn existing_browser_allow_private_network(state_dir: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn existing_allow_downgrade_to(state_dir: &str) -> Option<String> {
+    config::load(&config::state_path(state_dir))
+        .ok()
+        .and_then(|state| state.allow_downgrade_to)
+}
+
 fn resolve_enroll_max_exec_mode(args: &[String], state_dir: &str) -> Result<ExecMode, String> {
     match parse_enroll_max_exec_mode(args)? {
         Some(mode) => Ok(mode),
@@ -250,9 +259,10 @@ async fn cmd_enroll(state_dir: &str, args: &[String]) -> i32 {
         ca_cert_path: ca_cert_path.clone(),
         max_exec_mode: Some(max_exec_mode),
         browser_allow_private_network: existing_browser_allow_private_network(state_dir),
+        allow_downgrade_to: existing_allow_downgrade_to(state_dir),
         ..Default::default()
     };
-    if let Err(e) = config::save(&config::state_path(state_dir), &state) {
+    if let Err(e) = config::save_locked(&config::state_path(state_dir), &state) {
         eprintln!("error: {e}");
         return 1;
     }
@@ -320,6 +330,49 @@ fn cmd_set_hub_ca(state_dir: &str, args: &[String]) -> i32 {
             println!(
                 "ca_cert_path set to {ca_path}; restart the huginn-worker service to apply it"
             );
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
+}
+
+fn set_allow_downgrade_to(state_dir: &str, args: &[String]) -> Result<Option<String>, String> {
+    if args.len() != 1 {
+        return Err(
+            "usage: huginn-worker set-allow-downgrade-to <version|--clear> [--state-dir DIR]"
+                .to_string(),
+        );
+    }
+    let value = if args[0] == "--clear" {
+        None
+    } else {
+        crate::update::parse_worker_version(&args[0]).map_err(|e| e.to_string())?;
+        Some(args[0].clone())
+    };
+    let to_store = value.clone();
+    let path = config::state_path(state_dir);
+    match config::with_state_lock(&path, true, |state| {
+        state.allow_downgrade_to = to_store;
+        Ok(((), true))
+    }) {
+        Ok(_) => Ok(value),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn cmd_set_allow_downgrade_to(state_dir: &str, args: &[String]) -> i32 {
+    match set_allow_downgrade_to(state_dir, args) {
+        Ok(Some(version)) => {
+            println!(
+                "allow_downgrade_to set to {version}; cleared after a successful update to that version"
+            );
+            0
+        }
+        Ok(None) => {
+            println!("allow_downgrade_to cleared");
             0
         }
         Err(e) => {
@@ -527,6 +580,8 @@ async fn cmd_install_service(state_dir: &str, args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    static ENROLL_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[test]
     fn the_enrollment_message_follows_the_real_state() {
         // The hub decides the state; an auto-approving token comes back
@@ -613,6 +668,7 @@ mod tests {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
+        let _env = ENROLL_ENV_LOCK.lock().await;
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/api/worker/enroll"))
@@ -683,6 +739,73 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn enroll_waits_for_the_state_lock_before_writing_even_without_state_file() {
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _env = ENROLL_ENV_LOCK.lock().await;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/worker/enroll"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "worker_id": "w1",
+                "worker_secret": "s1",
+                "state": "active"
+            })))
+            .mount(&server)
+            .await;
+        std::env::set_var("HUB_URL", server.uri());
+        std::env::set_var("TOKEN", "tok");
+        std::env::set_var("HUGINN_ALLOW_INSECURE", "1");
+        std::env::remove_var("HUGINN_CA_CERT");
+        std::env::remove_var("HUB_CA_CERT");
+
+        let dir = config::testutil::temp_dir("enroll-lock");
+        let state_dir = dir.to_str().unwrap().to_string();
+        assert!(!config::state_path(&state_dir).exists());
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join("worker.json.lock"))
+            .expect("open lock file");
+        lock_file.lock().expect("hold the lock");
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let thread_dir = state_dir.clone();
+        let handle = tokio::task::spawn_blocking(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            let code = rt.block_on(cmd_enroll(&thread_dir, &[]));
+            let _ = tx.blocking_send(code);
+        });
+
+        let early = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await;
+        assert!(
+            early.is_err(),
+            "enroll must wait for the state lock, got {early:?}"
+        );
+        assert!(
+            !config::state_path(&state_dir).exists(),
+            "worker.json must not be written while the lock is held"
+        );
+
+        lock_file.unlock().expect("release the lock");
+        drop(lock_file);
+        let code = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("enroll must finish after the lock is released")
+            .expect("channel");
+        handle.await.expect("enroll task");
+        assert_eq!(code, 0);
+        assert!(config::state_path(&state_dir).exists());
+    }
+
     #[test]
     fn set_max_exec_mode_changes_only_that_field() {
         let dir = config::testutil::temp_dir("set-cap");
@@ -698,6 +821,7 @@ mod tests {
             max_exec_mode: Some(ExecMode::Whitelist),
             ca_cert_path: Some("/ca.pem".into()),
             browser_allow_private_network: false,
+            allow_downgrade_to: None,
         };
         config::save(&path, &state).unwrap();
         let before: serde_json::Value =
@@ -722,6 +846,61 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(cmd_set_max_exec_mode(state_dir, &["bogus".to_string()]), 1);
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn set_allow_downgrade_to_changes_only_that_field_and_clears() {
+        let dir = config::testutil::temp_dir("set-allow-downgrade");
+        let state_dir = dir.to_str().unwrap();
+        let path = config::state_path(state_dir);
+        let state = State {
+            hub_url: "https://hub.example.com".into(),
+            worker_id: "w1".into(),
+            worker_secret: "s1".into(),
+            allowed_release_domains: Some(vec!["extra.example.com".into()]),
+            binary_path: "/srv/huginn".into(),
+            allow_insecure_transport: true,
+            max_exec_mode: Some(ExecMode::Custom),
+            ca_cert_path: Some("/ca.pem".into()),
+            browser_allow_private_network: true,
+            allow_downgrade_to: None,
+        };
+        config::save(&path, &state).unwrap();
+        let before: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+
+        assert_eq!(
+            cmd_set_allow_downgrade_to(state_dir, &["v1.2.3".to_string()]),
+            0
+        );
+        let after: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let mut expected = before.clone();
+        expected["allow_downgrade_to"] = serde_json::json!("v1.2.3");
+        assert_eq!(after, expected);
+        assert_eq!(
+            config::load(&path).unwrap().allow_downgrade_to,
+            Some("v1.2.3".to_string())
+        );
+
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(
+            cmd_set_allow_downgrade_to(state_dir, &["not-a-version".to_string()]),
+            1
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        assert_eq!(
+            cmd_set_allow_downgrade_to(state_dir, &["--clear".to_string()]),
+            0
+        );
+        let cleared = config::load(&path).unwrap();
+        assert_eq!(cleared.allow_downgrade_to, None);
+        assert_eq!(cleared.max_exec_mode, Some(ExecMode::Custom));
+        assert_eq!(cleared.ca_cert_path, Some("/ca.pem".into()));
+        let cleared: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(cleared.get("allow_downgrade_to").is_none());
     }
 
     #[test]
@@ -867,6 +1046,7 @@ mod tests {
             max_exec_mode: Some(ExecMode::Custom),
             ca_cert_path: Some("/old-ca.pem".into()),
             browser_allow_private_network: true,
+            allow_downgrade_to: None,
         };
         config::save(&path, &state).unwrap();
         let before: serde_json::Value =

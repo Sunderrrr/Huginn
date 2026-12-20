@@ -1,0 +1,3 @@
+# No next worker release public key has been provisioned yet.
+# Put the next minisign public key here (untrusted comment + base64 key)
+# during a key rotation. Until then, only current.pub is used.
