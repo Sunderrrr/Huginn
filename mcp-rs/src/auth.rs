@@ -8,7 +8,9 @@
 //! direct peer.
 
 use crate::hub_client::HubClient;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,6 +19,15 @@ use tokio::sync::Mutex;
 const CACHE_TTL: Duration = Duration::from_secs(30);
 /// Cap so a flood of distinct bogus bearers can't grow the cache unbounded.
 const MAX_ENTRIES: usize = 1024;
+
+fn token_cache_key(token: &str) -> String {
+    let digest = Sha256::digest(token.as_bytes());
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
 
 pub struct TokenValidator {
     cache: Mutex<HashMap<(String, String), (bool, Instant)>>,
@@ -39,11 +50,14 @@ impl TokenValidator {
         if presented.is_empty() {
             return false;
         }
-        let key = (presented.to_string(), client_ip.unwrap_or("").to_string());
+        let key = (
+            token_cache_key(presented),
+            client_ip.unwrap_or("").to_string(),
+        );
         {
             let cache = self.cache.lock().await;
-            if let Some((ok, at)) = cache.get(&key) {
-                if at.elapsed() < CACHE_TTL {
+            if let Some((ok, expires_at)) = cache.get(&key) {
+                if Instant::now() < *expires_at {
                     return *ok;
                 }
             }
@@ -75,7 +89,7 @@ impl TokenValidator {
         if !cache.contains_key(&key) {
             order.push(key.clone());
         }
-        cache.insert(key, (ok, Instant::now() - (CACHE_TTL - ttl)));
+        cache.insert(key, (ok, Instant::now() + ttl));
         ok
     }
 }
@@ -446,6 +460,7 @@ mod tests {
             port: 0,
             trust_proxy: false,
             trusted_proxy_cidrs: vec![],
+            config_error: None,
         };
         let validator = TokenValidator::new(Arc::new(HubClient::new(&settings)));
 
@@ -470,5 +485,77 @@ mod tests {
         assert!(!validator.valid("tok-bad", Some("1.2.3.4")).await);
         // empty → deny without hub call
         assert!(!validator.valid("", None).await);
+    }
+
+    #[tokio::test]
+    async fn cache_entries_expire_in_the_future_and_hash_the_token() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/mcp/whoami"))
+            .and(header("X-MCP-On-Behalf-Of", "abc"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})))
+            .mount(&server)
+            .await;
+        let settings = crate::config::Settings {
+            hub_url: server.uri(),
+            service_token: "svc".into(),
+            user_token: String::new(),
+            transport: "stdio".into(),
+            host: "127.0.0.1".into(),
+            port: 0,
+            trust_proxy: false,
+            trusted_proxy_cidrs: vec![],
+            config_error: None,
+        };
+        let validator = TokenValidator::new(Arc::new(HubClient::new(&settings)));
+        assert!(validator.valid("abc", Some("1.2.3.4")).await);
+        let cache = validator.cache.lock().await;
+        let (key, (_, expiry)) = cache.iter().next().expect("cached entry");
+        assert!(
+            *expiry > Instant::now(),
+            "cache entry must store an expiry in the future"
+        );
+        let expected_hash: String = Sha256::digest(b"abc")
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(
+            key.0, expected_hash,
+            "cache key must be the SHA-256 of the token"
+        );
+        assert_ne!(key.0, "abc", "cache key must not be the raw token");
+    }
+
+    #[tokio::test]
+    async fn validator_does_not_follow_redirects() {
+        let hub = MockServer::start().await;
+        let target = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/mcp/whoami"))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("location", format!("{}/steal", target.uri())),
+            )
+            .mount(&hub)
+            .await;
+        let settings = crate::config::Settings {
+            hub_url: hub.uri(),
+            service_token: "svc".into(),
+            user_token: String::new(),
+            transport: "stdio".into(),
+            host: "127.0.0.1".into(),
+            port: 0,
+            trust_proxy: false,
+            trusted_proxy_cidrs: vec![],
+            config_error: None,
+        };
+        let validator = TokenValidator::new(Arc::new(HubClient::new(&settings)));
+        assert!(!validator.valid("tok-ok", Some("1.2.3.4")).await);
+        let reqs = target.received_requests().await.unwrap();
+        assert!(
+            reqs.is_empty(),
+            "redirect target must receive no request, got {}",
+            reqs.len()
+        );
     }
 }

@@ -22,6 +22,15 @@ const PLACEHOLDER_MARKERS: [&str; 6] = [
     "your-token",
 ];
 
+const ACCEPTED_TRANSPORTS: [&str; 2] = ["stdio", "streamable-http"];
+
+fn invalid_transport_message(transport: &str) -> String {
+    format!(
+        "invalid HUGINN_MCP_TRANSPORT value {transport:?}: accepted values are {}",
+        ACCEPTED_TRANSPORTS.join(", ")
+    )
+}
+
 pub struct Settings {
     pub hub_url: String,
     pub service_token: String,
@@ -45,25 +54,69 @@ pub struct Settings {
     /// exclusively through the proxy. Set this to the proxy's network (e.g.
     /// `172.16.0.0/12`) to make the header trust verifiable.
     pub trusted_proxy_cidrs: Vec<String>,
+    /// First environment parsing error found at load time (reported by `validate`).
+    pub config_error: Option<String>,
 }
 
 impl Settings {
     pub fn from_env() -> Self {
+        let mut config_error = None;
+        let transport = match std::env::var("HUGINN_MCP_TRANSPORT") {
+            Err(_) => "stdio".into(),
+            Ok(raw) => match raw.trim() {
+                "" => "stdio".into(),
+                trimmed => trimmed.to_string(),
+            },
+        };
+        if !ACCEPTED_TRANSPORTS.contains(&transport.as_str()) {
+            config_error = Some(invalid_transport_message(&transport));
+        }
+        let port = match std::env::var("HUGINN_MCP_PORT") {
+            Err(_) => 9000,
+            Ok(raw) if raw.trim().is_empty() => 9000,
+            Ok(raw) => match raw.trim().parse::<u16>() {
+                Ok(p) if p != 0 => p,
+                _ => {
+                    if config_error.is_none() {
+                        config_error = Some(format!(
+                            "invalid HUGINN_MCP_PORT value {raw:?}: accepted values are an integer between 1 and 65535"
+                        ));
+                    }
+                    9000
+                }
+            },
+        };
+        let trust_proxy = match std::env::var("HUGINN_MCP_TRUST_PROXY") {
+            Err(_) => false,
+            Ok(raw) if raw.trim().is_empty() => false,
+            Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" | "on" => true,
+                "false" | "0" | "no" | "off" => false,
+                _ => {
+                    if config_error.is_none() {
+                        config_error = Some(format!(
+                            "invalid HUGINN_MCP_TRUST_PROXY value {raw:?}: accepted values are true, 1, yes, on, false, 0, no, off"
+                        ));
+                    }
+                    false
+                }
+            },
+        };
         Self {
             hub_url: std::env::var("HUGINN_MCP_HUB_URL")
                 .unwrap_or_else(|_| "http://hub:8000".into()),
-            service_token: std::env::var("HUGINN_MCP_SERVICE_TOKEN").unwrap_or_default(),
-            user_token: std::env::var("HUGINN_MCP_USER_TOKEN").unwrap_or_default(),
-            transport: std::env::var("HUGINN_MCP_TRANSPORT").unwrap_or_else(|_| "stdio".into()),
+            service_token: std::env::var("HUGINN_MCP_SERVICE_TOKEN")
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+            user_token: std::env::var("HUGINN_MCP_USER_TOKEN")
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+            transport,
             host: std::env::var("HUGINN_MCP_HOST").unwrap_or_else(|_| "127.0.0.1".into()),
-            port: std::env::var("HUGINN_MCP_PORT")
-                .ok()
-                .and_then(|p| p.parse().ok())
-                .unwrap_or(9000),
-            trust_proxy: matches!(
-                std::env::var("HUGINN_MCP_TRUST_PROXY").as_deref(),
-                Ok("true") | Ok("1") | Ok("yes") | Ok("on")
-            ),
+            port,
+            trust_proxy,
             trusted_proxy_cidrs: std::env::var("HUGINN_MCP_TRUSTED_PROXY_CIDRS")
                 .unwrap_or_default()
                 .split(',')
@@ -71,6 +124,7 @@ impl Settings {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .collect(),
+            config_error,
         }
     }
 
@@ -82,7 +136,13 @@ impl Settings {
     /// An unset service token would be sent as an empty header, so failing
     /// loudly at startup is the only safe behaviour.
     pub fn validate(&self) -> Result<(), String> {
-        let token = self.service_token.trim();
+        if let Some(err) = &self.config_error {
+            return Err(err.clone());
+        }
+        if !ACCEPTED_TRANSPORTS.contains(&self.transport.as_str()) {
+            return Err(invalid_transport_message(&self.transport));
+        }
+        let token = self.service_token.as_str();
         if token.is_empty() {
             return Err(
                 "HUGINN_MCP_SERVICE_TOKEN is not set — the MCP authenticates to the hub with it \
@@ -116,7 +176,7 @@ impl Settings {
 
     /// Non-fatal warnings about a technically valid but suspicious token.
     pub fn warnings(&self) -> Vec<String> {
-        let token = self.service_token.trim().to_ascii_lowercase();
+        let token = self.service_token.to_ascii_lowercase();
         if PLACEHOLDER_MARKERS.iter().any(|m| token.contains(m)) {
             return vec![
                 "HUGINN_MCP_SERVICE_TOKEN looks like a placeholder — replace it with a generated \
@@ -190,6 +250,7 @@ mod tests {
             port: 9000,
             trust_proxy: true,
             trusted_proxy_cidrs: vec![],
+            config_error: None,
         }
     }
 
@@ -294,5 +355,86 @@ mod tests {
         assert!(settings_with_cidrs(&["10.88.0.0/16", "127.0.0.1"])
             .validate()
             .is_ok());
+    }
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn clear_mcp_env() {
+        for key in [
+            "HUGINN_MCP_HUB_URL",
+            "HUGINN_MCP_SERVICE_TOKEN",
+            "HUGINN_MCP_USER_TOKEN",
+            "HUGINN_MCP_TRANSPORT",
+            "HUGINN_MCP_HOST",
+            "HUGINN_MCP_PORT",
+            "HUGINN_MCP_TRUST_PROXY",
+            "HUGINN_MCP_TRUSTED_PROXY_CIDRS",
+        ] {
+            std::env::remove_var(key);
+        }
+    }
+
+    #[test]
+    fn from_env_rejects_invalid_values_with_accepted_choices() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_mcp_env();
+        std::env::set_var("HUGINN_MCP_SERVICE_TOKEN", "a".repeat(32));
+        std::env::set_var("HUGINN_MCP_USER_TOKEN", "user-token");
+
+        std::env::set_var("HUGINN_MCP_TRANSPORT", "http");
+        let err = Settings::from_env().validate().unwrap_err();
+        assert!(err.contains("HUGINN_MCP_TRANSPORT"), "{err}");
+        assert!(err.contains("stdio"), "{err}");
+        assert!(err.contains("streamable-http"), "{err}");
+
+        std::env::set_var("HUGINN_MCP_TRANSPORT", "streamable-http");
+        std::env::set_var("HUGINN_MCP_PORT", "not-a-port");
+        let err = Settings::from_env().validate().unwrap_err();
+        assert!(err.contains("HUGINN_MCP_PORT"), "{err}");
+        assert!(err.contains("65535"), "{err}");
+
+        std::env::set_var("HUGINN_MCP_PORT", "9000");
+        std::env::set_var("HUGINN_MCP_TRUST_PROXY", "maybe");
+        let err = Settings::from_env().validate().unwrap_err();
+        assert!(err.contains("HUGINN_MCP_TRUST_PROXY"), "{err}");
+        assert!(err.contains("true"), "{err}");
+        assert!(err.contains("false"), "{err}");
+
+        clear_mcp_env();
+    }
+
+    #[test]
+    fn from_env_treats_empty_values_as_defaults_and_trims_transport() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_mcp_env();
+        std::env::set_var("HUGINN_MCP_SERVICE_TOKEN", "a".repeat(32));
+        std::env::set_var("HUGINN_MCP_USER_TOKEN", "user-token");
+        std::env::set_var("HUGINN_MCP_TRANSPORT", "   ");
+        std::env::set_var("HUGINN_MCP_PORT", "");
+        std::env::set_var("HUGINN_MCP_TRUST_PROXY", "  ");
+
+        let s = Settings::from_env();
+        assert_eq!(s.transport, "stdio");
+        assert_eq!(s.port, 9000);
+        assert!(!s.trust_proxy);
+        assert!(s.validate().is_ok(), "{:?}", s.validate());
+
+        std::env::set_var("HUGINN_MCP_TRANSPORT", " streamable-http\n");
+        let s = Settings::from_env();
+        assert_eq!(s.transport, "streamable-http");
+        assert!(s.validate().is_ok(), "{:?}", s.validate());
+        clear_mcp_env();
+    }
+
+    #[test]
+    fn from_env_trims_tokens_once_at_load() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_mcp_env();
+        std::env::set_var("HUGINN_MCP_SERVICE_TOKEN", format!("{}\n", "b".repeat(32)));
+        std::env::set_var("HUGINN_MCP_USER_TOKEN", "user-token\r\n");
+        let s = Settings::from_env();
+        assert_eq!(s.service_token, "b".repeat(32));
+        assert_eq!(s.user_token, "user-token");
+        clear_mcp_env();
     }
 }

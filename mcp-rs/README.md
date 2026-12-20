@@ -70,9 +70,11 @@ server does not retry on its own.
 
 Config env vars: `HUGINN_MCP_HUB_URL`, `HUGINN_MCP_SERVICE_TOKEN`,
 `HUGINN_MCP_USER_TOKEN` (stdio only), `HUGINN_MCP_TRANSPORT`, `HUGINN_MCP_HOST`,
-`HUGINN_MCP_PORT`. The HTTP endpoint is gated by per-user tokens validated
-against the hub — there is no shared client token. Tokens are never logged or
-rendered by `Debug`.
+`HUGINN_MCP_PORT`. Invalid transport, port or proxy-trust settings stop startup
+and list the accepted values. Service and user tokens are trimmed when loaded,
+so a trailing newline in an env file does not break hub calls. The HTTP endpoint
+is gated by per-user tokens validated against the hub — there is no shared
+client token. Tokens are never logged or rendered by `Debug`.
 
 ## Entry points
 

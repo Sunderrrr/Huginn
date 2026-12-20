@@ -93,6 +93,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `RUSTSEC-2023-0071`. The hub was not exposed, because it never decrypts with
   RSA. Keys from 1024 to 8192 bits are accepted, so existing 2048-bit passkeys
   keep working.
+- **The MCP server refuses a wrong setting at startup.** An invalid
+  `HUGINN_MCP_TRANSPORT`, `HUGINN_MCP_PORT` or `HUGINN_MCP_TRUST_PROXY` used to
+  fall back silently to the default. It now stops with the accepted values. An
+  empty value still means the default, and spaces around tokens are removed.
+- **The MCP server sends its tokens only to the hub.** It no longer follows a
+  redirect. VM and task IDs are encoded as one path segment, and an ID such as
+  `..` is refused. Its token cache keeps only hashes.
 - **The hub no longer re-queues an automatic worker update that the worker
   refuses or that keeps failing.** It skips automatic update tasks when the
   target version is older than the worker's reported version (semver order,

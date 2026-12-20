@@ -250,6 +250,7 @@ mod e2e_tests {
             port: 0,
             trust_proxy: false,
             trusted_proxy_cidrs: vec![],
+            config_error: None,
         };
         let hub = Arc::new(HubClient::new(&settings));
         Arc::new(AppState {
