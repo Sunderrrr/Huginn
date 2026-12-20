@@ -75,6 +75,23 @@ The script prints the publication command and does not publish by itself:
 gh release edit vX.Y.Z --repo OWNER/REPO --draft=false
 ```
 
+## Verifying build provenance
+
+The `build-worker-rs` job creates a GitHub build provenance attestation for
+each worker binary and for `checksums.txt`. Verify a downloaded artifact with:
+
+```bash
+gh attestation verify huginn-worker-linux-amd64 --repo OWNER/REPO
+gh attestation verify checksums.txt --repo OWNER/REPO
+```
+
+The attestation records the workflow run that built the artifact and the commit
+it came from. It does not prove that the artifact is safe or that a maintainer
+approved the release. The minisign signature over `checksums.txt` is still the
+approval, and the attestation does not cover the self-hosted artifacts in
+`deploy/artifacts/`. A compromised workflow run or repository identity can
+still produce a valid attestation.
+
 ## Signing the self-hosted hub artifacts
 
 The hub serves self-hosted artifacts at `/dist`, from `deploy/artifacts/`. The

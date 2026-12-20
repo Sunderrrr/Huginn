@@ -7,6 +7,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Security
+- **You can check where a published worker binary comes from.** The release
+  workflow adds a GitHub build attestation to each worker binary and to
+  `checksums.txt`. `gh attestation verify` shows the workflow run and the commit
+  that built it. It does not replace the minisign signature, which remains the
+  maintainer's approval.
+- **The hub builds `sqlx` with only the features it uses**, so `bigdecimal`
+  and the other unused default features are no longer compiled.
 - **Caddy no longer asks Let's Encrypt for a certificate it does not need.**
   With the certificate files of `deploy/certs/`, it still sent requests for
   `HUGINN_DOMAIN`, failed and retried for 30 days. To use Let's Encrypt, remove
