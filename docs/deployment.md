@@ -209,4 +209,8 @@ To roll a release out to the fleet:
 3. set `HUGINN_TARGET_WORKER_VERSION` to that tag. The hub's `settings` row is
    the source of truth — the env var only seeds it;
 4. the workers pick the new version up at their next heartbeat and update
-   themselves, rolling back if the health check fails.
+   themselves, rolling back if the health check fails. The hub skips automatic
+   updates when the target version is older than the worker's reported version
+   (a deliberate rollback uses the manual update action) and waits six hours
+   after a failed or timed-out automatic update toward the same version before
+   trying again. A new target is attempted immediately.

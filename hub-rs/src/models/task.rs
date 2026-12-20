@@ -1135,6 +1135,33 @@ pub async fn wait_for_terminal(
     }
 }
 
+/// After an automatic update fails or times out toward a given target version,
+/// wait this long before queueing another automatic task for the same version.
+pub const AUTO_UPDATE_RETRY_BACKOFF_SECONDS: i64 = 6 * 60 * 60;
+
+/// True if an automatic update for this VM toward the same target version
+/// failed or timed out within the backoff window.
+pub async fn has_recent_failed_auto_update(
+    pool: &PgPool,
+    vm_id: Uuid,
+    target_version: &str,
+) -> Result<bool, DbError> {
+    let (found,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM tasks \
+         WHERE vm_id = $1 AND type = 'update'::task_type \
+           AND created_by = 'auto-update' \
+           AND status IN ('failed'::task_status, 'timeout'::task_status) \
+           AND payload->>'target_version' = $2 \
+           AND COALESCE(finished_at, updated_at) > now() - make_interval(secs => $3))",
+    )
+    .bind(vm_id)
+    .bind(target_version)
+    .bind(AUTO_UPDATE_RETRY_BACKOFF_SECONDS as f64)
+    .fetch_one(pool)
+    .await?;
+    Ok(found)
+}
+
 /// True if an update task for this VM is still pending/dispatched/running.
 pub async fn has_inflight_update(pool: &PgPool, vm_id: Uuid) -> Result<bool, DbError> {
     let (found,): (bool,) = sqlx::query_as(
