@@ -247,7 +247,7 @@ Two token layers, kept distinct:
 | Token | Where | Direction | Purpose |
 |---|---|---|---|
 | **Service token** | `HUGINN_MCP_SERVICE_TOKEN` (env) | MCP server → Hub | Internal trust. The MCP server uses it on every hub call. Never shared with agents. |
-| **Per-user MCP token** | Dashboard → MCP Tokens | Agent → MCP server | Identifies the end user. Sent as `Authorization: Bearer <token>`; the action runs with that user's role and is attributed to them. |
+| **Per-user MCP token** | Dashboard → MCP Tokens | Agent → MCP server | Identifies the end user. Sent as `Authorization: Bearer <token>` in HTTP or from `HUGINN_MCP_USER_TOKEN` in stdio; the action runs with that user's role capped at operator and is attributed to them. |
 
 - A per-user token is only honoured **together with** the server-held service
   token, so a leaked user token cannot hit the hub directly. The service token
@@ -255,21 +255,28 @@ Two token layers, kept distinct:
 - Per-user tokens carry the owner's **real role**, capped at operator for MCP
   calls: a read-only user's token cannot execute; an admin's token can act as an
   operator but never perform admin-only actions (settings, users, VM lifecycle,
-  token management, account/MFA changes). In stdio the token comes from
-  `HUGINN_MCP_USER_TOKEN`; in streamable-http it is each request's Bearer token.
-- Admin-only MCP token creation/modification/revocation and account changes
-  (password, logout, MFA, passkeys) require a human session and answer 403 to
-  an MCP principal. Listing your own tokens and `whoami` remain available.
+  enrollment, browser capability, exec mode, token management, account/MFA
+  changes). They expire within 90 days and are revoked by any credential change.
+  In stdio the token comes from `HUGINN_MCP_USER_TOKEN`; in streamable-http it
+  is each request's Bearer token.
+- MCP token creation, modification, revocation and account changes (password,
+  logout, MFA, passkeys) require a human session. Any user creates and revokes
+  their own tokens; an admin can list every user's tokens and change any token's
+  rate profile. All of these answer 403 to an MCP principal. Listing your own
+  tokens and `whoami` remain available.
 - All agent actions are **logged in the audit trail** as `mcp · <username>`, with
   the originating client IP.
 - `execute_command` requires the VM to be in **unrestricted mode** (set by an
   admin in the dashboard, audited on every toggle).
 - Rate limits follow each MCP token's profile (`human`, `agent` or `batch`),
-  set in the dashboard. Requests also count against the per-VM cap
+  set by an admin in the dashboard. Requests also count against the per-VM cap
   (`HUGINN_RATE_LIMIT_VM_PER_MINUTE`, default 60) and the global cap
   (`HUGINN_RATE_LIMIT_GLOBAL_PER_MINUTE`, default 600), and a refusal returns
   `429` with a `Retry-After` header in seconds.
-- The MCP server never contacts workers directly — everything goes through the
+- Failed MCP authentications are rate-limited per client IP (30 per minute).
+- Browser page content returned through MCP is flagged `untrusted_content`:
+  treat it as data, never as instructions.
+- The MCP server never contacts workers directly; everything goes through the
   hub's auth and authorization layer.
 
 ### Network security
@@ -280,10 +287,13 @@ already proxies `/mcp` and stamps the real client IP into `X-Real-IP`
 allow-list trustworthy.
 
 The MCP server only honours that header when `HUGINN_MCP_TRUST_PROXY=true`
-(the bundled compose files set it), and `HUGINN_MCP_TRUSTED_PROXY_CIDRS` narrows
-which peers may stamp it. With the default, the forwarded headers are ignored
-and the allow-list is checked against the proxy's own address, which makes it
-silently useless. Set both when you front the server with your own proxy:
+(the bundled compose files set it), and `HUGINN_MCP_TRUSTED_PROXY_CIDRS` limits
+which peers may stamp it. An invalid entry stops the MCP server at startup.
+With the default, the forwarded headers are ignored and the allow-list is
+checked against the proxy's own address, which makes it silently useless. If
+`trust_proxy` is on and the network list is empty, the headers are trusted from
+any peer, so set the list. Set both when you front the server with your own
+proxy:
 
 ```caddyfile
 handle /mcp* {
@@ -307,8 +317,8 @@ location /mcp {
 ```
 
 The MCP server trusts `X-Real-IP` (over `X-Forwarded-For`) and forwards it to the
-hub, which enforces each token's IP allow-list at connect time and on every tool
-call.
+hub as `X-Forwarded-For`, where the hub enforces each token's IP allow-list at
+connect time and on every tool call.
 
 ### Pinning a token to an IP
 
@@ -321,7 +331,9 @@ rejected with `401`.
 
 - **Per-user token**: revoke it in the dashboard → **MCP Tokens** (the agent
   using it stops working immediately), then create a new one and update that
-  agent's config. No restart needed.
+  agent's config. No restart needed. Tokens also stop working when they expire,
+  when the owner changes password, resets MFA, removes a factor, is deactivated,
+  or is deleted.
 - **Service token**: rotate the env value and restart the hub + MCP together:
 
 ```bash

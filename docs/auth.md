@@ -20,6 +20,11 @@ Second factors (for **local** accounts) layer on top:
 > OIDC/LDAP users get their MFA from the identity provider. Huginn's TOTP/passkey
 > 2FA applies to local password accounts.
 
+A local account that has a passkey is always challenged for it, or for TOTP if
+it has both, after a correct password. The password alone never yields an access
+token for such an account. A passkey counts toward `HUGINN_REQUIRE_ADMIN_MFA`
+only because it is required at login.
+
 ## The login flow
 
 ```
@@ -79,6 +84,10 @@ available — you can never be locked out by this flag. The SPA reads
 `GET /api/auth/config` (`password_login_enabled`, `webauthn_enabled`,
 `oidc_enabled`) to decide which controls to render.
 
+OIDC is configured from **Settings → SSO / OIDC** in the dashboard. The
+`HUGINN_OIDC_*` variables only seed the settings on the very first boot. After
+that they are ignored, so they never re-enable OIDC once it is disabled.
+
 ## WebAuthn / passkey constraints
 
 - `HUGINN_WEBAUTHN_RP_ID` **must be a registrable domain, not a bare IP** — the
@@ -97,10 +106,15 @@ Access tokens are JWTs (HS256) with a 60-minute lifetime. Because they are
 stateless, the hub re-reads the account on **every** request and compares:
 
 - `is_active` — a deactivated account is locked out immediately;
-- the **session epoch** — a per-user counter carried in the token
-  (`users.session_epoch`). A logout, a password change or an MFA reset bumps
-  it, which invalidates every token issued before that moment (immediately,
-  no denylist to store or purge).
+- the **session epoch** (`users.session_epoch`), carried by every user-bound
+  token: access, `mfa` challenge, `mfa_setup`, and the passkey enrollment routes.
+  A logout, a password change, an MFA reset or the removal of a factor bumps it
+  and invalidates every such token issued before that moment, immediately, with
+  no denylist.
+
+**Sign out** in the dashboard calls `POST /api/auth/logout` before clearing the
+local session, so it revokes server-side. Per-user MCP tokens follow a separate
+counter, described in [mcp.md](mcp.md#authentication-model).
 
 The trade-off is explicit: signing out of one device ends that account's
 sessions everywhere.
@@ -111,7 +125,9 @@ sessions everywhere.
   `HUGINN_MFA_ENCRYPTION_KEY` (distinct from the JWT and HMAC keys). Backup codes
   are stored only as keyed HMACs and are single-use.
 - TOTP verification is replay-guarded (a code can't be reused within its window),
-  rate-limited per IP and per user, and constant-time compared.
+  rate-limited per IP and per user, and constant-time compared. A TOTP code is
+  accepted once, everywhere: login, enrollment, disable and backup-code
+  regeneration share the same replay guard.
 - Every MFA event (enrol, verify success/failure, disable, passkey add/remove,
   passwordless login, admin reset) is written to the hash-chained audit log.
 

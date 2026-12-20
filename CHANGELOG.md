@@ -526,6 +526,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   supply-chain and CI gates, and the release rollout. A new `ci-docs` workflow
   runs the SlopMonster checker over the shipped copy on every pull request, so
   a draft that reads like machine output fails the build instead of shipping.
+- **The documentation now matches the documented code for the remaining
+  controls.** It describes the local worker ceiling in `worker.json` and the
+  first mode adopted by older workers, task cancellation at claim and the
+  sweeper behaviour, per-user MCP tokens capped at operator with expiry, rate
+  profiles and trusted-proxy limits, the browser engine systemd sandbox and
+  network policy, signed worker updates with empty shipped key files, the
+  versioned audit chain and exported anchors, admin-approved Obscura releases,
+  and installers that pin the script and CA fingerprints without changing the
+  system trust store.
 
 ## [1.10.1] — 2026-10.25
 

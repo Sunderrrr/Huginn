@@ -14,8 +14,8 @@ headless browser (Apache-2.0) that speaks CDP (Chrome DevTools Protocol).
 | Take a screenshot (viewport or full page, shown inline) | ✅ | `browser_screenshot` (JPEG) · `browser_start` (JPEG/PNG) |
 | Export the page as a PDF (download link) | ✅ | `browser_pdf` |
 | Evaluate JavaScript and get the result | ✅ | `browser_eval` |
-| Enable the capability on a VM (admin) | ✅ | `browser_enable` |
-| Install the engine on a VM (admin) | ✅ | `browser_install` |
+| Enable the capability on a VM (admin) | ✅ | not an MCP tool |
+| Install the engine on a VM (admin) | ✅ | not an MCP tool |
 
 Linux only — Windows VMs answer "not supported".
 
@@ -34,7 +34,7 @@ the worker host).
    `POST /api/vms/{id}/browser-install` (admin only, audited as
    `browser_install_task`). The worker downloads the **hub-pinned** release
    (fleet settings: `browser_engine_version` plus per-arch
-   `browser_engine_sha256_*`, default Obscura v0.2.4) from GitHub through the
+   `browser_engine_sha256_*`) from GitHub through the
    allowlist-validated client, verifies the SHA-256, and extracts it strictly
    into `/opt/huginn/obscura/<version>/` with the Apache-2.0 license and a
    third-party notice. The worker then smoke-tests `obscura --version` before
@@ -46,7 +46,9 @@ A release check never changes the pin. `POST /api/browser-engine/check` (human
 admin only) and the daily check (`browser_engine_auto_update`, off by default,
 at `browser_engine_check_time` UTC) fetch the latest release, compute the
 SHA-256 of both arch archives and record a **proposal**: version, both digests
-and date. If the release matches the pin exactly, no proposal is recorded.
+and date. Enrollment never changes the pin. If no
+version is set at first boot, the hub proposes the latest upstream release for
+approval. If the release matches the pin exactly, no proposal is recorded.
 If the version matches the pin but a digest differs, the proposal is marked
 `digest_changed` and the hub logs a warning.
 
@@ -76,10 +78,10 @@ engine settings show the current pin, the proposal with both digests, the
 - **Trust on first download**: the digest proves the archive matches what the
   upstream project published on GitHub, not that the upstream build is
   faithful or safe: the hub does not rebuild Obscura from source or audit its
-  binary. Approving a proposal (including the default pin seeded by migration
-  0005) is trust in the upstream project (`h4ckf0r0day/obscura`) and its
-  GitHub release account. A digest change for an already pinned version is
-  flagged so an admin can stop and review instead of silently trusting it.
+  binary. Approving a proposal (or relying on the migration-0005 default on an
+  existing settings row) is trust in the upstream project (`h4ckf0r0day/obscura`)
+  and its GitHub release account. A digest change for an already pinned version
+  is flagged so an admin can stop and review instead of silently trusting it.
 
 **How do I know whether a node has the engine?** The engine lives on the
 worker's filesystem, so the worker reports it: every heartbeat carries the
@@ -134,15 +136,17 @@ existing long-poll task model. Each task gets its own loopback address drawn
 from `127.64.0.0/10` (never `127.0.0.x`) and its own ephemeral port. The engine
 is started with `--host <address> --port <port> --workers 1
 --max-connections 4`, and the worker also binds its CDP source to that address
-(the unit's network filter only accepts that matching source/destination
-pair). The CDP token is random (`/dev/urandom`, 64 hex chars), never in argv
+(the unit's network filter allows the task's address and the DNS resolvers, not
+other loopback addresses). The CDP token is random (`/dev/urandom`, 64 hex chars), never in argv
 or `--setenv`, and lives in a root-only 0600 file in a 0700 `/run` directory
 passed via `EnvironmentFile=`, deleted as soon as the unit is launched and on
 every error path.
 
 The engine requires systemd (`/run/systemd/system`), `systemd-run` and cgroup
 v2. Without them a browser task fails with a clear error and there is no
-direct-spawn fallback. The transient unit sets `DynamicUser=yes`, empty
+direct-spawn fallback. The network filter uses BPF; a missing or inactive
+filter also fails the task (the worker checks it after launch). The transient
+unit sets `DynamicUser=yes`, empty
 capability bounds (`CapabilityBoundingSet=` / `AmbientCapabilities=`),
 `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`,
 `PrivateTmp=yes`, `PrivateDevices=yes`, kernel/control-group/hostname/clock
@@ -235,8 +239,9 @@ The hub's validator is the canonical gate: a step it rejects comes back as a
   private `/tmp` and `/var/tmp`, and `KillMode=control-group`. A page that
   exploits the engine is an unprivileged dynamic user with `CapEff` 0, not
   root. The worker config/state is inaccessible and only the engine's version
-  directory is bind-mounted read-only. A missing systemd, `systemd-run` or
-  cgroup v2 fails the task instead of falling back to a direct launch.
+  directory is bind-mounted read-only. A missing systemd, `systemd-run`,
+  cgroup v2 or active BPF network filter fails the task instead of falling back
+  to a direct launch.
 - **SSRF**: the install download rides the updater's allowlist-validated client,
   and the task unit's `IPAddressAllow`/`IPAddressDeny` keep private,
   link-local, loopback outside the task address and cloud-metadata ranges

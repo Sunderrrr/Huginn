@@ -65,18 +65,35 @@ For a public domain, replace the `tls` line in the Caddyfile with
 `tls <your-email>` and point `HUGINN_DOMAIN` at it: Caddy then gets trusted
 Let's Encrypt certificates.
 
+### Reverse proxy
+
+**Proxy chain.** Every hop in front of Caddy must be listed in
+`HUGINN_EDGE_TRUSTED_PROXIES` (space-separated exact addresses or CIDRs); with
+`trusted_proxies_strict`, Caddy then uses the rightmost untrusted address. List
+each proxy's exact address, not the whole private or overlay range. Otherwise
+every client reaches the hub with the proxy's IP, which makes the login limiter
+global and the MCP IP pins useless. `/metrics` is served only to TCP peers in
+`HUGINN_METRICS_ALLOWED_CIDRS` (loopback by default), whatever the `Host`
+header.
+
 ### Notes
 
-- `HUGINN_ENV=prod` makes the hub refuse to boot with placeholder/weak secrets —
-  generate `HUGINN_JWT_SECRET`, `HUGINN_SECRET_HASH_KEY`,
-  `HUGINN_MCP_SERVICE_TOKEN`, and `HUGINN_MFA_ENCRYPTION_KEY` with
-  `openssl rand -hex 32`.
+- `HUGINN_ENV=prod` makes the hub refuse to boot with placeholder/weak secrets,
+  including a placeholder or weak `HUGINN_BOOTSTRAP_ADMIN_PASSWORD` (set it to
+  at least 12 characters). Generate `HUGINN_JWT_SECRET`,
+  `HUGINN_SECRET_HASH_KEY`, `HUGINN_MCP_SERVICE_TOKEN`, and
+  `HUGINN_MFA_ENCRYPTION_KEY` with `openssl rand -hex 32`.
 - The hub sees `X-Forwarded-Proto: https` from Caddy, satisfying
   `HUGINN_REQUIRE_TLS`.
+- `HUGINN_MCP_TRUSTED_PROXY_CIDRS` must list the proxy that connects to the
+  MCP server. An invalid entry stops the MCP server at boot.
 - Workers enroll against `https://example.com`, and the dashboard is at the same URL.
 - **MFA / passkeys**: set `HUGINN_WEBAUTHN_RP_ID` / `HUGINN_WEBAUTHN_ORIGIN`
-  (they default to `HUGINN_DOMAIN`). Passkeys require a real domain — they do not
+  (they default to `HUGINN_DOMAIN`). Passkeys require a real domain. They do not
   work over a bare IP. TOTP works regardless. See [auth.md](auth.md).
+- **Notifications**: Discord notifications escape VM-controlled fields as
+  markdown and send with mentions disabled. A task notification fires once per
+  real task transition, even if a worker replays its result.
 
 Upgrades: re-run the same `docker compose … up -d --build` (the hub re-applies
 migrations on start).
@@ -96,7 +113,9 @@ In the dashboard's **Backups** page (or `PUT /api/settings`), paste the `age1…
 public key into **Age public key** and save. Nightly and manual backups are then
 stored as `huginn-db-<timestamp>.sql.gz.age`. Until a key is configured,
 backups are refused; the **Allow unencrypted backups** checkbox is an explicit,
-off-by-default opt-in for storing plain `.sql.gz` dumps.
+off-by-default opt-in for storing plain `.sql.gz` dumps. Without a configured
+key and without that opt-in, the backup job fails instead of uploading a
+plaintext dump.
 
 Restore on a trusted machine that holds the private key (`key.txt` is the
 `age-keygen` output):
@@ -192,23 +211,36 @@ Notes:
 
 ## Worker releases
 
-Tagging `vX.Y.Z` triggers `.github/workflows/release.yml`, which cross-compiles
-the Rust worker (`worker-rs/`) into static musl binaries for `linux/amd64` and
-`linux/arm64` (via cargo-zigbuild), injects the version, generates
-`checksums.txt`, and attaches everything to the GitHub Release. The same pipeline
-builds and smoke-tests the `hub-rs/` and `mcp-rs/` container images. The
-installer and the self-updater consume these release assets. Locally,
-`deploy/build-artifacts.sh` produces the same artifacts for the self-hosted
-`/dist` route.
+Tagging `vX.Y.Z` triggers `.github/workflows/release.yml`, which validates the
+embedded public key files (it stops before building when `current.pub` has no
+key), cross-compiles the Rust worker (`worker-rs/`) into
+static musl binaries for `linux/amd64` and `linux/arm64` (via cargo-zigbuild)
+and a `windows/amd64` executable, injects the version, generates
+`checksums.txt`, and creates the GitHub release as a **draft**. The same pipeline
+builds and smoke-tests the `hub-rs/` and `mcp-rs/` container images. CI never
+signs and holds no signing secret.
+
+Releases are signed locally on the maintainer workstation once the draft exists:
+`scripts/sign-release.sh vX.Y.Z` signs the draft's `checksums.txt` and uploads
+`checksums.txt.minisig`. Then publish the release with
+`gh release edit vX.Y.Z --draft=false`. Do not sign with a bare `minisign`
+command: workers also check the version in the signed comment, which the script
+writes. The shipped
+`worker-rs/release-keys/current.pub` and `next.pub` are empty, so a worker built
+from this tree refuses updates until a production public key is provisioned.
+Locally, `deploy/build-artifacts.sh` produces the same artifacts for the
+self-hosted `/dist` route; its `checksums.txt` must be signed there too. Key
+rotation is described in [releases.md](releases.md).
 
 To roll a release out to the fleet:
 
-1. tag and push `vX.Y.Z`. The workflow publishes the artifacts and the images;
-2. copy the released binaries into `deploy/artifacts/`, so the self-hosted
-   `/dist` serves the same bytes as the release;
-3. set `HUGINN_TARGET_WORKER_VERSION` to that tag. The hub's `settings` row is
-   the source of truth — the env var only seeds it;
-4. the workers pick the new version up at their next heartbeat and update
+1. tag and push `vX.Y.Z`. The workflow publishes the draft release and the images;
+2. sign the draft checksums as above, then publish the release;
+3. copy the released binaries into `deploy/artifacts/`, so the self-hosted
+   `/dist` serves the same bytes as the release, and sign that manifest too;
+4. set `HUGINN_TARGET_WORKER_VERSION` to that tag. The hub's `settings` row is
+   the source of truth and the env var only seeds it;
+5. the workers pick the new version up at their next heartbeat and update
    themselves, rolling back if the health check fails. The hub skips automatic
    updates when the target version is older than the worker's reported version
    (a deliberate rollback uses the manual update action) and waits six hours

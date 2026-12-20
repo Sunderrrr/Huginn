@@ -9,8 +9,8 @@ drive the fleet through the same API and audit log as a human operator.
 The running stack is four pieces: a hub that owns the database and the API, one
 worker per VM that pulls work over outbound HTTPS, a web dashboard, and the MCP
 server.
-Every action is recorded in a tamper-evident audit log, and every user-facing
-endpoint enforces one of three roles (admin, operator, readonly).
+Every action is recorded in a hash-chained audit log, and every user-facing endpoint enforces one of three roles (admin,
+operator, readonly).
 
 ## Quick start
 
@@ -30,7 +30,8 @@ docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --build
 
 Open `https://<HUGINN_DOMAIN>/` and sign in with the bootstrap admin from your
 env file. The first login requires enrolling a second factor (TOTP). The hub
-refuses to start in production with placeholder secrets.
+refuses to start in production with placeholder secrets (including the
+bootstrap admin password).
 
 Enroll a VM from the dashboard (Fleet → Add VM) to get a one-time token and
 the verified install command (with the script and hub CA fingerprints filled
@@ -46,7 +47,9 @@ installer downloads the worker binary from the hub itself, verifies its
 SHA-256, installs a systemd unit and registers the machine. The VM appears as
 PENDING and cannot receive tasks until you approve it. If the hub serves a
 private CA, the installer validates the hub against the pinned CA fingerprint
-and keeps the CA in the worker state directory.
+and keeps the CA in the worker state directory. It never changes the system
+trust store; the trust comes from the admin's browser session and the
+fingerprints shown in the dashboard.
 
 Worker release signing, key creation, rotation and rollback are documented in
 [docs/releases.md](docs/releases.md).
@@ -77,7 +80,7 @@ Task types and their execution rules:
 |---|---|---|
 | `action` | any VM in whitelist mode | fixed argv from a built-in table (`status`, `metrics`, `restart_service{service}`, `list_upgradable_packages`, `apt_upgrade`) or an admin-defined custom command |
 | `command` | only VMs an admin switched to `unrestricted` | free shell, audited, size-capped |
-| `update` | hub-triggered | downloads a release, checks SHA-256, swaps the binary, rolls back if the health check fails |
+| `update` | hub-triggered | downloads a release, verifies the minisign signature and SHA-256, swaps the binary, rolls back if the health check fails |
 | `browser` | VMs with the browser capability enabled | headless browser steps (navigate, click, type, screenshot, PDF…) driven by the Obscura engine |
 | `browser_install` | admin-triggered | downloads the pinned Obscura release on the worker, verifies its SHA-256, installs it |
 | `uninstall` | hub-triggered | removes the service and state before a VM is revoked |
@@ -92,9 +95,11 @@ Linux workers can drive a headless browser. Two things must be true on a node:
 
 1. the **capability** is enabled for it by an admin
    (`PUT /api/vms/{id}/browser-enabled`, or the dashboard toggle);
-2. the **Obscura engine** is installed on the worker — a ~70 MB download the
-   hub pins by version *and* SHA-256, verified on the worker before anything is
-   unpacked.
+2. the **Obscura engine** is installed on the worker from the dashboard or the
+   admin-only `POST /api/vms/{id}/browser-install` route. This is a ~70 MB
+   download, pinned by version *and* per-arch SHA-256 after an admin approves
+   the release, and verified on the worker before anything is unpacked. Systemd,
+   cgroup v2 and the BPF network filter are required, or the task fails.
 
 A node reports its engine version in every heartbeat, so the dashboard shows a
 green dot with the version when it is installed and a red dot when it is not —
@@ -108,14 +113,19 @@ hub before the task is queued. See [docs/browser.md](docs/browser.md).
 
 Passwords (Argon2id), TOTP with backup codes, WebAuthn passkeys, OIDC/SSO, and
 LDAP are supported and can all be enabled at once. Each identity maps to one of
-three roles. 2FA can be required for admins. Sessions are revocable: the
-access token carries a per-user session counter, so a logout, a password
-change or an MFA reset invalidates the tokens issued before it, immediately.
-See [docs/auth.md](docs/auth.md).
+three roles. 2FA can be required for admins. A local account with a passkey is
+always challenged for it, or for TOTP if it has both, after a correct password.
+Sessions are revocable: every user-bound token carries a per-user session
+counter, so a logout, a password change, an MFA reset or the removal of a factor
+invalidates the tokens issued before it, immediately. Per-user MCP tokens are
+revoked by credential changes, not by a simple logout. See
+[docs/auth.md](docs/auth.md).
 
-Audit entries are chained: each row's hash covers the previous row, so removing
-or editing an entry breaks verification (`GET /api/audit/verify` recomputes the
-chain).
+Audit entries are chained, so editing or removing one is detected by
+`GET /api/audit/verify`. The hub also prints the chain head to its standard
+output every 15 minutes. Store those lines on another machine to detect a
+rewrite made directly in the database. See
+[docs/security.md](docs/security.md#auditability).
 
 ## Configuration
 

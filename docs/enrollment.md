@@ -24,11 +24,13 @@ Fields:
 - `max_uses` — how many VMs may enroll with it. **`0` = unlimited** (a reusable
   *join key*; not allowed with `auto_approve`).
 - `auto_approve` — when `true`, VMs enrolled with this token come up **ACTIVE**
-  immediately instead of PENDING (skips step 3). The token must expire within 7
-  days (`ttl_seconds` between 1 and 604800) and have a mandatory use limit
-  (`max_uses` at least 1). Convenient for unattended / bulk provisioning. The
-  tradeoff is that anyone holding the token can add a live worker, so keep it
-  secret and revoke it when the rollout is done.
+  immediately instead of PENDING (skips step 3). Such a token must have a
+  non-zero `ttl_seconds` (at most 7 days, between 1 and 604800) and a mandatory
+  use limit (`max_uses` at least 1). An auto-approved VM starts in
+  `whitelist` mode, without tags and without the browser capability. Schedules
+  that target all active VMs do include it. An old auto-approve token without both limits enrolls the VM as PENDING.
+  The token lets anyone holding it add a live worker, so keep it secret and
+  revoke it when the rollout is done.
 
 In the dashboard, **Fleet → Add a VM** exposes both as checkboxes ("Reusable
 (join key)" and "Auto-approve enrolled VMs") and shows the ready-to-paste install
@@ -37,18 +39,18 @@ of uses (1–1000).
 
 ## Bulk / unattended enrollment (Ansible, cloud-init, scripts)
 
-Create **one reusable, auto-approving token** and reuse it for the whole fleet:
+Create **one auto-approving token with a short life and a use count** for the
+rollout, then revoke it:
 
 ```bash
 curl -X POST https://<hub>/api/enrollment-tokens \
   -H "Authorization: Bearer <admin-jwt>" -H "Content-Type: application/json" \
-  -d '{"label":"ansible","ttl_seconds":604800,"max_uses":100,"auto_approve":true}'
+  -d '{"label":"ansible","ttl_seconds":3600,"max_uses":20,"auto_approve":true}'
 ```
 
-Then run the same one-liner on every host. No per-VM tokens and no manual
-approval are needed. The dashboard shows the command with the verified
-`<install-sha256>` of the script and, for a private CA, `<ca-sha256>` (the
-SHA-256 of the CA certificate in DER form; omit `CA_SHA256` for a public
+Then run the same one-liner on every host. The dashboard shows the command with
+the verified `<install-sha256>` of the script and, for a private CA, `<ca-sha256>`
+(the SHA-256 of the CA certificate in DER form; omit `CA_SHA256` for a public
 certificate):
 
 ```bash
@@ -76,9 +78,18 @@ SHA-256 before running it, and removes the file afterwards:
 
 If the checksum does not match, `sha256sum -c -` fails and the installer is
 never executed. The installer detects the architecture, downloads and
-checksum-verifies the worker binary **from the hub** (`/dist`), and validates
-the hub against the pinned CA for a self-signed hub. It then enrolls and
-installs the systemd service.
+checksum-verifies the worker binary **from the hub** (`/dist`), then enrolls and
+installs the systemd service. It never modifies the system trust store: the
+dashboard shows the script and CA fingerprints, and the admin's browser session
+is where the trust comes from.
+
+With a private CA, the installer fetches the CA root only when the TLS handshake
+fails on certificate validation. A timeout, a DNS error or an HTTP error stops
+the install instead. It then **refuses to continue unless the CA root's SHA-256
+matches `CA_SHA256`**. Without `CA_SHA256`, the installer stops unless
+`INSECURE_TRUST_ON_FIRST_USE=1` is set; that skips the check and is meant for
+lab use only. The CA is trusted by the worker only (`HUB_CA_CERT`, file
+`hub-ca.crt` in the state directory), not added to the system store.
 
 ### Windows
 
@@ -108,7 +119,9 @@ downloads the matching `.exe` from `/dist`, verifies its SHA-256 against the
 hub's manifest (`/dist/checksums.txt`, one line per published asset),
 enrolls, and installs the **HuginnWorker** Windows Service (auto-start). Only
 **windows/amd64** is published; any other architecture is refused before
-anything is downloaded.
+anything is downloaded. It never changes the Windows trust store; the trust
+comes from the admin's browser session and the fingerprints shown in the install
+command.
 
 **Re-running it is safe**: when the node already has an identity
 (`C:\ProgramData\Huginn\worker.json`), the enrollment is **not** redone — the
@@ -120,13 +133,14 @@ script only repairs the service. To repair it alone:
 
 The installer never starts the service: `Start-Service HuginnWorker` does.
 
-With a hub behind a private CA, the installer fetches the CA root only after a
-real certificate verification error and keeps it in the worker state directory
-(`hub-ca.crt`, never the Windows trust store). That first fetch runs with the
-TLS validation **disabled**, so it is not proof of the hub's identity on its
-own: pass `-CaSha256 <fingerprint>` (obtained over a trusted channel) to pin
-the real root. On an existing identity the installer records that path in
-`worker.json`; to do it manually, run
+With a hub behind a private CA, the installer fetches the CA root only when the
+TLS handshake fails on certificate validation. A timeout, a DNS error or an
+HTTP error stops the install instead. It requires `-CaSha256 <fingerprint>`
+(shown in the dashboard's install command) and stops if the root does not
+match. `-InsecureTrustOnFirstUse` skips the check for lab use only. The root is
+kept in the worker state directory (`hub-ca.crt`) and trusted by the worker
+only, not added to the LocalMachine Root store. On an existing identity the
+installer records that path in `worker.json`; to do it manually, run
 `huginn-worker set-hub-ca <absolute path> --state-dir <dir>` and restart the
 service.
 
@@ -180,9 +194,10 @@ $uninstaller = "$env:TEMP\huginn-uninstall.ps1"; Invoke-WebRequest -Uri "https:/
 ```
 
 Both remove what the installer added: the service, the worker binary, the
-worker state (identity and secret) and the hub CA root from the trust store.
-They are safe to re-run — a missing piece is skipped, not an error. The node
-stays in the fleet until you revoke it in the dashboard.
+worker state (identity, secret and hub CA file) and any legacy hub CA entry
+left in the system trust store by an older installer. They are safe to re-run: a
+missing piece is skipped, not an error. The node stays in the fleet until you
+revoke it in the dashboard.
 
 ### What enrollment does
 - The worker calls `POST /api/worker/enroll` with the token and host metadata.
