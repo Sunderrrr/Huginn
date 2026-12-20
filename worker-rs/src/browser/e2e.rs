@@ -113,23 +113,63 @@ async fn wait_no_obscura_pids(context: &str) {
     }
 }
 
-/// A private (RFC1918) address of this machine, via the default route.
-fn private_machine_ipv4() -> Result<Ipv4Addr, String> {
-    for target in ["192.0.2.1:9", "8.8.8.8:443", "10.255.255.1:9"] {
-        let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") else {
-            continue;
-        };
-        if socket.connect(target).is_err() {
-            continue;
-        }
-        if let Ok(std::net::SocketAddr::V4(addr)) = socket.local_addr() {
-            let ip = *addr.ip();
-            if ip.is_private() && !ip.is_loopback() && !ip.is_link_local() {
-                return Ok(ip);
+/// Whether `ip` is in a range the sandbox denies by default: RFC1918 or
+/// carrier-grade NAT (100.64.0.0/10), so the fixture is unreachable unless
+/// private networking is explicitly allowed.
+fn is_sandbox_private_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    octets[0] == 10
+        || (octets[0] == 172 && (16..=31).contains(&octets[1]))
+        || (octets[0] == 192 && octets[1] == 168)
+        || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+}
+
+const ADD_PRIVATE_IP_HINT: &str = "add one with `ip addr add 10.213.77.1/32 dev lo`";
+
+/// Parse `ip -o -4 addr show` output and return the first address in a
+/// sandbox-denied range.
+fn parse_private_machine_ipv4(output: &str) -> Result<Ipv4Addr, String> {
+    for line in output.lines() {
+        let mut tokens = line.split_whitespace();
+        while let Some(token) = tokens.next() {
+            if token != "inet" {
+                continue;
+            }
+            let Some(cidr) = tokens.next() else {
+                continue;
+            };
+            let addr = cidr.split('/').next().unwrap_or(cidr);
+            if let Ok(ip) = addr.parse::<Ipv4Addr>() {
+                if is_sandbox_private_ipv4(ip) {
+                    return Ok(ip);
+                }
             }
         }
     }
-    Err("no private RFC1918 address found on this machine".into())
+    Err(format!(
+        "no private IPv4 address (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or \
+         100.64.0.0/10) found on this machine; {ADD_PRIVATE_IP_HINT}"
+    ))
+}
+
+/// A private (RFC1918 or CGNAT) address of this machine, listed by `ip`.
+fn private_machine_ipv4() -> Result<Ipv4Addr, String> {
+    let output = std::process::Command::new("ip")
+        .args(["-o", "-4", "addr", "show"])
+        .output()
+        .map_err(|e| {
+            format!(
+                "cannot run `ip -o -4 addr show` to find a private machine address: {e}; \
+                 {ADD_PRIVATE_IP_HINT}"
+            )
+        })?;
+    if !output.status.success() {
+        return Err(format!(
+            "`ip -o -4 addr show` failed: {}; {ADD_PRIVATE_IP_HINT}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    parse_private_machine_ipv4(&String::from_utf8_lossy(&output.stdout))
 }
 
 /// A `browser_install` task payload exactly as the hub queues it: the pinned
@@ -663,4 +703,62 @@ async fn e2e_install_drives_every_step_and_cleans_up() {
     assert!(!root.exists(), "{} must be gone", root.display());
 
     std::env::remove_var("HUGINN_OBSCURA_DIR");
+}
+
+#[test]
+fn private_machine_ipv4_parses_sandbox_denied_ranges_only() {
+    let accepted = [
+        ("10.0.0.5/24", Ipv4Addr::new(10, 0, 0, 5)),
+        ("172.16.0.1/12", Ipv4Addr::new(172, 16, 0, 1)),
+        ("172.31.255.254/12", Ipv4Addr::new(172, 31, 255, 254)),
+        ("192.168.1.10/24", Ipv4Addr::new(192, 168, 1, 10)),
+        ("100.64.0.1/10", Ipv4Addr::new(100, 64, 0, 1)),
+        ("100.127.255.254/10", Ipv4Addr::new(100, 127, 255, 254)),
+    ];
+    for (cidr, expected) in accepted {
+        let output = format!("2: eth0    inet {cidr} scope global eth0\n");
+        assert_eq!(
+            parse_private_machine_ipv4(&output),
+            Ok(expected),
+            "{cidr} must be accepted"
+        );
+    }
+
+    for refused in [
+        "8.8.8.8/32",
+        "203.0.113.10/24",
+        "127.0.0.1/8",
+        "169.254.169.254/16",
+        "172.15.255.255/12",
+        "172.32.0.1/12",
+        "100.63.255.255/10",
+        "100.128.0.1/10",
+        "192.169.0.1/24",
+        "11.0.0.1/8",
+    ] {
+        let output = format!("2: eth0    inet {refused} scope global eth0\n");
+        let err = parse_private_machine_ipv4(&output).unwrap_err();
+        assert!(
+            err.contains("10.0.0.0/8") && err.contains("100.64.0.0/10"),
+            "{refused}: {err}"
+        );
+        assert!(
+            err.contains("ip addr add 10.213.77.1/32 dev lo"),
+            "{refused}: {err}"
+        );
+    }
+
+    let multi = "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever\n\
+                 2: eth0    inet 203.0.113.5/24 brd 203.0.113.255 scope global eth0\n\
+                 3: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0\n";
+    assert_eq!(
+        parse_private_machine_ipv4(multi),
+        Ok(Ipv4Addr::new(172, 17, 0, 1))
+    );
+
+    let empty = parse_private_machine_ipv4("").unwrap_err();
+    assert!(
+        empty.contains("ip addr add 10.213.77.1/32 dev lo"),
+        "{empty}"
+    );
 }

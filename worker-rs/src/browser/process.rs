@@ -258,13 +258,33 @@ fn cgroup_v2_mounted() -> bool {
     rc == 0 && stat.f_type as i64 == CGROUP2_SUPER_MAGIC
 }
 
-fn require_sandbox_support() -> Result<PathBuf, String> {
+/// Machine resources read when spawning the sandbox. Production always uses
+/// [`HostEnvironment::current`]; tests inject their own directories and
+/// cgroup flag.
+#[derive(Debug, Clone)]
+pub(crate) struct HostEnvironment {
+    pub(crate) env_parent: PathBuf,
+    pub(crate) resolv_conf: PathBuf,
+    pub(crate) systemd_system_dir: PathBuf,
+    pub(crate) cgroup_v2: bool,
+}
+
+impl HostEnvironment {
+    /// Values from the real machine. There is no environment variable or
+    /// spawn option that can override them.
+    pub(crate) fn current() -> Self {
+        Self {
+            env_parent: PathBuf::from("/run"),
+            resolv_conf: PathBuf::from("/etc/resolv.conf"),
+            systemd_system_dir: PathBuf::from("/run/systemd/system"),
+            cgroup_v2: cgroup_v2_mounted(),
+        }
+    }
+}
+
+fn require_sandbox_support(host: &HostEnvironment) -> Result<PathBuf, String> {
     let run = find_systemd_run();
-    check_sandbox_support(
-        Path::new("/run/systemd/system"),
-        run.as_deref(),
-        cgroup_v2_mounted(),
-    )?;
+    check_sandbox_support(&host.systemd_system_dir, run.as_deref(), host.cgroup_v2)?;
     Ok(run.expect("checked above"))
 }
 
@@ -1091,40 +1111,26 @@ async fn connect_from_timeout(
 /// task address accepts connections and verifies the listening socket belongs
 /// to this unit. Every failure stops the unit and removes the token file.
 pub async fn spawn_obscura(opts: ObscuraSpawn, state_dir: &str) -> Result<ObscuraProcess, String> {
-    spawn_obscura_in(
-        opts,
-        state_dir,
-        Path::new("/run"),
-        Path::new("/etc/resolv.conf"),
-    )
-    .await
+    let host = HostEnvironment::current();
+    spawn_obscura_in(opts, state_dir, &host).await
 }
 
 pub(crate) async fn spawn_obscura_in(
     opts: ObscuraSpawn,
     state_dir: &str,
-    env_parent: &Path,
-    resolv_conf: &Path,
+    host: &HostEnvironment,
 ) -> Result<ObscuraProcess, String> {
-    spawn_obscura_with_launch_timeout(
-        opts,
-        state_dir,
-        env_parent,
-        SYSTEMD_RUN_TIMEOUT,
-        resolv_conf,
-    )
-    .await
+    spawn_obscura_with_launch_timeout(opts, state_dir, host, SYSTEMD_RUN_TIMEOUT).await
 }
 
 pub(crate) async fn spawn_obscura_with_launch_timeout(
     opts: ObscuraSpawn,
     state_dir: &str,
-    env_parent: &Path,
+    host: &HostEnvironment,
     launch_timeout: Duration,
-    resolv_conf: &Path,
 ) -> Result<ObscuraProcess, String> {
-    let systemd_run = require_sandbox_support()?;
-    let resolvers = system_resolvers(resolv_conf)?;
+    let systemd_run = require_sandbox_support(host)?;
+    let resolvers = system_resolvers(&host.resolv_conf)?;
     let unit_short = resolve_unit_short(&opts.task_id)?;
     let bin = ensure_obscura_installed(state_dir)?;
     let engine_dir = bin
@@ -1139,7 +1145,7 @@ pub(crate) async fn spawn_obscura_with_launch_timeout(
     let address = random_task_loopback()?;
     let port = ephemeral_port(address).await?;
     let token = random_cdp_token()?;
-    let mut env_file = EnvFile::create(env_parent, &token)?;
+    let mut env_file = EnvFile::create(&host.env_parent, &token)?;
     let unit_full = format!("{unit_short}.service");
     // Arm Drop before launching the unit: cancelling the future during
     // startup still stops the transient unit.

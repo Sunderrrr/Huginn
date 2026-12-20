@@ -9,7 +9,7 @@ use super::process::{
     parse_max_rss_mb, parse_resolv_ips, pids_of_socket_inode, random_cdp_token,
     random_task_loopback, resolver_cidr, spawn_obscura_in, spawn_obscura_with_launch_timeout,
     unit_short_name, verify_network_filter, verify_network_filter_from, verify_port_ownership,
-    ConnectError, EnvFile, SandboxSpec,
+    ConnectError, EnvFile, HostEnvironment, SandboxSpec,
 };
 use super::steps::{key_spec, navigate_url_allowed, BrowserStep, ScreenshotFormat, ScrollTarget};
 use super::{
@@ -822,6 +822,14 @@ async fn cancelled_startup_stops_the_unit() {
     let env_parent = crate::config::testutil::temp_dir("cancel-env");
     let resolv_conf = dir.join("resolv.conf");
     std::fs::write(&resolv_conf, "nameserver 1.1.1.1\n").unwrap();
+    let systemd_dir = dir.join("systemd");
+    std::fs::create_dir_all(&systemd_dir).unwrap();
+    let host = HostEnvironment {
+        env_parent: env_parent.clone(),
+        resolv_conf: resolv_conf.clone(),
+        systemd_system_dir: systemd_dir,
+        cgroup_v2: true,
+    };
     let old_path = with_fake_systemctl_path(&dir);
     std::env::set_var("HUGINN_OBSCURA_DIR", &root);
     let opts = ObscuraSpawn {
@@ -832,7 +840,7 @@ async fn cancelled_startup_stops_the_unit() {
     };
     let result = tokio::time::timeout(
         std::time::Duration::from_millis(300),
-        spawn_obscura_in(opts, "", &env_parent, &resolv_conf),
+        spawn_obscura_in(opts, "", &host),
     )
     .await;
     assert!(
@@ -1427,6 +1435,14 @@ async fn systemd_run_timeout_stops_unit_and_removes_token() {
     let env_parent = crate::config::testutil::temp_dir("timeout-env");
     let resolv_conf = dir.join("resolv.conf");
     std::fs::write(&resolv_conf, "nameserver 1.1.1.1\n").unwrap();
+    let systemd_dir = dir.join("systemd");
+    std::fs::create_dir_all(&systemd_dir).unwrap();
+    let host = HostEnvironment {
+        env_parent: env_parent.clone(),
+        resolv_conf: resolv_conf.clone(),
+        systemd_system_dir: systemd_dir,
+        cgroup_v2: true,
+    };
     let old_path = with_fake_systemctl_path(&dir);
     std::env::set_var("HUGINN_OBSCURA_DIR", &root);
     let opts = ObscuraSpawn {
@@ -1438,13 +1454,7 @@ async fn systemd_run_timeout_stops_unit_and_removes_token() {
     let started = std::time::Instant::now();
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        spawn_obscura_with_launch_timeout(
-            opts,
-            "",
-            &env_parent,
-            std::time::Duration::from_millis(150),
-            &resolv_conf,
-        ),
+        spawn_obscura_with_launch_timeout(opts, "", &host, std::time::Duration::from_millis(150)),
     )
     .await;
     let elapsed = started.elapsed();
@@ -1562,4 +1572,67 @@ fn sandbox_refuses_without_systemd_run_or_cgroup_v2() {
     assert!(err.contains("cgroup v2"), "{err}");
     // All present.
     assert!(check_sandbox_support(&present, Some(&run), true).is_ok());
+}
+
+#[tokio::test]
+async fn spawn_obscura_refuses_missing_injected_systemd_dir_or_cgroup_v2() {
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = ENV_MUTEX.lock().await;
+    let dir = crate::config::testutil::temp_dir("spawn-host-refusal");
+    let log = dir.join("log");
+    fake_systemctl(&dir, &log, false);
+    let sdrun = dir.join("systemd-run");
+    std::fs::write(&sdrun, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&sdrun, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let old_path = with_fake_systemctl_path(&dir);
+
+    let missing_systemd = dir.join("missing-systemd");
+    let host_missing = HostEnvironment {
+        env_parent: dir.clone(),
+        resolv_conf: dir.join("resolv.conf"),
+        systemd_system_dir: missing_systemd.clone(),
+        cgroup_v2: true,
+    };
+    let opts = ObscuraSpawn {
+        allow_private_network: false,
+        max_rss_mb: 512,
+        timeout: std::time::Duration::from_secs(30),
+        task_id: "host-check".into(),
+    };
+    let missing_result = spawn_obscura_in(opts.clone(), "", &host_missing).await;
+
+    let systemd_dir = dir.join("systemd");
+    std::fs::create_dir_all(&systemd_dir).unwrap();
+    let host_no_cgroup = HostEnvironment {
+        env_parent: dir.clone(),
+        resolv_conf: dir.join("resolv.conf"),
+        systemd_system_dir: systemd_dir,
+        cgroup_v2: false,
+    };
+    let opts = ObscuraSpawn {
+        task_id: "host-check-2".into(),
+        ..opts
+    };
+    let no_cgroup_result = spawn_obscura_with_launch_timeout(
+        opts,
+        "",
+        &host_no_cgroup,
+        std::time::Duration::from_millis(50),
+    )
+    .await;
+    restore_path(old_path);
+
+    let err = missing_result.expect_err("missing injected systemd dir must be refused");
+    assert!(err.contains("systemd"), "{err}");
+    assert!(
+        err.contains(&missing_systemd.display().to_string()),
+        "the injected directory must be named: {err}"
+    );
+    assert!(
+        !err.contains("/run/systemd/system"),
+        "the real systemd directory must not be read: {err}"
+    );
+
+    let err = no_cgroup_result.expect_err("missing cgroup v2 must be refused");
+    assert!(err.contains("cgroup v2"), "{err}");
 }
