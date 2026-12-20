@@ -3,17 +3,21 @@
 
 use super::cdp::{classify_cdp_frame, js_string, CdpFrame};
 use super::install::{parse_libc_version, sha256_gate, version_gate};
-use super::process::{parse_max_rss_mb, random_cdp_token};
+use super::process::{
+    build_launch_plan, cgroup_names_unit, check_sandbox_support, listening_socket_inodes,
+    loopback_from_random, parse_max_rss_mb, parse_resolv_conf, pids_of_socket_inode,
+    random_cdp_token, random_task_loopback, spawn_obscura_in, unit_short_name,
+    verify_network_filter, verify_port_ownership, EnvFile, SandboxSpec,
+};
 use super::steps::{key_spec, navigate_url_allowed, BrowserStep, ScreenshotFormat, ScrollTarget};
 use super::{
     data_uri, ensure_obscura_installed, install_roots, installed_version, newest_binary,
-    parse_steps, pdf_uri, truncate_chars, ObscuraProcess, ENV_MUTEX, MAX_SELECTOR, MAX_STEP_JS,
-    MAX_TYPE_TEXT, MAX_URL_CHARS, OBSCURA_INSTALL_ROOT,
+    parse_steps, pdf_uri, truncate_chars, ObscuraProcess, ObscuraSpawn, ENV_MUTEX, MAX_SELECTOR,
+    MAX_STEP_JS, MAX_TYPE_TEXT, MAX_URL_CHARS, OBSCURA_INSTALL_ROOT,
 };
 
 use serde_json::json;
 use std::path::PathBuf;
-use std::process::Stdio;
 use tar::EntryType;
 
 fn payload(v: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
@@ -584,15 +588,12 @@ fn tokens_are_64_hex_chars() {
 async fn token_never_reaches_debug_output() {
     let token = random_cdp_token().unwrap();
     let fake = ObscuraProcess {
-        child: tokio::process::Command::new("true")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()
-            .expect("spawn true"),
+        unit_short: "huginn-obscura-test".into(),
+        unit_full: "huginn-obscura-test.service".into(),
+        address: std::net::Ipv4Addr::new(127, 64, 1, 2),
         port: 12345,
         token: token.clone(),
-        reaped: false,
+        stopped: true,
     };
     let debug = format!("{fake:?}");
     assert!(
@@ -600,91 +601,254 @@ async fn token_never_reaches_debug_output() {
         "Debug must redact the token: {debug}"
     );
     assert!(debug.contains("12345"));
-    // The kill path reaps the finished child.
-    fake.kill().await;
 }
 
 // ---- CDP port ownership ---------------------------------------------------------
 
-/// The CDP port must belong to OUR process group: the port is picked by
-/// binding an ephemeral socket and closing it, so a local attacker can take
-/// it (or share it with SO_REUSEPORT) and impersonate the CDP server.
+/// The CDP port must belong to OUR unit: the port is picked by binding an
+/// ephemeral socket and closing it, so a local attacker can take it (or
+/// share it with SO_REUSEPORT) and impersonate the CDP server.
 #[tokio::test]
 async fn cdp_port_ownership_is_verifiable() {
-    use super::process::{cdp_port_owners, listening_socket_inodes, process_group_of};
-
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+    let address = loopback_from_random([0, 0, 7]);
+    let listener = tokio::net::TcpListener::bind((address, 0))
         .await
         .expect("bind");
     let port = listener.local_addr().expect("addr").port();
 
     // The listening socket shows up in /proc/net/tcp.
-    let inodes = listening_socket_inodes(port).expect("/proc/net/tcp");
+    let inodes = listening_socket_inodes(address, port).expect("/proc/net/tcp");
     assert!(
         !inodes.is_empty(),
         "the listener must be visible in /proc/net/tcp"
     );
 
-    // And it resolves to the process group's pgid.
-    let owners = cdp_port_owners(port).expect("owners");
-    let pgid = process_group_of(std::process::id()).expect("pgid");
+    // And it resolves to the process holding it.
+    let owners = pids_of_socket_inode(inodes[0]).expect("owners");
     assert!(
-        owners.contains(&pgid),
-        "owners {owners:?} must contain our pgid {pgid}"
+        owners.contains(&std::process::id()),
+        "owners {owners:?} must contain our pid {}",
+        std::process::id()
     );
 
-    // A port nobody listens on has no owner.
-    let free = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+    // Ownership by the unit's MainPID is accepted; a foreign/unknown pid is
+    // refused.
+    assert!(verify_port_ownership(
+        address,
+        port,
+        "huginn-obscura-test.service",
+        Some(std::process::id())
+    )
+    .is_ok());
+    let foreign_pid = std::process::id().wrapping_add(1);
+    let err = verify_port_ownership(
+        address,
+        port,
+        "huginn-obscura-test.service",
+        Some(foreign_pid),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("foreign") || err.contains("cannot verify") || err.contains("unknown"),
+        "{err}"
+    );
+
+    // A port nobody listens on cannot be verified: the check fails closed.
+    let free = tokio::net::TcpListener::bind((address, 0))
         .await
         .expect("bind");
     let free_port = free.local_addr().expect("addr").port();
     drop(free);
+    let err =
+        verify_port_ownership(address, free_port, "huginn-obscura-test.service", None).unwrap_err();
+    assert!(err.contains("cannot verify"), "{err}");
+
+    assert!(cgroup_names_unit(
+        "0::/system.slice/huginn-obscura-test.service\n",
+        "huginn-obscura-test.service"
+    ));
+    assert!(!cgroup_names_unit(
+        "0::/system.slice/other.service\n",
+        "huginn-obscura-test.service"
+    ));
+}
+
+/// Without the unit's BPF filter, a connection from 127.0.0.1 to an ordinary
+/// listener on 127.64.x.x succeeds, so the probe must fail closed.
+#[tokio::test]
+async fn network_filter_probe_refuses_when_packets_are_not_dropped() {
+    let address = std::net::Ipv4Addr::new(127, 64, 3, 7);
+    let listener = tokio::net::TcpListener::bind((address, 0))
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let err = verify_network_filter(address, port)
+        .await
+        .expect_err("an unfiltered listener must be refused");
     assert!(
-        listening_socket_inodes(free_port)
-            .expect("/proc/net/tcp")
-            .is_empty(),
-        "a closed port must have no listener"
+        err.contains("browser sandbox network filter is not active on this host"),
+        "{err}"
+    );
+    assert!(err.contains("refusing"), "{err}");
+}
+
+/// Dropping the startup future while it waits for the port must stop the
+/// transient unit (created before `systemd-run` so `Drop` is armed).
+#[tokio::test]
+async fn cancelled_startup_stops_the_unit() {
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = ENV_MUTEX.lock().await;
+    let dir = crate::config::testutil::temp_dir("cancel-spawn");
+    let log = dir.join("log");
+    fake_systemctl(&dir, &log, false);
+    let sdrun = dir.join("systemd-run");
+    std::fs::write(&sdrun, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&sdrun, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let root = crate::config::testutil::temp_dir("cancel-obscura");
+    let version = root.join("v0.2.4");
+    std::fs::create_dir_all(&version).unwrap();
+    std::fs::write(version.join("obscura"), b"#!/bin/sh\n").unwrap();
+    let env_parent = crate::config::testutil::temp_dir("cancel-env");
+    let old_path = with_fake_systemctl_path(&dir);
+    std::env::set_var("HUGINN_OBSCURA_DIR", &root);
+    let opts = ObscuraSpawn {
+        allow_private_network: false,
+        max_rss_mb: 512,
+        timeout: std::time::Duration::from_secs(30),
+        task_id: "cancel-test".into(),
+    };
+    let result = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        spawn_obscura_in(opts, "", &env_parent),
+    )
+    .await;
+    assert!(
+        result.is_err(),
+        "spawn_obscura_in must still be waiting for the port: {:?}",
+        result.map(|r| r.err())
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut lines = String::new();
+    while std::time::Instant::now() < deadline {
+        lines = std::fs::read_to_string(&log).unwrap_or_default();
+        if lines
+            .lines()
+            .any(|l| l == "stop huginn-obscura-cancel-test.service")
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    std::env::remove_var("HUGINN_OBSCURA_DIR");
+    restore_path(old_path);
+    assert!(
+        lines
+            .lines()
+            .any(|l| l == "stop huginn-obscura-cancel-test.service"),
+        "dropping the future during startup must call systemctl stop: {lines:?}"
     );
 }
 
-/// `kill()` terminates the engine AND its whole process group, and the
-/// child is reaped only AFTER the group was killed (a reaped pid can be
-/// recycled, and the group id with it).
-#[tokio::test]
-async fn kill_terminates_the_process_group() {
-    let child = tokio::process::Command::new("sh")
-        .args(["-c", "sleep 300 & sleep 300"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .kill_on_drop(true)
-        .spawn()
-        .expect("spawn sleep");
-    let pid = child.id().expect("pid");
-    assert!(
-        std::path::Path::new(&format!("/proc/{pid}")).exists(),
-        "the child must be running"
-    );
+/// Build a fake `systemctl` in `dir` that records its argv to `log`.
+fn fake_systemctl(dir: &std::path::Path, log: &std::path::Path, sleep: bool) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join("systemctl");
+    let body = if sleep {
+        format!(
+            "#!/bin/sh\nsleep 0.3\nprintf '%s\\n' \"$*\" >> '{}'\n",
+            log.display()
+        )
+    } else {
+        format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n", log.display())
+    };
+    std::fs::write(&script, body).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
 
+fn with_fake_systemctl_path(dir: &std::path::Path) -> Option<std::ffi::OsString> {
+    let old = std::env::var_os("PATH");
+    let mut new_path = dir.as_os_str().to_os_string();
+    if let Some(old) = &old {
+        new_path.push(":");
+        new_path.push(old);
+    }
+    std::env::set_var("PATH", new_path);
+    old
+}
+
+fn restore_path(old: Option<std::ffi::OsString>) {
+    match old {
+        Some(path) => std::env::set_var("PATH", path),
+        None => std::env::remove_var("PATH"),
+    }
+}
+
+/// `kill()` stops the systemd unit through `systemctl stop`.
+#[tokio::test]
+async fn kill_terminates_the_systemd_unit() {
+    let _guard = ENV_MUTEX.lock().await;
+    let dir = crate::config::testutil::temp_dir("fake-systemctl-kill");
+    let log = dir.join("log");
+    fake_systemctl(&dir, &log, false);
+    let old = with_fake_systemctl_path(&dir);
     let proc = ObscuraProcess {
-        child,
+        unit_short: "huginn-obscura-test".into(),
+        unit_full: "huginn-obscura-test.service".into(),
+        address: std::net::Ipv4Addr::new(127, 64, 1, 2),
         port: 0,
         token: "t".into(),
-        reaped: false,
+        stopped: false,
     };
     proc.kill().await;
+    restore_path(old);
+    let lines = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        lines
+            .lines()
+            .any(|l| l == "stop huginn-obscura-test.service"),
+        "kill() must call systemctl stop on the unit: {lines:?}"
+    );
+}
 
-    // The child is gone (reaped by kill()).
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while std::path::Path::new(&format!("/proc/{pid}")).exists()
-        && std::time::Instant::now() < deadline
-    {
+/// `Drop` stops the unit from a background thread and does not block.
+#[tokio::test]
+async fn drop_terminates_the_unit_without_blocking() {
+    let _guard = ENV_MUTEX.lock().await;
+    let dir = crate::config::testutil::temp_dir("fake-systemctl-drop");
+    let log = dir.join("log");
+    fake_systemctl(&dir, &log, true);
+    let old = with_fake_systemctl_path(&dir);
+    let proc = ObscuraProcess {
+        unit_short: "huginn-obscura-drop".into(),
+        unit_full: "huginn-obscura-drop.service".into(),
+        address: std::net::Ipv4Addr::new(127, 64, 1, 2),
+        port: 0,
+        token: "t".into(),
+        stopped: false,
+    };
+    let started = std::time::Instant::now();
+    drop(proc);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_millis(200),
+        "Drop must not block the thread/runtime (took {elapsed:?})"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut lines = String::new();
+    while std::time::Instant::now() < deadline {
+        lines = std::fs::read_to_string(&log).unwrap_or_default();
+        if lines.contains("stop huginn-obscura-drop.service") {
+            break;
+        }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+    restore_path(old);
     assert!(
-        !std::path::Path::new(&format!("/proc/{pid}")).exists(),
-        "the engine process must be gone after kill()"
+        lines
+            .lines()
+            .any(|l| l == "stop huginn-obscura-drop.service"),
+        "Drop must call systemctl stop on the unit: {lines:?}"
     );
 }
 
@@ -882,4 +1046,226 @@ fn strict_extraction_refuses_hostile_members() {
     let tarball = tar_gz(&[("obscura-worker", EntryType::Regular, b"x")]);
     let err = super::install::extract_strict(&tarball, &dir3).unwrap_err();
     assert_eq!(err, "tarball has no obscura binary");
+}
+
+// ---- systemd sandbox (unit construction, address, resolvers, refusals) -----
+
+fn sandbox_spec(allow_private_network: bool) -> SandboxSpec {
+    SandboxSpec {
+        unit_short: "huginn-obscura-task1".into(),
+        engine_dir: PathBuf::from("/opt/huginn/obscura/v0.2.6"),
+        state_dir: "/etc/huginn".into(),
+        address: std::net::Ipv4Addr::new(127, 64, 12, 34),
+        port: 54321,
+        env_file: PathBuf::from("/run/huginn-obscura-env-abc/env"),
+        max_rss_mb: 512,
+        runtime_max_secs: 150,
+        allow_private_network,
+        resolvers: vec!["1.1.1.1/32".into(), "2606:4700:4700::1111/128".into()],
+    }
+}
+
+#[test]
+fn sandbox_args_default_and_private_network_modes() {
+    let common = [
+        "--quiet",
+        "--collect",
+        "--service-type=exec",
+        "--unit=huginn-obscura-task1",
+        "--property=DynamicUser=yes",
+        "--property=NoNewPrivileges=yes",
+        "--property=CapabilityBoundingSet=",
+        "--property=AmbientCapabilities=",
+        "--property=ProtectSystem=strict",
+        "--property=ProtectHome=yes",
+        "--property=PrivateTmp=yes",
+        "--property=PrivateDevices=yes",
+        "--property=ProtectKernelTunables=yes",
+        "--property=ProtectKernelModules=yes",
+        "--property=ProtectKernelLogs=yes",
+        "--property=ProtectControlGroups=yes",
+        "--property=ProtectProc=invisible",
+        "--property=ProtectClock=yes",
+        "--property=ProtectHostname=yes",
+        "--property=RestrictNamespaces=yes",
+        "--property=RestrictSUIDSGID=yes",
+        "--property=RestrictRealtime=yes",
+        "--property=LockPersonality=yes",
+        "--property=SystemCallFilter=@system-service",
+        "--property=SystemCallArchitectures=native",
+        "--property=RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
+        "--property=InaccessiblePaths=-/etc/huginn -/etc/huginn/worker.json",
+        "--property=BindReadOnlyPaths=/opt/huginn/obscura/v0.2.6:/run/huginn-obscura-engine",
+        "--property=EnvironmentFile=/run/huginn-obscura-env-abc/env",
+        "--property=MemoryMax=512M",
+        "--property=MemorySwapMax=0",
+        "--property=TasksMax=256",
+        "--property=RuntimeMaxSec=150s",
+        "--property=KillMode=control-group",
+        "--property=IPAddressAllow=127.64.12.34/32 1.1.1.1/32 2606:4700:4700::1111/128",
+    ];
+    let engine = [
+        "--",
+        "/usr/bin/env",
+        "/run/huginn-obscura-engine/obscura",
+        "serve",
+        "--host",
+        "127.64.12.34",
+        "--port",
+        "54321",
+        "--workers",
+        "1",
+        "--max-connections",
+        "4",
+    ];
+
+    let default_args = build_launch_plan(&sandbox_spec(false));
+    let mut expected_default: Vec<String> = common.iter().map(|s| s.to_string()).collect();
+    expected_default.push(
+        "--property=IPAddressDeny=127.0.0.0/8 ::1/128 0.0.0.0/8 10.0.0.0/8 172.16.0.0/12 \
+         192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 fc00::/7 fe80::/10"
+            .into(),
+    );
+    expected_default.extend(engine.iter().map(|s| s.to_string()));
+    assert_eq!(default_args, expected_default, "default mode arguments");
+    assert!(
+        !default_args
+            .iter()
+            .any(|a| a.contains("MemoryDenyWriteExecute")),
+        "V8 needs writable+executable memory: MemoryDenyWriteExecute must stay off"
+    );
+    assert!(
+        !default_args.iter().any(|a| a.contains("--worker-max-rss")),
+        "MemoryMax replaces --worker-max-rss"
+    );
+
+    let private_args = build_launch_plan(&sandbox_spec(true));
+    let mut expected_private: Vec<String> = common.iter().map(|s| s.to_string()).collect();
+    expected_private.push(
+        "--property=IPAddressDeny=127.0.0.0/8 ::1/128 0.0.0.0/8 169.254.0.0/16 \
+         100.100.100.200/32 fd00:ec2::254/128 fd20:ce::254/128"
+            .into(),
+    );
+    expected_private.push("--setenv=OBSCURA_ALLOW_PRIVATE_NETWORK=1".into());
+    expected_private.extend(engine.iter().map(|s| s.to_string()));
+    assert_eq!(
+        private_args, expected_private,
+        "private-network-allowed arguments"
+    );
+}
+
+#[test]
+fn env_file_is_private_and_cleaned_up() {
+    use std::os::unix::fs::PermissionsExt;
+    let parent = crate::config::testutil::temp_dir("obscura-env");
+    let mut env_file = EnvFile::create(&parent, "deadbeef").expect("create env file");
+    let path = env_file.path().to_path_buf();
+    let dir = path.parent().expect("env dir").to_path_buf();
+    assert_eq!(dir.parent(), Some(parent.as_path()));
+    assert_eq!(
+        std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "OBSCURA_CDP_TOKEN=deadbeef\n"
+    );
+    env_file.cleanup();
+    assert!(!path.exists(), "cleanup removes the env file");
+    assert!(!dir.exists(), "cleanup removes the env directory");
+
+    let dropped = EnvFile::create(&parent, "cafebabe").expect("create second env file");
+    let dropped_path = dropped.path().to_path_buf();
+    let dropped_dir = dropped_path.parent().expect("env dir").to_path_buf();
+    drop(dropped);
+    assert!(!dropped_path.exists(), "Drop removes the env file");
+    assert!(!dropped_dir.exists(), "Drop removes the env directory");
+}
+
+#[test]
+fn resolv_conf_resolvers_ipv4_ipv6_and_empty() {
+    let parsed = parse_resolv_conf(
+        "# comment\n\
+         nameserver 1.1.1.1\n\
+         nameserver 2606:4700:4700::1111 ; trailing\n\
+         search example.com\n\
+         nameserver not-an-ip\n\
+         nameserver 1.1.1.1\n",
+    );
+    assert_eq!(
+        parsed,
+        vec![
+            "1.1.1.1/32".to_string(),
+            "2606:4700:4700::1111/128".to_string()
+        ]
+    );
+    assert!(parse_resolv_conf("").is_empty());
+    assert!(parse_resolv_conf("# only comments\nsearch lan\n").is_empty());
+}
+
+#[test]
+fn task_loopback_address_is_drawn_in_127_64_0_0_10() {
+    // Deterministic boundaries of the 22-bit draw.
+    assert_eq!(
+        loopback_from_random([0, 0, 0]),
+        std::net::Ipv4Addr::new(127, 64, 0, 0)
+    );
+    assert_eq!(
+        loopback_from_random([0xFF, 0xFF, 0xFF]),
+        std::net::Ipv4Addr::new(127, 127, 255, 255)
+    );
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..64 {
+        let ip = random_task_loopback().expect("random loopback address");
+        let octets = ip.octets();
+        assert_eq!(octets[0], 127, "{ip}");
+        assert!(
+            (64..=127).contains(&octets[1]),
+            "{ip} must be inside 127.64.0.0/10"
+        );
+        assert!(
+            !(octets[1] == 0 && octets[2] == 0),
+            "{ip} must never be 127.0.0.x"
+        );
+        seen.insert(ip);
+    }
+    assert!(seen.len() > 1, "draws must vary");
+}
+
+#[test]
+fn unit_name_validates_hub_task_id() {
+    assert_eq!(
+        unit_short_name("task-1_A").unwrap(),
+        "huginn-obscura-task-1_A"
+    );
+    let long = "a".repeat(129);
+    for bad in ["", "../evil", "a b", "a/b", "task.service", "a:b", &long] {
+        assert!(
+            unit_short_name(bad).is_err(),
+            "{bad:?} must not become a unit name"
+        );
+    }
+}
+
+#[test]
+fn sandbox_refuses_without_systemd_run_or_cgroup_v2() {
+    let present = PathBuf::from("/run/systemd/system");
+    let run = PathBuf::from("/usr/bin/systemd-run");
+    // Missing systemd (/run/systemd/system absent).
+    let err = check_sandbox_support(&PathBuf::from("/nonexistent/systemd"), Some(&run), true)
+        .unwrap_err();
+    assert!(err.contains("systemd"), "{err}");
+    assert!(err.contains("sandbox"), "{err}");
+    // Missing systemd-run.
+    let err = check_sandbox_support(&present, None, true).unwrap_err();
+    assert!(err.contains("systemd-run"), "{err}");
+    // Missing cgroup v2.
+    let err = check_sandbox_support(&present, Some(&run), false).unwrap_err();
+    assert!(err.contains("cgroup v2"), "{err}");
+    // All present.
+    assert!(check_sandbox_support(&present, Some(&run), true).is_ok());
 }

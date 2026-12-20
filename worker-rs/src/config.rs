@@ -97,6 +97,22 @@ where
     Ok(Some(ExecMode::Whitelist))
 }
 
+fn deserialize_browser_allow_private_network<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    match value {
+        serde_json::Value::Bool(enabled) => Ok(enabled),
+        other => {
+            eprintln!(
+                "huginn-worker: warning: invalid browser_allow_private_network {other} in state file; using false"
+            );
+            Ok(false)
+        }
+    }
+}
+
 /// State is the persisted worker configuration and identity.
 ///
 /// JSON field order and `omitempty` semantics mirror the Go struct exactly:
@@ -125,6 +141,15 @@ pub struct State {
         deserialize_with = "deserialize_max_exec_mode"
     )]
     pub max_exec_mode: Option<ExecMode>,
+    /// Root-only local opt-in for browser tasks to reach private networks
+    /// (while loopback and cloud metadata remain blocked). The hub cannot
+    /// change this; default false.
+    #[serde(
+        default,
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_browser_allow_private_network"
+    )]
+    pub browser_allow_private_network: bool,
     /// Path to a PEM-encoded CA certificate the hub's TLS certificate was
     /// signed with (self-signed/internal CAs, e.g. the Caddy root served at
     /// /caddy-root.crt). None = use the bundled Mozilla root store, which
@@ -608,6 +633,57 @@ mod tests {
         }))
         .expect("missing field");
         assert_eq!(state.max_exec_mode, None);
+    }
+
+    #[test]
+    fn browser_allow_private_network_roundtrips_and_defaults_false() {
+        let state = State {
+            hub_url: "https://h".into(),
+            worker_id: "w1".into(),
+            worker_secret: "s1".into(),
+            browser_allow_private_network: true,
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&state).expect("marshal");
+        assert_eq!(value["browser_allow_private_network"], true);
+        let back: State = serde_json::from_value(value).expect("parse");
+        assert!(back.browser_allow_private_network);
+
+        let default = State {
+            hub_url: "https://h".into(),
+            worker_id: "w1".into(),
+            worker_secret: "s1".into(),
+            ..Default::default()
+        };
+        assert!(!default.browser_allow_private_network);
+        let value = serde_json::to_value(&default).expect("marshal");
+        assert!(
+            value.get("browser_allow_private_network").is_none(),
+            "the false default is omitted like the other optional fields"
+        );
+    }
+
+    #[test]
+    fn unreadable_browser_allow_private_network_falls_back_to_false() {
+        for raw in [
+            serde_json::json!("true"),
+            serde_json::json!(1),
+            serde_json::json!(null),
+            serde_json::json!({}),
+        ] {
+            let value = serde_json::json!({
+                "hub_url": "https://h",
+                "worker_id": "w1",
+                "worker_secret": "s1",
+                "browser_allow_private_network": raw,
+            });
+            let state: State =
+                serde_json::from_value(value).expect("unreadable opt-in must not block startup");
+            assert!(
+                !state.browser_allow_private_network,
+                "raw={raw} must fail closed"
+            );
+        }
     }
 
     #[test]

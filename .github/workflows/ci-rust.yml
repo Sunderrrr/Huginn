@@ -105,11 +105,15 @@ jobs:
           workspaces: worker-rs
       - name: Build
         run: cargo build --release --locked
-      - name: Browser end-to-end (real Obscura)
+      - name: Browser end-to-end (real Obscura, root for systemd-run)
         env:
           # Opt-in flag of the ignored E2E test: downloads the pinned
-          # release, installs it, drives every action, checks the cleanup.
+          # release, installs it, drives every action, checks the sandbox
+          # and the cleanup.
           HUGINN_OBSCURA_E2E: "1"
+          # Compile as the runner user, run only the test binary as root.
+          # HUGINN_OBSCURA_E2E is passed explicitly because sudo can empty the environment.
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo env HUGINN_OBSCURA_E2E=1
         run: cargo test --release --locked -- --ignored
 
   # The live-database suites (RBAC, enrollment, session revocation, browser

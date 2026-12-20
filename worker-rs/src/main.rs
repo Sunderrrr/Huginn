@@ -8,6 +8,8 @@
 //!     healthcheck     exit 0 if this binary is runnable (used by self-update)
 //!     version         print the build version
 //!     set-max-exec-mode set the local execution-mode ceiling in worker.json
+//!     set-browser-allow-private-network
+//!                     toggle browser private-network access in worker.json
 //!
 //! Rust port of the Go worker; identical CLI, wire protocol, and state file
 //! on Linux and Windows.
@@ -29,7 +31,7 @@ use std::io::Write;
 use std::sync::Arc;
 use tokio::sync::watch;
 
-const USAGE: &str = "usage: huginn-worker <enroll|run|install-service|healthcheck|version|set-max-exec-mode> [--state-dir DIR]\n       huginn-worker enroll [--max-exec-mode whitelist|custom|unrestricted] [--state-dir DIR]\n       huginn-worker set-max-exec-mode <whitelist|custom|unrestricted> [--state-dir DIR]";
+const USAGE: &str = "usage: huginn-worker <enroll|run|install-service|healthcheck|version|set-max-exec-mode|set-browser-allow-private-network> [--state-dir DIR]\n       huginn-worker enroll [--max-exec-mode whitelist|custom|unrestricted] [--state-dir DIR]\n       huginn-worker set-max-exec-mode <whitelist|custom|unrestricted> [--state-dir DIR]\n       huginn-worker set-browser-allow-private-network <true|false> [--state-dir DIR]";
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -49,6 +51,9 @@ fn main() {
         "run" => runtime.block_on(cmd_run(&state_dir)),
         "install-service" => runtime.block_on(cmd_install_service(&state_dir, &rest)),
         "set-max-exec-mode" => cmd_set_max_exec_mode(&state_dir, &rest),
+        "set-browser-allow-private-network" => {
+            cmd_set_browser_allow_private_network(&state_dir, &rest)
+        }
         "healthcheck" => {
             println!("huginn-worker {} ok", config::VERSION);
             0
@@ -161,6 +166,12 @@ fn existing_max_exec_mode(state_dir: &str) -> Option<ExecMode> {
     }
 }
 
+fn existing_browser_allow_private_network(state_dir: &str) -> bool {
+    config::load(&config::state_path(state_dir))
+        .map(|state| state.browser_allow_private_network)
+        .unwrap_or(false)
+}
+
 fn resolve_enroll_max_exec_mode(args: &[String], state_dir: &str) -> Result<ExecMode, String> {
     match parse_enroll_max_exec_mode(args)? {
         Some(mode) => Ok(mode),
@@ -236,6 +247,7 @@ async fn cmd_enroll(state_dir: &str, args: &[String]) -> i32 {
         allow_insecure_transport: allow_insecure,
         ca_cert_path: ca_cert_path.clone(),
         max_exec_mode: Some(max_exec_mode),
+        browser_allow_private_network: existing_browser_allow_private_network(state_dir),
         ..Default::default()
     };
     if let Err(e) = config::save(&config::state_path(state_dir), &state) {
@@ -279,6 +291,57 @@ fn cmd_set_max_exec_mode(state_dir: &str, args: &[String]) -> i32 {
             1
         }
     }
+}
+
+fn parse_bool_arg(raw: &str) -> Result<bool, String> {
+    match raw {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(format!("invalid boolean '{raw}' (expected true or false)")),
+    }
+}
+
+fn set_browser_allow_private_network(state_dir: &str, args: &[String]) -> Result<bool, String> {
+    if args.len() != 1 {
+        return Err(
+            "usage: huginn-worker set-browser-allow-private-network <true|false> [--state-dir DIR]"
+                .to_string(),
+        );
+    }
+    let value = parse_bool_arg(&args[0])?;
+    let path = config::state_path(state_dir);
+    match config::with_state_lock(&path, true, |state| {
+        state.browser_allow_private_network = value;
+        Ok(((), true))
+    }) {
+        Ok(_) => Ok(value),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn browser_allow_private_network_set_message(value: bool) -> String {
+    format!("browser_allow_private_network set to {value}; applies to the next browser task")
+}
+
+fn cmd_set_browser_allow_private_network(state_dir: &str, args: &[String]) -> i32 {
+    match set_browser_allow_private_network(state_dir, args) {
+        Ok(value) => {
+            println!("{}", browser_allow_private_network_set_message(value));
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
+}
+
+fn ignored_browser_env_warning(present: bool) -> Option<&'static str> {
+    present.then_some(
+        "huginn-worker: warning: HUGINN_BROWSER_ALLOW_PRIVATE_NETWORK is ignored; \
+         set browser_allow_private_network in worker.json with \
+         `huginn-worker set-browser-allow-private-network true` (applies to the next browser task)",
+    )
 }
 
 /// What to tell the operator after an enrollment, based on the state the hub
@@ -346,6 +409,14 @@ async fn run_console(state_dir: &str) -> i32 {
 /// clean shutdown or an applied update. Shared by console mode and the
 /// Windows service entry point. Returns the process exit code.
 async fn run_agent(state_dir: &str, shutdown_rx: watch::Receiver<()>) -> i32 {
+    if let Some(warning) = ignored_browser_env_warning(
+        std::env::var_os("HUGINN_BROWSER_ALLOW_PRIVATE_NETWORK").is_some(),
+    ) {
+        eprintln!("{warning}");
+    }
+    #[cfg(target_os = "linux")]
+    crate::browser::cleanup_stale_units().await;
+
     let state = match config::load(&config::state_path(state_dir)) {
         Ok(s) => s,
         Err(e) => {
@@ -546,6 +617,7 @@ mod tests {
                 worker_id: "old".into(),
                 worker_secret: "old-secret".into(),
                 max_exec_mode: Some(ExecMode::Custom),
+                browser_allow_private_network: true,
                 ..Default::default()
             },
         )
@@ -554,6 +626,10 @@ mod tests {
         assert_eq!(code, 0);
         let s3 = config::load(&config::state_path(d3.to_str().unwrap())).unwrap();
         assert_eq!(s3.max_exec_mode, Some(ExecMode::Custom));
+        assert!(
+            s3.browser_allow_private_network,
+            "re-enrolling must preserve the local browser private-network setting"
+        );
 
         let requests_before = server.received_requests().await.unwrap().len();
         let d4 = config::testutil::temp_dir("enroll-invalid");
@@ -585,6 +661,7 @@ mod tests {
             allow_insecure_transport: true,
             max_exec_mode: Some(ExecMode::Whitelist),
             ca_cert_path: Some("/ca.pem".into()),
+            browser_allow_private_network: false,
         };
         config::save(&path, &state).unwrap();
         let before: serde_json::Value =
@@ -609,6 +686,73 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(cmd_set_max_exec_mode(state_dir, &["bogus".to_string()]), 1);
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn set_browser_allow_private_network_changes_only_that_field() {
+        let dir = config::testutil::temp_dir("set-browser-private");
+        let state_dir = dir.to_str().unwrap();
+        let path = config::state_path(state_dir);
+        let state = State {
+            hub_url: "https://hub.example.com".into(),
+            worker_id: "w1".into(),
+            worker_secret: "s1".into(),
+            max_exec_mode: Some(ExecMode::Custom),
+            ..Default::default()
+        };
+        config::save(&path, &state).unwrap();
+        let before: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            cmd_set_browser_allow_private_network(state_dir, &["true".to_string()]),
+            0
+        );
+        let after: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let mut expected = before.clone();
+        expected["browser_allow_private_network"] = serde_json::json!(true);
+        assert_eq!(after, expected);
+        let loaded = config::load(&path).unwrap();
+        assert!(loaded.browser_allow_private_network);
+        assert_eq!(loaded.max_exec_mode, Some(ExecMode::Custom));
+
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(
+            cmd_set_browser_allow_private_network(state_dir, &["bogus".to_string()]),
+            1
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        assert_eq!(
+            cmd_set_browser_allow_private_network(state_dir, &["false".to_string()]),
+            0
+        );
+        assert!(!config::load(&path).unwrap().browser_allow_private_network);
+    }
+
+    #[test]
+    fn legacy_browser_private_network_env_warns() {
+        assert!(ignored_browser_env_warning(false).is_none());
+        let warning = ignored_browser_env_warning(true).expect("warning");
+        assert!(warning.contains("HUGINN_BROWSER_ALLOW_PRIVATE_NETWORK"));
+        assert!(warning.contains("browser_allow_private_network"));
+        assert!(warning.contains("ignored"));
+    }
+
+    #[test]
+    fn browser_private_network_messages_point_to_next_task() {
+        let message = browser_allow_private_network_set_message(true);
+        assert!(
+            message.contains("applies to the next browser task"),
+            "{message}"
+        );
+        assert!(!message.contains("restart"), "{message}");
+        let warning = ignored_browser_env_warning(true).expect("warning");
+        assert!(
+            warning.contains("applies to the next browser task"),
+            "{warning}"
+        );
+        assert!(!warning.contains("restart"), "{warning}");
     }
 
     #[test]

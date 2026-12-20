@@ -1,34 +1,55 @@
-//! The `obscura serve` child process: spawn, readiness, and guaranteed
-//! teardown. Linux only (the parent module is `#[cfg(target_os = "linux")]`).
+//! The `obscura serve` engine, run as a per-task transient systemd unit
+//! (`systemd-run --quiet --collect --service-type=exec
+//! --unit=huginn-obscura-<id>`), with its own dynamic user, filesystem and
+//! network sandbox. Linux only (the parent module is
+//! `#[cfg(target_os = "linux")]`).
 
 use std::fmt;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 
-use std::process::Stdio;
-use tokio::net::{TcpListener, TcpStream};
-use tokio::process::Child;
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::process::Command;
 
 use super::ensure_obscura_installed;
 
 /// How long `spawn_obscura` waits for the port to accept connections.
 const PORT_READY_TIMEOUT: Duration = Duration::from_secs(30);
-/// Grace between SIGTERM and SIGKILL when killing the process group.
-const KILL_GRACE: Duration = Duration::from_secs(5);
 /// Poll interval for the port-readiness loop.
 const READY_POLL: Duration = Duration::from_millis(100);
-/// Timeout for the `serve --help` capability probe — a hanging engine must
-/// not block the worker.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often the readiness loop checks whether the unit already failed.
+const STATE_POLL: Duration = Duration::from_millis(500);
+/// Timeout for one `systemctl stop` call.
+const STOP_TIMEOUT: Duration = Duration::from_secs(15);
+/// Margin added to the task timeout for the unit's `RuntimeMaxSec`.
+const RUNTIME_MAX_MARGIN_SECS: u64 = 30;
 
-/// Default per-worker memory cap (MB) passed to Obscura
-/// (`--worker-max-rss`). The flag only takes effect with `--workers > 1`,
-/// so the spawn always passes `--workers 2`.
+/// Neutral in-unit path where the pinned engine version directory is exposed
+/// read-only (the worker's install/state directories stay inaccessible).
+const ENGINE_BIND_PATH: &str = "/run/huginn-obscura-engine";
+
+/// Default per-worker memory cap (MB), applied as systemd `MemoryMax=`.
+/// `HUGINN_BROWSER_MAX_RSS_MB` keeps its name and clamping.
 pub(crate) const DEFAULT_MAX_RSS_MB: u64 = 512;
 
+/// Address ranges denied in the default sandbox: loopback, link-local,
+/// private and shared address space (IPv4 and IPv6).
+const DEFAULT_IP_DENY: &str = "127.0.0.0/8 ::1/128 0.0.0.0/8 10.0.0.0/8 \
+     172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 fc00::/7 fe80::/10";
+
+/// When the operator explicitly allows private networking, only the
+/// loopback, unspecified and cloud-metadata ranges stay denied. The task's
+/// own address is still allowed by the per-task `/32` exception.
+const PRIVATE_ALLOWED_IP_DENY: &str = "127.0.0.0/8 ::1/128 0.0.0.0/8 169.254.0.0/16 \
+     100.100.100.200/32 fd00:ec2::254/128 fd20:ce::254/128";
+
 /// Random CDP bearer token: 32 bytes from `/dev/urandom`, hex-encoded (64
-/// chars). Obscura requires ≥ 32 bytes. Never logged, never in Debug.
+/// chars). Obscura requires ≥ 32 bytes. Never logged, never in Debug, never
+/// in argv.
 pub(crate) fn random_cdp_token() -> Result<String, String> {
     let mut bytes = [0u8; 32];
     let mut file = std::fs::File::open("/dev/urandom").map_err(|e| e.to_string())?;
@@ -36,10 +57,16 @@ pub(crate) fn random_cdp_token() -> Result<String, String> {
     Ok(hex::encode(bytes))
 }
 
-/// Parse `HUGINN_BROWSER_MAX_RSS_MB` into a clamped per-worker memory cap.
+fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
+    let mut bytes = [0u8; N];
+    let mut file = std::fs::File::open("/dev/urandom").map_err(|e| e.to_string())?;
+    file.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
+/// Parse `HUGINN_BROWSER_MAX_RSS_MB` into a clamped memory cap.
 /// Unset or unparsable → [`DEFAULT_MAX_RSS_MB`]; out-of-range values are
-/// clamped into 64..=8192 MB (a cap below Obscura's own footprint would kill
-/// the worker on startup, an unbounded one would defeat the flag).
+/// clamped into 64..=8192 MB.
 pub(crate) fn parse_max_rss_mb(raw: Option<&str>) -> u64 {
     let Some(raw) = raw else {
         return DEFAULT_MAX_RSS_MB;
@@ -50,84 +77,95 @@ pub(crate) fn parse_max_rss_mb(raw: Option<&str>) -> u64 {
     }
 }
 
-/// Spawn options. `allow_private_network` lifts Obscura's SSRF guard so it
-/// may navigate to loopback/private addresses — set only when the operator
-/// explicitly opts in via `HUGINN_BROWSER_ALLOW_PRIVATE_NETWORK=1` (dev, and
-/// the E2E test, whose fixture page is served on 127.0.0.1). Production
-/// leaves it unset, so Obscura's SSRF protection stays fully on.
+/// Spawn options. `allow_private_network` comes from the root-only
+/// `worker.json` field `browser_allow_private_network` (CLI
+/// `set-browser-allow-private-network`), never from the hub.
 #[derive(Debug, Clone)]
 pub struct ObscuraSpawn {
     pub allow_private_network: bool,
-    /// Per-worker memory cap (MB) passed as `--worker-max-rss`.
+    /// Per-task memory cap (MB) applied as systemd `MemoryMax=`.
     pub max_rss_mb: u64,
+    /// Whole-task timeout; the unit gets `RuntimeMaxSec` + a margin.
+    pub timeout: Duration,
+    /// Task id used to name the transient unit (validated). Empty generates
+    /// a random id for direct callers/tests.
+    pub task_id: String,
 }
 
 impl Default for ObscuraSpawn {
     fn default() -> Self {
         Self {
-            allow_private_network: std::env::var("HUGINN_BROWSER_ALLOW_PRIVATE_NETWORK")
-                .ok()
-                .is_some_and(|v| v == "1"),
+            allow_private_network: false,
             max_rss_mb: parse_max_rss_mb(
                 std::env::var("HUGINN_BROWSER_MAX_RSS_MB").ok().as_deref(),
             ),
+            timeout: Duration::from_secs(super::DEFAULT_TIMEOUT_SECONDS),
+            task_id: String::new(),
         }
     }
 }
 
-/// A running `obscura serve` child: its own process group, an ephemeral
-/// loopback port, and the bearer token Obscura demands on the WebSocket
-/// handshake.
-///
-/// The token deliberately has NO accessor besides the private borrow the CDP
-/// client takes, and `Debug` redacts it.
+/// The inputs to one transient unit's argv. The token never enters here, so
+/// it can never reach argv.
+pub(crate) struct SandboxSpec {
+    pub unit_short: String,
+    pub engine_dir: PathBuf,
+    pub state_dir: String,
+    pub address: Ipv4Addr,
+    pub port: u16,
+    pub env_file: PathBuf,
+    pub max_rss_mb: u64,
+    pub runtime_max_secs: u64,
+    pub allow_private_network: bool,
+    pub resolvers: Vec<String>,
+}
+
+/// A running `obscura serve` unit: its transient systemd unit, loopback
+/// address/port and bearer token.
 pub struct ObscuraProcess {
-    pub(crate) child: Child,
+    pub(crate) unit_short: String,
+    pub(crate) unit_full: String,
+    pub(crate) address: Ipv4Addr,
     pub(crate) port: u16,
     pub(crate) token: String,
-    /// Set once the child has been REAPED. A reaped child's pid can be
-    /// reused by an unrelated process, and the process-group id with it —
-    /// so the group kill must never run after that point.
-    pub(crate) reaped: bool,
+    pub(crate) stopped: bool,
 }
 
 impl fmt::Debug for ObscuraProcess {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // The token must never reach a log line via a Debug dump.
         f.debug_struct("ObscuraProcess")
+            .field("unit", &self.unit_short)
+            .field("address", &self.address)
             .field("port", &self.port)
-            .field("pid", &self.child.id())
             .finish()
     }
 }
 
 impl Drop for ObscuraProcess {
     fn drop(&mut self) {
-        // Panic safety: Drop cannot await, so reap synchronously. The whole
-        // group gets SIGKILL; kill_on_drop covers the direct child too.
-        //
-        // The group kill is skipped once the child has been reaped: a freed
-        // pid may already belong to an unrelated process, and killing ITS
-        // process group would take down a stranger's processes (the classic
-        // pid-reuse race). While the child is unreaped it is a zombie and
-        // its pid — and therefore the group id — is still reserved, so the
-        // kill is safe.
-        if self.reaped {
+        if self.stopped {
             return;
         }
-        if let Some(pid) = self.child.id() {
-            // Negative pid addresses the process group (process_group(0)).
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGKILL);
-            }
-        }
+        self.stopped = true;
+        let unit = self.unit_full.clone();
+        // Drop cannot await and must not block the tokio runtime: stop the
+        // unit from a detached OS thread.
+        std::thread::spawn(move || {
+            let _ = std::process::Command::new("systemctl")
+                .args(["stop", &unit])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        });
     }
 }
 
 impl ObscuraProcess {
-    /// The browser-level CDP WebSocket endpoint (loopback only).
+    /// The browser-level CDP WebSocket endpoint (task loopback address only).
     pub(crate) fn ws_url(&self) -> String {
-        format!("ws://127.0.0.1:{}/devtools/browser", self.port)
+        format!("ws://{}:{}/devtools/browser", self.address, self.port)
     }
 
     /// The bearer token for the CDP handshake (never logged; never returned
@@ -136,141 +174,398 @@ impl ObscuraProcess {
         &self.token
     }
 
-    /// Graceful shutdown: SIGTERM the whole process group, wait up to
-    /// [`KILL_GRACE`], then SIGKILL the group. Consumes `self` so the task
-    /// handler cannot forget it; the `Drop` impl is the backstop.
-    ///
-    /// The child's exit is detected WITHOUT reaping it (`waitid` +
-    /// `WNOWAIT`): a reaped pid can be handed to another process, and the
-    /// process-group id with it — the final group kill would then hit an
-    /// unrelated process group. The child is reaped only after the group
-    /// has been killed.
+    /// The task's private loopback address (also bound as the worker's
+    /// connection source so the unit's network filter accepts it).
+    pub(crate) fn address(&self) -> Ipv4Addr {
+        self.address
+    }
+
+    /// MainPID of the unit (from systemd), for E2E sandbox checks.
+    #[cfg(test)]
+    pub(crate) async fn main_pid(&self) -> Option<u32> {
+        unit_main_pid(&self.unit_full).await
+    }
+
+    /// Graceful shutdown: `systemctl stop` the unit (KillMode=control-group).
     pub async fn kill(mut self) {
-        let pid = self.child.id();
-        if let Some(pid) = pid {
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGTERM);
-            }
-        }
-        let deadline = tokio::time::Instant::now() + KILL_GRACE;
-        loop {
-            match pid {
-                Some(pid) if exited_without_reaping(pid) => break, // the child is gone
-                Some(_) => {}
-                None => break,
-            }
-            if tokio::time::Instant::now() >= deadline {
-                break;
-            }
-            tokio::time::sleep(READY_POLL).await;
-        }
-        if let Some(pid) = pid {
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGKILL);
-            }
-        }
-        let _ = self.child.wait().await;
-        self.reaped = true;
+        let stopped = stop_unit(&self.unit_full).await;
+        self.stopped = stopped;
     }
 }
 
-/// Whether `pid` has exited, WITHOUT reaping it: the pid (and therefore the
-/// process-group id) stays reserved while the child is a zombie, so a group
-/// kill aimed at it cannot land on an unrelated process.
-///
-/// The check is thread-agnostic: `waitid()` only sees the children of the
-/// CALLING thread (the engine is spawned and killed from different tokio
-/// tasks), so the exit is read from `/proc/<pid>/stat` instead — a child
-/// that exited but was not reaped is a zombie, and its state says so.
-fn exited_without_reaping(pid: u32) -> bool {
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(stat) => {
-            let state = stat
-                .rsplit_once(')')
-                .and_then(|(_, rest)| rest.split_whitespace().next())
-                .unwrap_or_default();
-            // Z = zombie (exited, not reaped), X = dead.
-            matches!(state, "Z" | "X" | "x")
+// ---------------------------------------------------------------------------
+// Sandbox prerequisites
+// ---------------------------------------------------------------------------
+
+/// Pure prerequisite check (unit-tested): systemd must be booted, `systemd-run`
+/// must exist and cgroup v2 must be mounted. There is never a direct-spawn
+/// fallback.
+pub(crate) fn check_sandbox_support(
+    systemd_system_dir: &Path,
+    systemd_run: Option<&Path>,
+    cgroup_v2: bool,
+) -> Result<(), String> {
+    if !systemd_system_dir.is_dir() {
+        return Err(format!(
+            "browser sandbox requires systemd ({} is missing); refusing to run the \
+             browser engine unsandboxed",
+            systemd_system_dir.display()
+        ));
+    }
+    if systemd_run.is_none() {
+        return Err(
+            "browser sandbox requires systemd-run (not found in PATH); refusing to run \
+             the browser engine unsandboxed"
+                .to_owned(),
+        );
+    }
+    if !cgroup_v2 {
+        return Err(
+            "browser sandbox requires cgroup v2 (unified hierarchy not mounted at \
+             /sys/fs/cgroup); refusing to run the browser engine unsandboxed"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn find_systemd_run() -> Option<PathBuf> {
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join("systemd-run");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
-        // No /proc entry: the child is gone (reaped) — treat it as exited.
-        Err(_) => exited_without_reaping_waitid(pid),
+    }
+    for fallback in ["/usr/bin/systemd-run", "/bin/systemd-run"] {
+        let path = PathBuf::from(fallback);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn cgroup_v2_mounted() -> bool {
+    const CGROUP2_SUPER_MAGIC: i64 = 0x6367_7270;
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statfs(c"/sys/fs/cgroup".as_ptr(), &mut stat) };
+    rc == 0 && stat.f_type as i64 == CGROUP2_SUPER_MAGIC
+}
+
+fn require_sandbox_support() -> Result<PathBuf, String> {
+    let run = find_systemd_run();
+    check_sandbox_support(
+        Path::new("/run/systemd/system"),
+        run.as_deref(),
+        cgroup_v2_mounted(),
+    )?;
+    Ok(run.expect("checked above"))
+}
+
+// ---------------------------------------------------------------------------
+// Addresses, unit names, resolvers
+// ---------------------------------------------------------------------------
+
+/// Map 24 random bits into the low 22 bits of 127.64.0.0/10 (second octet
+/// 64..=127, never 127.0.0.x).
+pub(crate) fn loopback_from_random(bytes: [u8; 3]) -> Ipv4Addr {
+    let raw = ((bytes[0] as u32) << 16) | ((bytes[1] as u32) << 8) | bytes[2] as u32;
+    let value = raw & 0x003F_FFFF;
+    let second = 64 + ((value >> 16) & 0x3F) as u8;
+    let third = ((value >> 8) & 0xFF) as u8;
+    let fourth = (value & 0xFF) as u8;
+    Ipv4Addr::new(127, second, third, fourth)
+}
+
+pub(crate) fn random_task_loopback() -> Result<Ipv4Addr, String> {
+    Ok(loopback_from_random(random_bytes::<3>()?))
+}
+
+fn validate_task_id(task_id: &str) -> Result<(), String> {
+    if task_id.is_empty()
+        || task_id.len() > 128
+        || !task_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(format!(
+            "invalid browser task id {task_id:?}: expected 1-128 characters [A-Za-z0-9_-]"
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn unit_short_name(task_id: &str) -> Result<String, String> {
+    validate_task_id(task_id)?;
+    Ok(format!("huginn-obscura-{task_id}"))
+}
+
+fn resolve_unit_short(task_id: &str) -> Result<String, String> {
+    if task_id.is_empty() {
+        let bytes = random_bytes::<8>()?;
+        Ok(format!("huginn-obscura-{}", hex::encode(bytes)))
+    } else {
+        unit_short_name(task_id)
     }
 }
 
-/// Fallback for systems without /proc: `waitid` + `WNOWAIT` reports the
-/// exit without reaping the child.
-fn exited_without_reaping_waitid(pid: u32) -> bool {
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    let rc = unsafe {
-        libc::waitid(
-            libc::P_PID,
-            pid as libc::id_t,
-            &mut info,
-            libc::WEXITED | libc::WNOWAIT,
-        )
-    };
-    if rc == 0 {
-        return true;
-    }
-    // ECHILD: the child was already reaped (nothing of ours is left to
-    // kill) — treat it as exited.
-    let err = std::io::Error::last_os_error();
-    err.raw_os_error() == Some(libc::ECHILD)
-}
-
-// --- CDP port ownership ----------------------------------------------------
-//
-// The CDP port is picked by binding an ephemeral socket and closing it, so
-// there is a window in which a local attacker can take (or share, with
-// SO_REUSEPORT) the port. The worker would then drive a stranger's CDP
-// server and report its answers as the task result. These helpers answer
-// "who listens on this loopback port?" straight from /proc.
-
-/// The process groups of every process listening on `127.0.0.1:port`.
-///
-/// Returns None when the answer cannot be determined (no /proc, no
-/// permission) — the caller then skips the check rather than failing a
-/// healthy browser task.
-pub(crate) fn cdp_port_owners(port: u16) -> Option<Vec<u32>> {
-    let inodes = listening_socket_inodes(port)?;
-    let mut owners = Vec::new();
-    for inode in inodes {
-        let Some(pid) = pid_of_socket_inode(inode) else {
+/// Parse `nameserver` entries from /etc/resolv.conf into CIDR `/32` or `/128`
+/// allow-list entries.
+pub(crate) fn parse_resolv_conf(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.split(['#', ';']).next().unwrap_or("");
+        let mut parts = line.split_whitespace();
+        if parts.next() != Some("nameserver") {
+            continue;
+        }
+        let Some(token) = parts.next() else {
             continue;
         };
-        if let Some(pgid) = process_group_of(pid) {
-            owners.push(pgid);
+        let Ok(ip) = token.parse::<IpAddr>() else {
+            continue;
+        };
+        let cidr = match ip {
+            IpAddr::V4(_) => format!("{ip}/32"),
+            IpAddr::V6(_) => format!("{ip}/128"),
+        };
+        if !out.contains(&cidr) {
+            out.push(cidr);
         }
     }
-    Some(owners)
+    out
 }
 
-/// The inodes of every LISTEN socket bound to 127.0.0.1:port (from
-/// /proc/net/tcp).
-pub(crate) fn listening_socket_inodes(port: u16) -> Option<Vec<u64>> {
+fn system_resolvers() -> Vec<String> {
+    std::fs::read_to_string("/etc/resolv.conf")
+        .map(|text| parse_resolv_conf(&text))
+        .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// Transient-unit argv + environment file
+// ---------------------------------------------------------------------------
+
+fn quote_systemd_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    if text
+        .chars()
+        .any(|c| c.is_whitespace() || c == '"' || c == '\\')
+    {
+        format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        text
+    }
+}
+
+fn inaccessible_paths(state_dir: &str) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut add = |p: PathBuf| {
+        if !paths.contains(&p) {
+            paths.push(p);
+        }
+    };
+    add(PathBuf::from("/etc/huginn"));
+    add(PathBuf::from("/etc/huginn/worker.json"));
+    if !state_dir.is_empty() {
+        let dir = PathBuf::from(state_dir);
+        let config = dir.join("worker.json");
+        add(dir);
+        add(config);
+    }
+    paths
+}
+
+/// Build the exact `systemd-run` argv for one task. The token never enters
+/// the argv.
+pub(crate) fn build_launch_plan(spec: &SandboxSpec) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "--quiet".into(),
+        "--collect".into(),
+        "--service-type=exec".into(),
+        format!("--unit={}", spec.unit_short),
+    ];
+
+    let inaccessible = inaccessible_paths(&spec.state_dir)
+        .iter()
+        .map(|p| format!("-{}", quote_systemd_path(p)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let bind = format!(
+        "{}:{}",
+        quote_systemd_path(&spec.engine_dir),
+        ENGINE_BIND_PATH
+    );
+    let mut allow = vec![format!("{}/32", spec.address)];
+    allow.extend(spec.resolvers.iter().cloned());
+    let deny = if spec.allow_private_network {
+        PRIVATE_ALLOWED_IP_DENY
+    } else {
+        DEFAULT_IP_DENY
+    };
+
+    let properties = [
+        "DynamicUser=yes".to_owned(),
+        "NoNewPrivileges=yes".to_owned(),
+        "CapabilityBoundingSet=".to_owned(),
+        "AmbientCapabilities=".to_owned(),
+        "ProtectSystem=strict".to_owned(),
+        "ProtectHome=yes".to_owned(),
+        "PrivateTmp=yes".to_owned(),
+        "PrivateDevices=yes".to_owned(),
+        "ProtectKernelTunables=yes".to_owned(),
+        "ProtectKernelModules=yes".to_owned(),
+        "ProtectKernelLogs=yes".to_owned(),
+        "ProtectControlGroups=yes".to_owned(),
+        "ProtectProc=invisible".to_owned(),
+        "ProtectClock=yes".to_owned(),
+        "ProtectHostname=yes".to_owned(),
+        "RestrictNamespaces=yes".to_owned(),
+        "RestrictSUIDSGID=yes".to_owned(),
+        "RestrictRealtime=yes".to_owned(),
+        "LockPersonality=yes".to_owned(),
+        "SystemCallFilter=@system-service".to_owned(),
+        "SystemCallArchitectures=native".to_owned(),
+        "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6".to_owned(),
+        format!("InaccessiblePaths={inaccessible}"),
+        format!("BindReadOnlyPaths={bind}"),
+        format!("EnvironmentFile={}", quote_systemd_path(&spec.env_file)),
+        format!("MemoryMax={}M", spec.max_rss_mb),
+        "MemorySwapMax=0".to_owned(),
+        "TasksMax=256".to_owned(),
+        format!("RuntimeMaxSec={}s", spec.runtime_max_secs),
+        "KillMode=control-group".to_owned(),
+        format!("IPAddressAllow={}", allow.join(" ")),
+        format!("IPAddressDeny={deny}"),
+    ];
+    for property in properties {
+        args.push(format!("--property={property}"));
+    }
+    if spec.allow_private_network {
+        args.push("--setenv=OBSCURA_ALLOW_PRIVATE_NETWORK=1".into());
+    }
+    args.push("--".into());
+    // systemd-run validates the command on the host filesystem before the
+    // unit's mount namespace exists; /usr/bin/env is present on the host and
+    // execs the bind-mounted engine inside the sandbox.
+    args.push("/usr/bin/env".into());
+    args.push(format!("{ENGINE_BIND_PATH}/obscura"));
+    args.extend(
+        [
+            "serve",
+            "--host",
+            &spec.address.to_string(),
+            "--port",
+            &spec.port.to_string(),
+            "--workers",
+            "1",
+            "--max-connections",
+            "4",
+        ]
+        .iter()
+        .map(|s| s.to_string()),
+    );
+
+    args
+}
+
+/// Root-owned 0700 directory under /run holding a 0600 EnvironmentFile. The
+/// token never reaches `--setenv` (visible in `systemctl show`). Both the file
+/// and its directory are removed as soon as the unit is launched, and on
+/// every error path through `Drop`.
+pub(crate) struct EnvFile {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+impl EnvFile {
+    pub(crate) fn create(parent: &Path, token: &str) -> Result<Self, String> {
+        let suffix = hex::encode(random_bytes::<8>()?);
+        let dir = parent.join(format!("huginn-obscura-env-{suffix}"));
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder
+            .create(&dir)
+            .map_err(|e| format!("create {}: {e}", dir.display()))?;
+        if let Err(e) = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)) {
+            let _ = std::fs::remove_dir(&dir);
+            return Err(format!("chmod {}: {e}", dir.display()));
+        }
+        let path = dir.join("env");
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(e) => {
+                let _ = std::fs::remove_dir(&dir);
+                return Err(format!("create {}: {e}", path.display()));
+            }
+        };
+        if let Err(e) = file.write_all(format!("OBSCURA_CDP_TOKEN={token}\n").as_bytes()) {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_dir(&dir);
+            return Err(format!("write {}: {e}", path.display()));
+        }
+        Ok(Self { dir, path })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn cleanup(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
+impl Drop for EnvFile {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CDP port ownership by unit
+// ---------------------------------------------------------------------------
+
+/// The inodes of every LISTEN socket bound to `address:port` (from
+/// /proc/net/tcp, which stores IPv4 addresses little-endian in hex).
+pub(crate) fn listening_socket_inodes(address: Ipv4Addr, port: u16) -> Option<Vec<u64>> {
     let table = std::fs::read_to_string("/proc/net/tcp").ok()?;
-    let wanted = format!("0100007F:{port:04X}");
+    let wanted = format!("{:08X}:{port:04X}", u32::from_le_bytes(address.octets()));
     let mut inodes = Vec::new();
     for line in table.lines().skip(1) {
         let f: Vec<&str> = line.split_whitespace().collect();
         if f.len() < 10 {
             continue;
         }
-        // f[1] = local address, f[3] = state (0A = LISTEN), f[9] = inode.
         if f[1] != wanted || f[3] != "0A" {
             continue;
         }
         if let Ok(inode) = f[9].parse::<u64>() {
-            inodes.push(inode);
+            if !inodes.contains(&inode) {
+                inodes.push(inode);
+            }
         }
     }
     Some(inodes)
 }
 
-/// The pid holding a socket with that inode (scan /proc/<pid>/fd).
-pub(crate) fn pid_of_socket_inode(inode: u64) -> Option<u32> {
+/// All pids holding a socket with that inode (scan /proc/<pid>/fd). Returns
+/// None when /proc cannot be enumerated at all.
+pub(crate) fn pids_of_socket_inode(inode: u64) -> Option<Vec<u32>> {
     let wanted = format!("socket:[{inode}]");
-    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+    let entries = std::fs::read_dir("/proc").ok()?;
+    let mut pids = Vec::new();
+    for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         let Ok(pid) = name.parse::<u32>() else {
@@ -281,34 +576,265 @@ pub(crate) fn pid_of_socket_inode(inode: u64) -> Option<u32> {
         };
         for fd in fds.flatten() {
             if let Ok(link) = std::fs::read_link(fd.path()) {
-                if link.to_string_lossy() == wanted {
-                    return Some(pid);
+                if link.to_string_lossy() == wanted && !pids.contains(&pid) {
+                    pids.push(pid);
                 }
             }
+        }
+    }
+    Some(pids)
+}
+
+/// Whether a pid's cgroup line names `unit_full` as a suffix path component.
+pub(crate) fn cgroup_names_unit(cgroup_text: &str, unit_full: &str) -> bool {
+    let suffix = format!("/{unit_full}");
+    cgroup_text.lines().any(|line| {
+        let path = line.rsplit_once(':').map(|(_, p)| p).unwrap_or(line);
+        path == suffix || path.ends_with(&suffix)
+    })
+}
+
+/// Ok(true) when pid belongs to the unit (MainPID or cgroup), Ok(false) when
+/// it is definitely foreign, Err when membership cannot be determined.
+fn pid_unit_membership(pid: u32, unit_full: &str, main_pid: Option<u32>) -> Result<bool, String> {
+    if main_pid == Some(pid) {
+        return Ok(true);
+    }
+    let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+        .map_err(|e| format!("cannot read /proc/{pid}/cgroup: {e}"))?;
+    Ok(cgroup_names_unit(&cgroup, unit_full))
+}
+
+/// Verify every listening socket on `address:port` belongs to `unit_full`
+/// (MainPID via systemd, or the unit's cgroup). An unknown answer fails.
+pub(crate) fn verify_port_ownership(
+    address: Ipv4Addr,
+    port: u16,
+    unit_full: &str,
+    main_pid: Option<u32>,
+) -> Result<(), String> {
+    let inodes = listening_socket_inodes(address, port).ok_or_else(|| {
+        format!("cannot verify the CDP port {address}:{port}: /proc/net/tcp is unreadable")
+    })?;
+    if inodes.is_empty() {
+        return Err(format!(
+            "cannot verify the CDP port {address}:{port}: no listening socket is visible"
+        ));
+    }
+    let mut saw_owner = false;
+    for inode in inodes {
+        let pids = pids_of_socket_inode(inode).ok_or_else(|| {
+            format!(
+                "cannot verify the CDP port {address}:{port}: /proc cannot be scanned for socket inode {inode}"
+            )
+        })?;
+        if pids.is_empty() {
+            return Err(format!(
+                "cannot verify the CDP port {address}:{port}: no process owns socket inode {inode}"
+            ));
+        }
+        for pid in pids {
+            saw_owner = true;
+            match pid_unit_membership(pid, unit_full, main_pid) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(format!(
+                        "the CDP port {address}:{port} is held by a foreign process \
+                         (pid {pid}, unit {unit_full}) — refusing to talk to it"
+                    ));
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "cannot verify the CDP port {address}:{port}: {e} \
+                         (refusing to talk to an unknown owner)"
+                    ));
+                }
+            }
+        }
+    }
+    if !saw_owner {
+        return Err(format!(
+            "cannot verify the CDP port {address}:{port}: no owner was resolved"
+        ));
+    }
+    Ok(())
+}
+
+/// Probe whether the unit's network filter is active by trying a TCP
+/// connection from `127.0.0.1` to the task address. With the BPF filter in
+/// place the packet is dropped, so a timeout or error is expected. A
+/// successful connection means the filter is missing: fail closed.
+pub(crate) async fn verify_network_filter(address: Ipv4Addr, port: u16) -> Result<(), String> {
+    match connect_from_timeout(
+        Ipv4Addr::LOCALHOST,
+        address,
+        port,
+        Duration::from_millis(300),
+    )
+    .await
+    {
+        Ok(_stream) => Err(
+            "browser sandbox network filter is not active on this host; refusing to run the \
+             browser engine"
+                .to_owned(),
+        ),
+        Err(_) => Ok(()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// systemd helpers
+// ---------------------------------------------------------------------------
+
+fn parse_systemctl_value(output: &str, key: &str) -> Option<String> {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(value) = trimmed.strip_prefix(&format!("{key}=")) {
+        return Some(value.trim().to_owned());
+    }
+    if !trimmed.contains('=') && !trimmed.contains('\n') {
+        return Some(trimmed.to_owned());
+    }
+    for line in trimmed.lines() {
+        if let Some(value) = line.trim().strip_prefix(&format!("{key}=")) {
+            return Some(value.trim().to_owned());
         }
     }
     None
 }
 
-/// The process group of a pid (from /proc/<pid>/stat). The `comm` field may
-/// contain spaces and parentheses, so the fields are taken after the LAST
-/// ')': state, ppid, pgrp, …
-pub(crate) fn process_group_of(pid: u32) -> Option<u32> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let after_comm = stat.rsplit_once(')')?.1;
-    let mut fields = after_comm.split_whitespace();
-    let _state = fields.next()?;
-    let _ppid = fields.next()?;
-    fields.next()?.parse().ok()
+async fn unit_main_pid(unit_full: &str) -> Option<u32> {
+    let out = tokio::time::timeout(
+        Duration::from_secs(5),
+        Command::new("systemctl")
+            .args(["show", "--property=MainPID", "--value", unit_full])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let raw = parse_systemctl_value(&text, "MainPID")?;
+    match raw.parse::<u32>().ok()? {
+        0 => None,
+        pid => Some(pid),
+    }
 }
 
-/// Pick a free ephemeral port by binding to 127.0.0.1:0 and closing the
-/// listener. If Obscura loses the race for it, it exits during the readiness
-/// wait and the spawn fails loudly — never silently reuses a stranger's port.
-async fn ephemeral_port() -> Result<u16, String> {
-    let listener = TcpListener::bind(("127.0.0.1", 0))
+async fn unit_active_state(unit_full: &str) -> Option<String> {
+    let out = tokio::time::timeout(
+        Duration::from_secs(5),
+        Command::new("systemctl")
+            .args(["show", "--property=ActiveState", "--value", unit_full])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_systemctl_value(&String::from_utf8_lossy(&out.stdout), "ActiveState")
+}
+
+async fn stop_unit(unit_full: &str) -> bool {
+    match tokio::time::timeout(
+        STOP_TIMEOUT,
+        Command::new("systemctl")
+            .args(["stop", unit_full])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status(),
+    )
+    .await
+    {
+        Ok(Ok(status)) => status.success(),
+        _ => false,
+    }
+}
+
+fn parse_stale_units(listing: &str) -> Vec<String> {
+    let mut units = Vec::new();
+    for line in listing.lines() {
+        for token in line.split_whitespace() {
+            let Some(rest) = token.strip_prefix("huginn-obscura-") else {
+                continue;
+            };
+            let Some(segment) = rest.strip_suffix(".service") else {
+                continue;
+            };
+            if segment.is_empty()
+                || segment.len() > 128
+                || !segment
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                continue;
+            }
+            let unit = token.to_owned();
+            if !units.contains(&unit) {
+                units.push(unit);
+            }
+            break;
+        }
+    }
+    units
+}
+
+/// Stop any leftover `huginn-obscura-*` transient units at worker startup.
+/// Best effort: absent systemd means there is nothing to stop.
+pub async fn cleanup_stale_units() {
+    if !Path::new("/run/systemd/system").is_dir() {
+        return;
+    }
+    let output = tokio::time::timeout(
+        Duration::from_secs(10),
+        Command::new("systemctl")
+            .args([
+                "list-units",
+                "--type=service",
+                "--all",
+                "--no-legend",
+                "--plain",
+                "huginn-obscura-*.service",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output(),
+    )
+    .await;
+    let Ok(Ok(output)) = output else { return };
+    if !output.status.success() {
+        return;
+    }
+    let listing = String::from_utf8_lossy(&output.stdout);
+    for unit in parse_stale_units(&listing) {
+        let _ = stop_unit(&unit).await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Spawn
+// ---------------------------------------------------------------------------
+
+/// Pick a free ephemeral port on the task's own loopback address.
+async fn ephemeral_port(address: Ipv4Addr) -> Result<u16, String> {
+    let listener = TcpListener::bind((address, 0))
         .await
-        .map_err(|e| format!("pick ephemeral port: {e}"))?;
+        .map_err(|e| format!("pick ephemeral port on {address}: {e}"))?;
     let port = listener
         .local_addr()
         .map_err(|e| format!("read ephemeral port: {e}"))?
@@ -316,139 +842,178 @@ async fn ephemeral_port() -> Result<u16, String> {
     Ok(port)
 }
 
-/// Whether the installed engine's `serve` supports `--worker-max-rss`.
-/// The pinned v0.2.4 release predates the flag (it exists on Obscura's main
-/// but shipped in no release yet); passing an unknown flag makes clap exit
-/// with status 2, so the flag is probed from `serve --help` and the result
-/// cached per binary path — a future pinned release gets the memory cap
-/// applied automatically, with no worker change.
-async fn supports_worker_max_rss(bin: &std::path::Path) -> bool {
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, bool>>,
-    > = std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    if let Some(known) = cache.lock().unwrap().get(bin) {
-        return *known;
-    }
-    let supported = tokio::time::timeout(
-        PROBE_TIMEOUT,
-        Command::new(bin)
-            .args(["serve", "--help"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output(),
-    )
-    .await
-    .ok()
-    .and_then(|out| out.ok())
-    .map(|out| {
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        out.status.success() && text.contains("--worker-max-rss")
-    })
-    .unwrap_or(false);
-    cache.lock().unwrap().insert(bin.to_path_buf(), supported);
-    supported
+async fn connect_from(
+    source: Ipv4Addr,
+    destination: Ipv4Addr,
+    port: u16,
+) -> Result<TcpStream, String> {
+    connect_from_timeout(source, destination, port, Duration::from_millis(500)).await
 }
 
-/// Spawn `obscura serve --port <ephemeral> --workers 2 --max-connections 4`
-/// (plus `--worker-max-rss <MB>` when the installed engine supports the flag)
-/// with a random CDP bearer token, its own process group, and
-/// `kill_on_drop`. `state_dir` widens the install search (see
-/// [`ensure_obscura_installed`]). Waits until the port accepts connections
-/// (or the child dies / the readiness window elapses).
-///
-/// Resource bounds: `--workers 2` bounds the parallel V8 worker processes
-/// (and is the prerequisite for the recycle flags), `--max-connections 4`
-/// bounds the live CDP connection threads (the worker opens exactly one),
-/// and `--worker-max-rss` caps each worker's memory — but the pinned
-/// v0.2.4 release predates that flag, so it is passed only when the
-/// installed binary's `serve --help` advertises it (probed once per binary
-/// path; a future pinned release picks the cap up automatically). The
-/// whole-task timeout stays enforced by the worker — `obscura serve` has no
-/// global timeout flag of its own.
-pub async fn spawn_obscura(opts: ObscuraSpawn, state_dir: &str) -> Result<ObscuraProcess, String> {
-    let bin = ensure_obscura_installed(state_dir)?;
-    let port = ephemeral_port().await?;
-    let token = random_cdp_token()?;
+async fn connect_from_timeout(
+    source: Ipv4Addr,
+    destination: Ipv4Addr,
+    port: u16,
+    timeout: Duration,
+) -> Result<TcpStream, String> {
+    let socket = TcpSocket::new_v4().map_err(|e| format!("create tcp socket: {e}"))?;
+    socket
+        .bind(SocketAddr::new(IpAddr::V4(source), 0))
+        .map_err(|e| format!("bind source {source}: {e}"))?;
+    tokio::time::timeout(
+        timeout,
+        socket.connect(SocketAddr::new(IpAddr::V4(destination), port)),
+    )
+    .await
+    .map_err(|_| format!("connect {destination}:{port} timed out"))?
+    .map_err(|e| format!("connect {destination}:{port}: {e}"))
+}
 
-    // Pure argv — never a shell. The only interpolated values are the port
-    // and the caps we just picked; the token rides in the environment, not
-    // argv (it would be visible in /proc/<pid>/cmdline otherwise).
-    let mut cmd = Command::new(&bin);
-    cmd.args([
-        "serve",
-        "--port",
-        &port.to_string(),
-        "--workers",
-        "2",
-        "--max-connections",
-        "4",
-    ]);
-    if supports_worker_max_rss(&bin).await {
-        cmd.arg("--worker-max-rss").arg(opts.max_rss_mb.to_string());
-    }
-    cmd.env("OBSCURA_CDP_TOKEN", &token)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .kill_on_drop(true);
-    if opts.allow_private_network {
-        cmd.env("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
-    }
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("spawn {}: {e}", bin.display()))?;
-    let mut proc = ObscuraProcess {
-        child,
+/// Start `obscura serve --host <task-address> --port <ephemeral> --workers 1
+/// --max-connections 4` inside a transient systemd unit. `state_dir` widens
+/// the install search (see [`ensure_obscura_installed`]). Waits until the
+/// task address accepts connections and verifies the listening socket belongs
+/// to this unit. Every failure stops the unit and removes the token file.
+pub async fn spawn_obscura(opts: ObscuraSpawn, state_dir: &str) -> Result<ObscuraProcess, String> {
+    spawn_obscura_in(opts, state_dir, Path::new("/run")).await
+}
+
+pub(crate) async fn spawn_obscura_in(
+    opts: ObscuraSpawn,
+    state_dir: &str,
+    env_parent: &Path,
+) -> Result<ObscuraProcess, String> {
+    let systemd_run = require_sandbox_support()?;
+    let unit_short = resolve_unit_short(&opts.task_id)?;
+    let bin = ensure_obscura_installed(state_dir)?;
+    let engine_dir = bin
+        .parent()
+        .ok_or_else(|| {
+            format!(
+                "obscura binary path {} has no parent directory",
+                bin.display()
+            )
+        })?
+        .to_path_buf();
+    let address = random_task_loopback()?;
+    let port = ephemeral_port(address).await?;
+    let token = random_cdp_token()?;
+    let mut env_file = EnvFile::create(env_parent, &token)?;
+    let unit_full = format!("{unit_short}.service");
+    // Arm Drop before launching the unit: cancelling the future during
+    // startup still stops the transient unit.
+    let process = ObscuraProcess {
+        unit_short: unit_short.clone(),
+        unit_full: unit_full.clone(),
+        address,
         port,
         token,
-        reaped: false,
+        stopped: false,
     };
+    let runtime_max_secs = opts
+        .timeout
+        .as_secs()
+        .max(1)
+        .saturating_add(RUNTIME_MAX_MARGIN_SECS);
+    let spec = SandboxSpec {
+        unit_short: unit_short.clone(),
+        engine_dir,
+        state_dir: state_dir.to_owned(),
+        address,
+        port,
+        env_file: env_file.path().to_path_buf(),
+        max_rss_mb: opts.max_rss_mb,
+        runtime_max_secs,
+        allow_private_network: opts.allow_private_network,
+        resolvers: system_resolvers(),
+    };
+    let args = build_launch_plan(&spec);
+    let output = Command::new(&systemd_run)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .await;
+    // systemd-run has loaded the environment file by the time it returns;
+    // remove the token immediately (and on error paths via Drop as well).
+    env_file.cleanup();
+    let output = match output {
+        Ok(output) => output,
+        Err(e) => {
+            process.kill().await;
+            return Err(format!("run systemd-run for {unit_short}: {e}"));
+        }
+    };
+    if !output.status.success() {
+        let message = format!(
+            "browser sandbox could not start {unit_short} (systemd-run {}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        process.kill().await;
+        return Err(message);
+    }
 
-    // Wait for the port to accept TCP connections.
     let deadline = tokio::time::Instant::now() + PORT_READY_TIMEOUT;
+    let mut last_state_check = tokio::time::Instant::now();
     loop {
-        if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
-            // The CDP port was picked by binding an ephemeral socket and
-            // closing it: a LOCAL attacker can win that race and hold the
-            // port (or share it with SO_REUSEPORT), and the worker would
-            // then talk to a stranger's server and report attacker-chosen
-            // page content. The listening socket(s) must belong to our own
-            // process group — the child was spawned as a group leader, so
-            // its descendants inherit the group.
-            if let Some(owners) = cdp_port_owners(port) {
-                let ours = proc.child.id().unwrap_or(0);
-                if let Some(foreign) = owners.iter().find(|pgid| **pgid != ours) {
-                    return Err(format!(
-                        "the CDP port {port} is held by a foreign process (pgid {foreign}) — \
-                         refusing to talk to it"
-                    ));
+        if connect_from(address, address, port).await.is_ok() {
+            let main_pid = unit_main_pid(&unit_full).await;
+            match verify_port_ownership(address, port, &unit_full, main_pid) {
+                Ok(()) => {
+                    if let Err(e) = verify_network_filter(address, port).await {
+                        process.kill().await;
+                        return Err(e);
+                    }
+                    return Ok(process);
+                }
+                Err(e) => {
+                    process.kill().await;
+                    return Err(e);
                 }
             }
-            return Ok(proc);
         }
-        match proc.child.try_wait() {
-            Ok(Some(status)) => {
-                return Err(format!(
-                    "obscura exited during startup (status {status}); \
-                     is the binary compatible with this system?"
-                ))
+        if last_state_check.elapsed() >= STATE_POLL {
+            last_state_check = tokio::time::Instant::now();
+            if let Some(state) = unit_active_state(&unit_full).await {
+                if matches!(state.as_str(), "failed" | "inactive" | "deactivating") {
+                    let message = format!(
+                        "obscura unit {unit_short} exited during startup (state: {state}); \
+                         is the binary compatible with this system?"
+                    );
+                    process.kill().await;
+                    return Err(message);
+                }
             }
-            Ok(None) => {}
-            Err(e) => return Err(format!("obscura process error: {e}")),
         }
         if tokio::time::Instant::now() >= deadline {
-            return Err(format!(
+            let message = format!(
                 "obscura did not become ready within {}s",
                 PORT_READY_TIMEOUT.as_secs()
-            ));
+            );
+            process.kill().await;
+            return Err(message);
         }
         tokio::time::sleep(READY_POLL).await;
+    }
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    #[test]
+    fn stale_unit_listing_is_strictly_validated() {
+        let listing = "\
+huginn-obscura-abc123.service loaded active running Obscura ...\n\
+huginn-obscura-other.service loaded failed failed ...\n\
+huginn-obscura-bad/path.service loaded active running ...\n\
+another.service loaded active running ...\n";
+        assert_eq!(
+            super::parse_stale_units(listing),
+            vec![
+                "huginn-obscura-abc123.service".to_string(),
+                "huginn-obscura-other.service".to_string()
+            ]
+        );
     }
 }

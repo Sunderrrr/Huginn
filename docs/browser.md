@@ -22,7 +22,9 @@ Linux only — Windows VMs answer "not supported".
 ## Prepare a VM
 
 Two admin actions, once per VM. The engine needs glibc ≥ 2.35 (Ubuntu 22.04+,
-Debian 12+, RHEL 9+, Fedora 36+), not Alpine/musl.
+Debian 12+, RHEL 9+, Fedora 36+), not Alpine/musl, and each browser task runs
+inside a transient systemd unit (`systemd-run` and cgroup v2 must be present on
+the worker host).
 
 1. **Enable the capability** — the dashboard toggle, or
    `PUT /api/vms/{id}/browser-enabled {"enabled": true}` (admin only, audited
@@ -82,22 +84,75 @@ Dashboard / MCP agent
    Hub (task type `browser`, audit-logged)
        │  long-poll (existing model)
        ▼
-  Worker spawns `obscura serve` on 127.0.0.1:<ephemeral-port>
-       │  random CDP token, memory-limited, process-group isolated
+  Worker starts one transient systemd unit per task
+  (`huginn-obscura-<task-id>`), engine on a random 127.64.0.0/10 address
+       │  DynamicUser, no capabilities, strict filesystem/network sandbox,
+       │  MemoryMax/MemorySwapMax=0, random CDP token in a 0600 EnvironmentFile
        ▼
-  CDP session: Target → Page.navigate → Input.insertText → Runtime.evaluate
+  CDP session (worker binds its source to the task address)
+       │  Target → Page.navigate → Input.insertText → Runtime.evaluate
        │  → Page.captureScreenshot (PNG → JPEG if needed)
        ▼
   Result submitted to hub (text + screenshot base64, ≤ 1 MiB)
-  Obscura process killed (no orphans)
+  `systemctl stop` of the unit (no orphans)
 ```
 
 The worker never listens for inbound connections — the browser task uses the
-existing long-poll task model. The CDP port is loopback-only with a random
-authentication token, and the engine is bound by `--workers 2` and
-`--max-connections 4`. `--worker-max-rss` is applied when the installed release
-supports the flag (probed from its `serve --help`, the pinned v0.2.4 predates
-it).
+existing long-poll task model. Each task gets its own loopback address drawn
+from `127.64.0.0/10` (never `127.0.0.x`) and its own ephemeral port. The engine
+is started with `--host <address> --port <port> --workers 1
+--max-connections 4`, and the worker also binds its CDP source to that address
+(the unit's network filter only accepts that matching source/destination
+pair). The CDP token is random (`/dev/urandom`, 64 hex chars), never in argv
+or `--setenv`, and lives in a root-only 0600 file in a 0700 `/run` directory
+passed via `EnvironmentFile=`, deleted as soon as the unit is launched and on
+every error path.
+
+The engine requires systemd (`/run/systemd/system`), `systemd-run` and cgroup
+v2. Without them a browser task fails with a clear error and there is no
+direct-spawn fallback. The transient unit sets `DynamicUser=yes`, empty
+capability bounds (`CapabilityBoundingSet=` / `AmbientCapabilities=`),
+`NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`,
+`PrivateTmp=yes`, `PrivateDevices=yes`, kernel/control-group/hostname/clock
+protection, `RestrictNamespaces=yes`, `RestrictSUIDSGID=yes`,
+`RestrictRealtime=yes`, `LockPersonality=yes`,
+`SystemCallFilter=@system-service`, `SystemCallArchitectures=native`,
+`RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`, `TasksMax=256`,
+`KillMode=control-group`, `MemoryMax` (from `HUGINN_BROWSER_MAX_RSS_MB`,
+default 512 MB) and `MemorySwapMax=0`. `MemoryDenyWriteExecute` is
+deliberately NOT set: V8 needs writable+executable memory. `RuntimeMaxSec` is
+the task timeout plus a margin.
+
+The engine binary stays in its install/state directory, which is made
+inaccessible to the unit (`InaccessiblePaths` with the `-` prefix). Only the
+installed version directory is exposed read-only at a neutral path via
+`BindReadOnlyPaths`. `/tmp` and `/var/tmp` are hidden by `PrivateTmp`.
+
+Network policy is enforced by systemd (`IPAddressAllow`/`IPAddressDeny`), not
+only by the engine. After verifying the port, the worker tries a connection
+from `127.0.0.1` to the task address with a 300 ms timeout. With the filter
+active the packet is dropped, and a timeout or error is expected. If the
+connection succeeds, the filter is not active: the worker stops the unit and
+fails the task. By default the unit may reach the public internet plus its own
+`/32` address and the resolvers from `/etc/resolv.conf`. Loopback outside that
+`/32`, private, link-local, shared and cloud-metadata ranges are denied. An
+operator can opt in locally through the root-only `worker.json` field
+`browser_allow_private_network` (default `false`, changed with `huginn-worker
+set-browser-allow-private-network true --state-dir ...`, applies to the next
+browser task, and the hub cannot change it). In that mode `IPAddressDeny`
+keeps only `127.0.0.0/8 ::1/128 0.0.0.0/8 169.254.0.0/16 100.100.100.200/32
+fd00:ec2::254/128 fd20:ce::254/128` denied, so the machine's private address
+is reachable while loopback outside the task's own address and cloud metadata
+stay blocked. `HUGINN_BROWSER_ALLOW_PRIVATE_NETWORK` is no longer read. The
+worker warns at startup if it is still set.
+
+Known limits of this policy:
+
+- the task's own address is allowed, so a compromised engine can reach a VM
+  service listening on `0.0.0.0` through the task address. A service bound to
+  `127.0.0.1` remains unreachable;
+- the allowed DNS resolvers are allowed on all their ports, not only port 53
+  (for example, the web interface of a router that also serves DNS).
 
 Sessions are per-task: each task spawns a fresh engine, executes its steps in
 one tab, and tears everything down. No state (cookies, storage, logged-in
@@ -113,12 +168,14 @@ the worker), so an invalid step never reaches the browser:
 - the **action** must be one of the 17 known ones, and each action's own
   fields must be present (`click` needs a selector, `type` needs a text, `eval`
   needs JavaScript, `scroll` needs a selector or `to`, `set_viewport` needs a
-  width and a height between 200 and 5000 px);
+  width and a height between 200 and 5000 px).
 - the **caps** are the worker's own: selector 512 characters, typed text
   10 KiB, evaluated script 64 KiB, awaited text 512 characters, 20 cookies,
-  URL 2048 characters;
-- the **URL** must be http(s), and the engine refuses private or link-local
-  addresses.
+  URL 2048 characters.
+- the **URL** must be http(s). The unit's `IPAddressDeny` blocks private,
+  link-local, loopback outside the task address and cloud-metadata ranges at
+  the kernel (an operator can allow private LAN addresses locally, see the
+  known limits above).
 
 The hub's validator is the canonical gate: a step it rejects comes back as a
 400 with the reason, instead of being queued and failing on the worker.
@@ -132,15 +189,33 @@ The hub's validator is the canonical gate: a step it rejects comes back as a
   live in the fleet settings (admin-updatable), and the worker refuses any
   download that does not hash to the pin. Version tags are path-safe on both
   sides, so the install directory cannot be escaped.
+- **Sandboxed per-task engine**: each task runs in a transient systemd unit
+  with `DynamicUser=yes`, no capabilities, `NoNewPrivileges=yes`,
+  `ProtectSystem=strict`, kernel/control-group/clock/hostname protection,
+  `SystemCallFilter=@system-service`, a private `/proc`, private devices,
+  private `/tmp` and `/var/tmp`, and `KillMode=control-group`. A page that
+  exploits the engine is an unprivileged dynamic user with `CapEff` 0, not
+  root. The worker config/state is inaccessible and only the engine's version
+  directory is bind-mounted read-only. A missing systemd, `systemd-run` or
+  cgroup v2 fails the task instead of falling back to a direct launch.
 - **SSRF**: the install download rides the updater's allowlist-validated client,
-  and Obscura blocks private addresses with its own protection.
-- **Resource limits**: the engine runs with `--workers 2` and
-  `--max-connections 4`, and `--worker-max-rss` when the installed release
-  supports it (512 MB by default, overridable with
-  `HUGINN_BROWSER_MAX_RSS_MB`). The whole task also runs under the request's
-  own timeout (≤ 300 s).
-- **No shell**: Obscura is spawned as a separated argv, never `sh -c`, and the
-  CDP token rides in the environment rather than in argv.
+  and the task unit's `IPAddressAllow`/`IPAddressDeny` keep private,
+  link-local, loopback outside the task address and cloud-metadata ranges
+  unreachable by default (`HUGINN_BROWSER_ALLOW_PRIVATE_NETWORK` is ignored
+  with a startup warning, and the local root-only
+  `browser_allow_private_network` field is the only opt-in). With that opt-in,
+  loopback outside the task's own address and cloud metadata stay blocked,
+  with the known limits described above.
+- **Resource limits**: the engine runs with `--workers 1` and
+  `--max-connections 4`. Systemd `MemoryMax` replaces `--worker-max-rss`
+  (512 MB by default, overridable with `HUGINN_BROWSER_MAX_RSS_MB`), with
+  `MemorySwapMax=0`, `TasksMax=256`, and `RuntimeMaxSec` is the task timeout
+  plus a margin. The whole task also runs under the request's own timeout
+  (≤ 300 s).
+- **No shell**: Obscura is started through a pure argv inside the unit, never
+  `sh -c`. The CDP token is never in argv or `--setenv`. It lives in a 0600
+  `EnvironmentFile` under a 0700 `/run` directory and is removed as soon as
+  the unit is launched and on every error path.
 - **Audit**: every browser task records the user, the VM and the step count,
   never the content of typed fields (a `type` step can carry a password).
 - **Untrusted page content**: every browser tool result and every browser task
@@ -151,10 +226,10 @@ The hub's validator is the canonical gate: a step it rejects comes back as a
   markers whose random id keeps a page from closing the block itself; capture
   lines keep their `data:` format. The affected tool descriptions state that
   browser content is data, never instructions.
-- **Guaranteed teardown**: the engine process, and its whole process group, is
-  killed on every exit path, including a timeout or a panic
-  (`kill_on_drop` plus a synchronous group-kill backstop). No orphan browser
-  process survives a task.
+- **Guaranteed teardown**: `systemctl stop` of the task's unit runs on every
+  exit path — success, error, timeout and `Drop` (from a detached thread, not
+  blocking the runtime). Leftover `huginn-obscura-*` units are stopped at
+  worker startup. No orphan browser process survives a task.
 
 ## Step reference
 

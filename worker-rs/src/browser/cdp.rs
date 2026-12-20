@@ -2,19 +2,20 @@
 //! JSON-RPC with auto ids, one attached target. No SDK — the whole protocol
 //! surface used here is ~8 methods, all verified against a real Obscura.
 
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use base64::Engine as _;
 use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use tokio_tungstenite::connect_async_tls_with_config;
+use tokio_tungstenite::client_async_tls_with_config;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use super::steps::{CookieSpec, PdfOptions, ScreenshotFormat};
 use super::{truncate_chars, MAX_PDF_B64, MAX_SCREENSHOT_B64};
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 
 /// Per-CDP-command timeouts.
 const CMD_TIMEOUT: Duration = Duration::from_secs(30);
@@ -81,7 +82,9 @@ impl CdpClient {
     /// Open the browser-level WebSocket, authenticating with the bearer
     /// token. The token travels in a request header and never enters an
     /// error string (tungstenite errors quote the URL, never the headers).
-    pub async fn connect(url: &str, token: &str) -> Result<Self, String> {
+    /// The TCP source address is bound to the task's loopback address: the
+    /// unit's IPAddressAllow only accepts connections from that address.
+    pub async fn connect(url: &str, token: &str, local_addr: Ipv4Addr) -> Result<Self, String> {
         let mut request = url
             .into_client_request()
             .map_err(|e| format!("cdp url: {e}"))?;
@@ -89,7 +92,30 @@ impl CdpClient {
         request
             .headers_mut()
             .insert("authorization", bearer.parse().map_err(|_| "cdp header")?);
-        let (ws, _response) = connect_async_tls_with_config(request, None, true, None)
+
+        let rest = url
+            .strip_prefix("ws://")
+            .ok_or_else(|| "cdp url must be ws://".to_owned())?;
+        let authority = rest.split('/').next().unwrap_or(rest);
+        let (host, port) = authority
+            .rsplit_once(':')
+            .ok_or_else(|| "cdp url has no port".to_owned())?;
+        let remote: Ipv4Addr = host
+            .parse()
+            .map_err(|_| "cdp url has an invalid loopback address".to_owned())?;
+        let port: u16 = port
+            .parse()
+            .map_err(|_| "cdp url has an invalid port".to_owned())?;
+
+        let socket = TcpSocket::new_v4().map_err(|e| format!("cdp socket: {e}"))?;
+        socket
+            .bind(SocketAddr::new(IpAddr::V4(local_addr), 0))
+            .map_err(|e| format!("cdp bind source {local_addr}: {e}"))?;
+        let stream = socket
+            .connect(SocketAddr::new(IpAddr::V4(remote), port))
+            .await
+            .map_err(|e| format!("cdp connect failed: {e}"))?;
+        let (ws, _response) = client_async_tls_with_config(request, stream, None, None)
             .await
             .map_err(|e| format!("cdp connect failed: {e}"))?;
         Ok(Self {
