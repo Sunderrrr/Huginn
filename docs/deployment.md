@@ -68,7 +68,7 @@ Let's Encrypt certificates.
 ### Reverse proxy
 
 **Proxy chain.** Every hop in front of Caddy must be listed in
-`HUGINN_EDGE_TRUSTED_PROXIES` (space-separated exact addresses or CIDRs); with
+`HUGINN_EDGE_TRUSTED_PROXIES` (space-separated exact addresses or CIDRs). With
 `trusted_proxies_strict`, Caddy then uses the rightmost untrusted address. List
 each proxy's exact address, not the whole private or overlay range. Otherwise
 every client reaches the hub with the proxy's IP, which makes the login limiter
@@ -229,17 +229,17 @@ writes. The shipped
 `worker-rs/release-keys/current.pub` and `next.pub` are empty, so a worker built
 from this tree refuses updates until a production public key is provisioned.
 Locally, `deploy/build-artifacts.sh` produces the same artifacts for the
-self-hosted `/dist` route; its `checksums.txt` must be signed there too. Key
+self-hosted `/dist` route. Its `checksums.txt` must be signed there too. Key
 rotation is described in [releases.md](releases.md).
 
 To roll a release out to the fleet:
 
-1. tag and push `vX.Y.Z`. The workflow publishes the draft release and the images;
-2. sign the draft checksums as above, then publish the release;
+1. tag and push `vX.Y.Z`. The workflow publishes the draft release and the images.
+2. sign the draft checksums as above, then publish the release.
 3. copy the released binaries into `deploy/artifacts/`, so the self-hosted
-   `/dist` serves the same bytes as the release, and sign that manifest too;
+   `/dist` serves the same bytes as the release, and sign that manifest too.
 4. set `HUGINN_TARGET_WORKER_VERSION` to that tag. The hub's `settings` row is
-   the source of truth and the env var only seeds it;
+   the source of truth and the env var only seeds it.
 5. the workers pick the new version up at their next heartbeat and update
    themselves, rolling back if the health check fails. The hub skips automatic
    updates when the target version is older than the worker's reported version

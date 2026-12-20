@@ -87,7 +87,7 @@ With a private CA, the installer fetches the CA root only when the TLS handshake
 fails on certificate validation. A timeout, a DNS error or an HTTP error stops
 the install instead. It then **refuses to continue unless the CA root's SHA-256
 matches `CA_SHA256`**. Without `CA_SHA256`, the installer stops unless
-`INSECURE_TRUST_ON_FIRST_USE=1` is set; that skips the check and is meant for
+`INSECURE_TRUST_ON_FIRST_USE=1` is set. That skips the check and is meant for
 lab use only. The CA is trusted by the worker only (`HUB_CA_CERT`, file
 `hub-ca.crt` in the state directory), not added to the system store.
 
@@ -118,8 +118,8 @@ The installer detects the **OS** architecture (not the PowerShell process's),
 downloads the matching `.exe` from `/dist`, verifies its SHA-256 against the
 hub's manifest (`/dist/checksums.txt`, one line per published asset),
 enrolls, and installs the **HuginnWorker** Windows Service (auto-start). Only
-**windows/amd64** is published; any other architecture is refused before
-anything is downloaded. It never changes the Windows trust store; the trust
+**windows/amd64** is published. Any other architecture is refused before
+anything is downloaded. It never changes the Windows trust store. The trust
 comes from the admin's browser session and the fingerprints shown in the install
 command.
 
@@ -140,7 +140,7 @@ HTTP error stops the install instead. It requires `-CaSha256 <fingerprint>`
 match. `-InsecureTrustOnFirstUse` skips the check for lab use only. The root is
 kept in the worker state directory (`hub-ca.crt`) and trusted by the worker
 only, not added to the LocalMachine Root store. On an existing identity the
-installer records that path in `worker.json`; to do it manually, run
+installer records that path in `worker.json`. To do it manually, run
 `huginn-worker set-hub-ca <absolute path> --state-dir <dir>` and restart the
 service.
 

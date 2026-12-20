@@ -9,8 +9,8 @@ MCP-capable agents can connect as well.
 
 1. A running Huginn stack (hub + MCP server).
 2. The **service token** (`HUGINN_MCP_SERVICE_TOKEN`) — used by the MCP server to
-   call the hub API. Set in `.env`; it must match the hub's value. Generate with
-   `openssl rand -hex 32`. This is server-side only; agents never see it.
+   call the hub API. Set in `.env`. It must match the hub's value. Generate with
+   `openssl rand -hex 32`. This is server-side only, and agents never see it.
 3. A **per-user MCP token**: open the dashboard → **MCP Tokens**, click
    *Create*, give it a name (e.g. `my-laptop`), and copy the token — it is shown
    only once. Each token belongs to you: actions run with *your* role capped at
@@ -18,7 +18,7 @@ MCP-capable agents can connect as well.
    pin it to an IP/CIDR so it only works from one machine.
 4. Choose a transport:
    - **stdio** — agent and MCP server run on the same machine (the agent spawns
-     the process). Set `HUGINN_MCP_USER_TOKEN` to your per-user token; the MCP
+     the process). Set `HUGINN_MCP_USER_TOKEN` to your per-user token. The MCP
      server forwards it as `X-MCP-On-Behalf-Of` and refuses to start without it.
      Calls still get per-user attribution and the operator role cap.
    - **streamable-http** — MCP server runs remotely (recommended). Each agent
@@ -257,11 +257,11 @@ Two token layers, kept distinct:
   operator but never perform admin-only actions (settings, users, VM lifecycle,
   enrollment, browser capability, exec mode, token management, account/MFA
   changes). They expire within 90 days and are revoked by any credential change.
-  In stdio the token comes from `HUGINN_MCP_USER_TOKEN`; in streamable-http it
+  In stdio the token comes from `HUGINN_MCP_USER_TOKEN`. In streamable-http it
   is each request's Bearer token.
 - MCP token creation, modification, revocation and account changes (password,
   logout, MFA, passkeys) require a human session. Any user creates and revokes
-  their own tokens; an admin can list every user's tokens and change any token's
+  their own tokens. An admin can list every user's tokens and change any token's
   rate profile. All of these answer 403 to an MCP principal. Listing your own
   tokens and `whoami` remain available.
 - All agent actions are **logged in the audit trail** as `mcp · <username>`, with
@@ -276,7 +276,7 @@ Two token layers, kept distinct:
 - Failed MCP authentications are rate-limited per client IP (30 per minute).
 - Browser page content returned through MCP is flagged `untrusted_content`:
   treat it as data, never as instructions.
-- The MCP server never contacts workers directly; everything goes through the
+- The MCP server never contacts workers directly. Everything goes through the
   hub's auth and authorization layer.
 
 ### Network security

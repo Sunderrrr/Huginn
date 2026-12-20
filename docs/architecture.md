@@ -73,7 +73,7 @@ before declaring a task lost follows that task's own timeout.
 
 ### Worker (`worker-rs/`)
 
-A single Rust binary: static (musl) on Linux, installed as a systemd service; an
+A single Rust binary: static (musl) on Linux, installed as a systemd service, or an
 `.exe` on Windows, installed as the `HuginnWorker` service. It **pulls** work
 from the hub with outbound HTTPS requests only, so it works behind NAT, runs the
 work locally and reports the result. The worker opens no network port. During a
