@@ -125,7 +125,8 @@ function New-TestServerCertificate {
         $serial[0] = [byte]($serial[0] -band 0x7F)
         if ($serial[0] -eq 0) { $serial[0] = 1 }
         $generated = $request.Create($CaCert, $notBefore, $notAfter, $serial)
-        $withKey = $generated.CopyWithPrivateKey($rsa)
+        # An extension method in .NET: PowerShell needs the static form.
+        $withKey = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::CopyWithPrivateKey($generated, $rsa)
     }
     else {
         $withKey = $request.CreateSelfSigned($notBefore, $notAfter)
