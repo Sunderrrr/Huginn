@@ -169,6 +169,12 @@ parse_body() {
   RESP_XRI="${rest#*|}"
 }
 
+# The certificate pair is mounted: Caddy must not ask an issuer for another one.
+if "$ENGINE" logs "$CADDY_CTR" 2>&1 | grep -F '"obtaining certificate"' >/dev/null; then
+  fail "Caddy asks an issuer for a certificate although one is configured"
+fi
+printf 'PASS: Caddy uses only the mounted certificate\n'
+
 # Case 1: no trusted proxies (Caddyfile default is loopback only). A forged
 # X-Forwarded-For must be overwritten with the immediate peer address.
 body="$(fetch /api/edge-check 203.0.113.9)"

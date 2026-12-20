@@ -62,8 +62,9 @@ Caddyfile sets `default_sni`, so access by bare IP (which sends no SNI) still
 presents the right certificate.
 
 For a public domain, replace the `tls` line in the Caddyfile with
-`tls <your-email>` and point `HUGINN_DOMAIN` at it: Caddy then gets trusted
-Let's Encrypt certificates.
+`tls <your-email>`, remove the `auto_https disable_certs` line, and point
+`HUGINN_DOMAIN` at the domain: Caddy then gets trusted Let's Encrypt
+certificates.
 
 ### Reverse proxy
 

@@ -7,6 +7,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Security
+- **Caddy no longer asks Let's Encrypt for a certificate it does not need.**
+  With the certificate files of `deploy/certs/`, it still sent requests for
+  `HUGINN_DOMAIN`, failed and retried for 30 days. To use Let's Encrypt, remove
+  the `auto_https disable_certs` line.
 - **The dashboard container no longer runs as root.** It uses the unprivileged
   nginx image and listens on port 8080 instead of 80. Update the dashboard
   image and the `Caddyfile` together: with only one of them, Caddy answers 502

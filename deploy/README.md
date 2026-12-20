@@ -112,7 +112,8 @@ own CA + server cert: `deploy/certs/huginn.crt` and `deploy/certs/huginn.key`).
 The CA root is `huginn-ca.crt`, also served at `/caddy-root.crt` so the
 installer can fetch it and pin its SHA-256 fingerprint.
 To use Let's Encrypt instead, replace the `tls` directive in the Caddyfile with
-`tls <your-email>` and point `HUGINN_DOMAIN` at a public domain.
+`tls <your-email>`, remove the `auto_https disable_certs` line, and point
+`HUGINN_DOMAIN` at a public domain.
 
 ### If a CDN sits in front (Cloudflare)
 
