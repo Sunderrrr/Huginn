@@ -7,6 +7,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Security
+- **Database backups are now taken from a consistent PostgreSQL snapshot.**
+  A restore no longer fails on a foreign key when a tag and its link to a VM
+  are created during the export: either both are backed up or neither. The
+  whole export now runs in one `REPEATABLE READ, READ ONLY` transaction
+  (closing the connection on failure or cancellation so no open transaction
+  returns to the pool). Sequence values are still read after the data, and a
+  backup whose sequence values cannot be read now fails. Restored sequences
+  never lag behind the restored rows.
 - **Browser page content is now marked as untrusted data and fenced off from
   the agent.** A web page used to arrive as an ordinary tool result, so it
   could pass for instructions. Browser tool results and browser tasks fetched

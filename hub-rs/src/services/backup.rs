@@ -476,7 +476,7 @@ fn claim_attempt(date: NaiveDate) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Read;
+    use std::io::{Read, Write};
 
     use super::*;
 
@@ -1004,6 +1004,337 @@ mod tests {
         drop(restore);
         let _ = std::fs::remove_file(&dump_path);
         drop_database(&url, restore_db_name()).await;
+    }
+
+    struct TriggerWriter<F: FnMut()> {
+        buf: Vec<u8>,
+        armed: bool,
+        trigger: F,
+    }
+
+    impl<F: FnMut()> Write for TriggerWriter<F> {
+        fn write(&mut self, src: &[u8]) -> std::io::Result<usize> {
+            self.buf.extend_from_slice(src);
+            Ok(src.len())
+        }
+
+        fn write_all(&mut self, src: &[u8]) -> std::io::Result<()> {
+            if src.starts_with(b"COPY tags (") {
+                self.armed = true;
+            } else if self.armed {
+                self.armed = false;
+                (self.trigger)();
+            }
+            self.buf.extend_from_slice(src);
+            Ok(())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct KillOnConstraintWriter<F: FnMut()> {
+        buf: Vec<u8>,
+        triggered: bool,
+        on_constraint: F,
+    }
+
+    impl<F: FnMut()> Write for KillOnConstraintWriter<F> {
+        fn write(&mut self, src: &[u8]) -> std::io::Result<usize> {
+            self.write_all(src)?;
+            Ok(src.len())
+        }
+
+        fn write_all(&mut self, src: &[u8]) -> std::io::Result<()> {
+            self.buf.extend_from_slice(src);
+            if !self.triggered
+                && src
+                    .windows(b"ADD CONSTRAINT".len())
+                    .any(|window| window == b"ADD CONSTRAINT")
+            {
+                self.triggered = true;
+                (self.on_constraint)();
+            }
+            Ok(())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct FailWriter {
+        armed: bool,
+    }
+
+    impl Write for FailWriter {
+        fn write(&mut self, src: &[u8]) -> std::io::Result<usize> {
+            self.write_all(src)?;
+            Ok(src.len())
+        }
+
+        fn write_all(&mut self, src: &[u8]) -> std::io::Result<()> {
+            if src.starts_with(b"COPY zz_fail_data (") {
+                self.armed = true;
+                return Ok(());
+            }
+            if self.armed {
+                self.armed = false;
+                return Err(std::io::Error::other("boom"));
+            }
+            Ok(())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Writes committed while an export runs must not appear half-way in the
+    /// dump: a tag and its link to a VM are either both exported or neither.
+    #[tokio::test]
+    async fn sql_export_is_a_consistent_snapshot_under_concurrent_writes() {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let _guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = crate::db::connect(&url, 2).await.expect("connect");
+        reset_schema(&pool).await;
+        crate::db::run_migrations(&pool).await.expect("migrations");
+        let seed_vm_id = uuid::Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO vms (id, name, arch, os_info, state, exec_mode, created_at, updated_at) \
+             VALUES ($1, 'seed-vm', 'amd64'::worker_arch, '{}'::jsonb, \
+                     'pending'::vm_state, 'whitelist'::exec_mode, now(), now())",
+        )
+        .bind(seed_vm_id)
+        .execute(&pool)
+        .await
+        .expect("seed vm");
+
+        let tag_id = uuid::Uuid::new_v4();
+        let (trigger_tx, trigger_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let thread_url = url.clone();
+        let inserter = std::thread::spawn(move || {
+            trigger_rx.recv().expect("trigger signal");
+            let result = (|| -> Result<(), String> {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                rt.block_on(async move {
+                    let insert_pool = crate::db::connect(&thread_url, 1)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let mut tx = insert_pool.begin().await.map_err(|e| e.to_string())?;
+                    sqlx::query(
+                        "INSERT INTO tags (id, name, color, created_at, updated_at) \
+                         VALUES ($1, 'during-export-tag', '#123456', now(), now())",
+                    )
+                    .bind(tag_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                    sqlx::query("INSERT INTO vm_tags (vm_id, tag_id) VALUES ($1, $2)")
+                        .bind(seed_vm_id)
+                        .bind(tag_id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    tx.commit().await.map_err(|e| e.to_string())?;
+                    Ok(())
+                })
+            })();
+            done_tx.send(result).expect("send insert result");
+        });
+
+        let mut writer = TriggerWriter {
+            buf: Vec::new(),
+            armed: false,
+            trigger: move || {
+                trigger_tx.send(()).expect("signal insert");
+                match done_rx.recv_timeout(std::time::Duration::from_secs(30)) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => panic!("concurrent insert failed: {e}"),
+                    Err(e) => panic!("concurrent insert timed out: {e}"),
+                }
+            },
+        };
+        dump::export_sql(&pool, &mut writer).await.expect("export");
+        inserter.join().expect("inserter thread");
+
+        let sql = String::from_utf8(writer.buf).expect("utf-8 dump");
+        assert!(
+            sql.contains(&seed_vm_id.to_string()),
+            "the seeded VM is exported"
+        );
+        assert!(
+            !sql.contains("during-export-tag"),
+            "a tag committed during the export leaked into the dump"
+        );
+        let (committed,): (i64,) =
+            sqlx::query_as("SELECT count(*) FROM tags WHERE name = 'during-export-tag'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(committed, 1, "the concurrent write is committed");
+
+        let restore_url = create_restore_database(&url).await;
+        let dump_path = std::env::temp_dir().join("huginn-backup-snapshot.sql");
+        std::fs::write(&dump_path, &sql).expect("write dump");
+        let output = std::process::Command::new("psql")
+            .arg(&restore_url)
+            .arg("-v")
+            .arg("ON_ERROR_STOP=1")
+            .arg("-q")
+            .arg("-f")
+            .arg(&dump_path)
+            .output()
+            .expect("psql runs");
+        assert!(
+            output.status.success(),
+            "psql restore failed: {}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !sql.contains(&tag_id.to_string()),
+            "the concurrent tag and its vm_tags link leaked into the dump"
+        );
+        let _ = std::fs::remove_file(&dump_path);
+        drop_database(&url, restore_db_name()).await;
+    }
+
+    /// A backup whose sequence values cannot be read must fail instead of
+    /// restoring with stale sequences.
+    #[tokio::test]
+    async fn sql_export_fails_when_sequence_values_cannot_be_read() {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let _guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = crate::db::connect(&url, 1).await.expect("connect");
+        reset_schema(&pool).await;
+        crate::db::run_migrations(&pool).await.expect("migrations");
+
+        let (trigger_tx, trigger_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let killer_url = url.clone();
+        let killer = std::thread::spawn(move || {
+            trigger_rx.recv().expect("trigger signal");
+            let result = (|| -> Result<(), String> {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                rt.block_on(async move {
+                    let kill_pool = crate::db::connect(&killer_url, 1)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let sessions: Vec<(i32,)> = sqlx::query_as(
+                        "SELECT pid FROM pg_stat_activity \
+                         WHERE datname = current_database() \
+                           AND pid <> pg_backend_pid() \
+                           AND state = 'idle in transaction'",
+                    )
+                    .fetch_all(&kill_pool)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                    if sessions.is_empty() {
+                        return Err("no export session in transaction found".to_owned());
+                    }
+                    for (pid,) in &sessions {
+                        sqlx::query("SELECT pg_terminate_backend($1)")
+                            .bind(pid)
+                            .execute(&kill_pool)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    }
+                    for (pid,) in &sessions {
+                        for _ in 0..100 {
+                            let (alive,): (bool,) = sqlx::query_as(
+                                "SELECT EXISTS( \
+                                     SELECT 1 FROM pg_stat_activity WHERE pid = $1 \
+                                 )",
+                            )
+                            .bind(pid)
+                            .fetch_one(&kill_pool)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                            if !alive {
+                                break;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        }
+                    }
+                    Ok(())
+                })
+            })();
+            done_tx.send(result).expect("send kill result");
+        });
+
+        let mut writer = KillOnConstraintWriter {
+            buf: Vec::new(),
+            triggered: false,
+            on_constraint: move || {
+                trigger_tx.send(()).expect("signal kill");
+                match done_rx.recv_timeout(std::time::Duration::from_secs(30)) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => panic!("terminate export connection failed: {e}"),
+                    Err(e) => panic!("terminate export connection timed out: {e}"),
+                }
+            },
+        };
+        let err = dump::export_sql(&pool, &mut writer)
+            .await
+            .expect_err("an export whose sequence values cannot be read must fail");
+        killer.join().expect("killer thread");
+        assert!(
+            err.to_string().contains("sequence values"),
+            "the sequence read error must be reported: {err}"
+        );
+    }
+
+    /// A failing writer mid-export must not return a connection to the pool
+    /// with the export transaction still open.
+    #[tokio::test]
+    async fn sql_export_write_error_leaves_the_pool_connection_clean() {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let _guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = crate::db::connect(&url, 1).await.expect("connect");
+        reset_schema(&pool).await;
+        crate::db::run_migrations(&pool).await.expect("migrations");
+        sqlx::query("CREATE TABLE zz_fail_data (id int)")
+            .execute(&pool)
+            .await
+            .expect("create table");
+        sqlx::query("INSERT INTO zz_fail_data VALUES (1)")
+            .execute(&pool)
+            .await
+            .expect("insert row");
+
+        let mut writer = FailWriter { armed: false };
+        let err = dump::export_sql(&pool, &mut writer)
+            .await
+            .expect_err("the failing writer must abort the export");
+        assert!(err.to_string().contains("boom"), "{err}");
+
+        let mut conn = pool.acquire().await.expect("next pool connection");
+        let mode: String = sqlx::query_scalar("SHOW transaction_read_only")
+            .fetch_one(&mut *conn)
+            .await
+            .expect("connection is usable");
+        assert_eq!(
+            mode, "off",
+            "connection returned to the pool with an open transaction"
+        );
     }
 
     /// The migration coexistence path: a database initialized by the Python
