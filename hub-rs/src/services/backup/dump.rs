@@ -8,7 +8,7 @@
 //! 2. enum types, sequences, tables (with defaults, NOT NULL, identity),
 //! 3. `COPY … FROM stdin` data blocks (the server itself renders each row
 //!    through `COPY (SELECT …) TO STDOUT WITH (FORMAT text)`, streamed chunk
-//!    by chunk — see [`sqlx::postgres::PgPoolCopyExt::copy_out_raw`]),
+//!    by chunk — see [`PgConnection::copy_out_raw`]),
 //! 4. constraints and indexes (after the data, so FKs restore in any order),
 //! 5. sequence values (`setval`).
 //!
@@ -20,8 +20,8 @@ use std::io::Write;
 
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use sqlx::postgres::PgPoolCopyExt;
-use sqlx::PgPool;
+use sqlx::pool::PoolConnection;
+use sqlx::{PgConnection, PgPool, Postgres};
 use tokio_stream::StreamExt;
 
 use super::BackupError;
@@ -53,8 +53,61 @@ pub async fn export_gzip(pool: &PgPool) -> Result<Vec<u8>, BackupError> {
         .map_err(|e| BackupError::Export(format!("gzip: {e}")))
 }
 
+/// A pooled connection that is closed instead of returned to the pool unless
+/// the export completed cleanly. An abandoned future can leave a COPY stream
+/// half-read, so dropping the socket is the only reliable way to end the
+/// snapshot transaction without desynchronizing a pooled connection.
+struct GuardedConnection {
+    conn: PoolConnection<Postgres>,
+    clean: bool,
+}
+
+impl GuardedConnection {
+    fn new(conn: PoolConnection<Postgres>) -> Self {
+        Self { conn, clean: false }
+    }
+
+    fn conn(&mut self) -> &mut PgConnection {
+        &mut self.conn
+    }
+
+    fn keep(&mut self) {
+        self.clean = true;
+    }
+}
+
+impl Drop for GuardedConnection {
+    fn drop(&mut self) {
+        if !self.clean {
+            self.conn.close_on_drop();
+        }
+    }
+}
+
 /// Export the `public` schema as a plain SQL script into `out`.
 pub async fn export_sql<W: Write + Send>(pool: &PgPool, out: &mut W) -> Result<(), BackupError> {
+    let conn = pool
+        .acquire()
+        .await
+        .map_err(|e| BackupError::Export(format!("acquire connection: {e}")))?;
+    let mut conn = GuardedConnection::new(conn);
+    sqlx::query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(conn.conn())
+        .await
+        .map_err(|e| BackupError::Export(format!("begin snapshot: {e}")))?;
+    export_sql_in_tx(conn.conn(), out).await?;
+    sqlx::query("COMMIT")
+        .execute(conn.conn())
+        .await
+        .map_err(|e| BackupError::Export(format!("commit snapshot: {e}")))?;
+    conn.keep();
+    Ok(())
+}
+
+async fn export_sql_in_tx<W: Write + Send>(
+    conn: &mut PgConnection,
+    out: &mut W,
+) -> Result<(), BackupError> {
     fn write<W: Write>(out: &mut W, text: &str) -> Result<(), BackupError> {
         out.write_all(text.as_bytes())
             .map_err(|e| BackupError::Export(format!("write: {e}")))
@@ -74,7 +127,7 @@ pub async fn export_sql<W: Write + Send>(pool: &PgPool, out: &mut W) -> Result<(
     )?;
 
     // -- enum types ---------------------------------------------------------
-    let types = enum_types(pool).await?;
+    let types = enum_types(&mut *conn).await?;
     let mut current_type = String::new();
     let mut labels: Vec<String> = Vec::new();
     fn flush<W: Write>(out: &mut W, name: &str, labels: &[String]) -> Result<(), BackupError> {
@@ -103,7 +156,7 @@ pub async fn export_sql<W: Write + Send>(pool: &PgPool, out: &mut W) -> Result<(
     write(out, "\n")?;
 
     // -- sequences ----------------------------------------------------------
-    let sequences = sequence_defs(pool).await?;
+    let sequences = sequence_defs(&mut *conn).await?;
     for (name, seq_type, start, increment, min, max, cache, cycle) in &sequences {
         write(
             out,
@@ -123,7 +176,7 @@ pub async fn export_sql<W: Write + Send>(pool: &PgPool, out: &mut W) -> Result<(
     write(out, "\n")?;
 
     // -- tables -------------------------------------------------------------
-    let tables = table_defs(pool).await?;
+    let tables = table_defs(&mut *conn).await?;
     for table in &tables {
         write(
             out,
@@ -164,7 +217,7 @@ pub async fn export_sql<W: Write + Send>(pool: &PgPool, out: &mut W) -> Result<(
     write(out, "\n")?;
 
     // -- sequence ownership -------------------------------------------------
-    for (sequence, table, column) in sequence_ownerships(pool).await? {
+    for (sequence, table, column) in sequence_ownerships(&mut *conn).await? {
         write(
             out,
             &format!(
@@ -195,7 +248,7 @@ pub async fn export_sql<W: Write + Send>(pool: &PgPool, out: &mut W) -> Result<(
         );
         // Stream the server-rendered COPY text straight through: no row is
         // materialized client-side.
-        let mut stream = pool
+        let mut stream = conn
             .copy_out_raw(&statement)
             .await
             .map_err(|e| BackupError::Export(format!("COPY {}: {e}", table.name)))?;
@@ -212,10 +265,10 @@ pub async fn export_sql<W: Write + Send>(pool: &PgPool, out: &mut W) -> Result<(
     // -- indexes (those not backing a constraint) ---------------------------
     // Before the constraints: a foreign key may reference a plain unique
     // index, and constraint-backed indexes are created by ADD CONSTRAINT.
-    let constraint_rows = constraints(pool).await?;
+    let constraint_rows = constraints(&mut *conn).await?;
     let constraint_names: std::collections::HashSet<String> =
         constraint_rows.iter().map(|(_, n, _)| n.clone()).collect();
-    for (name, definition) in indexes(pool).await? {
+    for (name, definition) in indexes(&mut *conn).await? {
         if constraint_names.contains(&name) {
             continue;
         }
@@ -238,18 +291,20 @@ pub async fn export_sql<W: Write + Send>(pool: &PgPool, out: &mut W) -> Result<(
     write(out, "\n")?;
 
     // -- sequence values ----------------------------------------------------
-    if let Ok(values) = sequence_values(pool).await {
-        for (name, last) in values {
-            if let Some(last) = last {
-                write(
-                    out,
-                    &format!(
-                        "SELECT pg_catalog.setval('{}', {}, true);\n",
-                        quote_ident(&name),
-                        last
-                    ),
-                )?;
-            }
+    // Sequence values are not covered by the snapshot and may advance while
+    // the export runs. Reading them after the data guarantees the restored
+    // sequence is never behind the rows (an ahead sequence is harmless).
+    let values = sequence_values(&mut *conn).await?;
+    for (name, last) in values {
+        if let Some(last) = last {
+            write(
+                out,
+                &format!(
+                    "SELECT pg_catalog.setval('{}', {}, true);\n",
+                    quote_ident(&name),
+                    last
+                ),
+            )?;
         }
     }
     write(out, "\nCOMMIT;\n")?;
@@ -293,7 +348,7 @@ pub fn quote_literal(value: &str) -> String {
 // pg_catalog queries (only the `public` schema is dumped)
 // ---------------------------------------------------------------------------
 
-async fn enum_types(pool: &PgPool) -> Result<Vec<(String, String)>, BackupError> {
+async fn enum_types(conn: &mut PgConnection) -> Result<Vec<(String, String)>, BackupError> {
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT t.typname, e.enumlabel \
          FROM pg_catalog.pg_type t \
@@ -302,7 +357,7 @@ async fn enum_types(pool: &PgPool) -> Result<Vec<(String, String)>, BackupError>
          WHERE n.nspname = 'public' \
          ORDER BY t.typname, e.enumsortorder",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await
     .map_err(|e| BackupError::Export(format!("pg_catalog types: {e}")))?;
     Ok(rows)
@@ -310,7 +365,7 @@ async fn enum_types(pool: &PgPool) -> Result<Vec<(String, String)>, BackupError>
 
 type SequenceDef = (String, String, i64, i64, i64, i64, i64, bool);
 
-async fn sequence_defs(pool: &PgPool) -> Result<Vec<SequenceDef>, BackupError> {
+async fn sequence_defs(conn: &mut PgConnection) -> Result<Vec<SequenceDef>, BackupError> {
     let rows: Vec<SequenceDef> = sqlx::query_as(
         "SELECT c.relname, s.seqtypid::regtype::text, s.seqstart, s.seqincrement, \
          s.seqmin, s.seqmax, s.seqcache, s.seqcycle \
@@ -320,13 +375,15 @@ async fn sequence_defs(pool: &PgPool) -> Result<Vec<SequenceDef>, BackupError> {
          WHERE n.nspname = 'public' \
          ORDER BY c.relname",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await
     .map_err(|e| BackupError::Export(format!("pg_catalog sequences: {e}")))?;
     Ok(rows)
 }
 
-async fn sequence_ownerships(pool: &PgPool) -> Result<Vec<(String, String, String)>, BackupError> {
+async fn sequence_ownerships(
+    conn: &mut PgConnection,
+) -> Result<Vec<(String, String, String)>, BackupError> {
     let rows: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT seq.relname, tbl.relname, att.attname \
          FROM pg_catalog.pg_class seq \
@@ -340,13 +397,15 @@ async fn sequence_ownerships(pool: &PgPool) -> Result<Vec<(String, String, Strin
          WHERE n.nspname = 'public' AND seq.relkind = 'S' \
          ORDER BY seq.relname",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await
     .map_err(|e| BackupError::Export(format!("pg_catalog sequence owners: {e}")))?;
     Ok(rows)
 }
 
-async fn sequence_values(pool: &PgPool) -> Result<Vec<(String, Option<i64>)>, BackupError> {
+async fn sequence_values(
+    conn: &mut PgConnection,
+) -> Result<Vec<(String, Option<i64>)>, BackupError> {
     let rows: Vec<(String, Option<i64>)> = sqlx::query_as(
         "SELECT c.relname, pg_catalog.pg_sequence_last_value(c.oid) \
          FROM pg_catalog.pg_class c \
@@ -355,7 +414,7 @@ async fn sequence_values(pool: &PgPool) -> Result<Vec<(String, Option<i64>)>, Ba
          WHERE n.nspname = 'public' \
          ORDER BY c.relname",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await
     .map_err(|e| BackupError::Export(format!("pg_catalog sequence values: {e}")))?;
     Ok(rows)
@@ -364,7 +423,7 @@ async fn sequence_values(pool: &PgPool) -> Result<Vec<(String, Option<i64>)>, Ba
 /// One `pg_attribute` row: name, type, not-null, default, identity, generated.
 type ColumnRow = (String, String, String, bool, Option<String>, String, String);
 
-async fn table_defs(pool: &PgPool) -> Result<Vec<Table>, BackupError> {
+async fn table_defs(conn: &mut PgConnection) -> Result<Vec<Table>, BackupError> {
     let rows: Vec<ColumnRow> = sqlx::query_as(
         "SELECT c.relname, a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), \
          a.attnotnull, pg_catalog.pg_get_expr(d.adbin, d.adrelid), \
@@ -377,7 +436,7 @@ async fn table_defs(pool: &PgPool) -> Result<Vec<Table>, BackupError> {
            AND a.attnum > 0 AND NOT a.attisdropped \
          ORDER BY c.relname, a.attnum",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await
     .map_err(|e| BackupError::Export(format!("pg_catalog tables: {e}")))?;
 
@@ -405,7 +464,9 @@ async fn table_defs(pool: &PgPool) -> Result<Vec<Table>, BackupError> {
     Ok(tables)
 }
 
-async fn constraints(pool: &PgPool) -> Result<Vec<(String, String, String)>, BackupError> {
+async fn constraints(
+    conn: &mut PgConnection,
+) -> Result<Vec<(String, String, String)>, BackupError> {
     let rows: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT rel.relname, con.conname, pg_catalog.pg_get_constraintdef(con.oid) \
          FROM pg_catalog.pg_constraint con \
@@ -416,18 +477,18 @@ async fn constraints(pool: &PgPool) -> Result<Vec<(String, String, String)>, Bac
            CASE con.contype WHEN 'p' THEN 0 WHEN 'u' THEN 1 WHEN 'c' THEN 2 ELSE 3 END, \
            rel.relname, con.conname",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await
     .map_err(|e| BackupError::Export(format!("pg_catalog constraints: {e}")))?;
     Ok(rows)
 }
 
-async fn indexes(pool: &PgPool) -> Result<Vec<(String, String)>, BackupError> {
+async fn indexes(conn: &mut PgConnection) -> Result<Vec<(String, String)>, BackupError> {
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT indexname, indexdef FROM pg_catalog.pg_indexes \
          WHERE schemaname = 'public' ORDER BY indexname",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await
     .map_err(|e| BackupError::Export(format!("pg_catalog indexes: {e}")))?;
     Ok(rows)
