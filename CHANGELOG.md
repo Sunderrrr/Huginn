@@ -51,9 +51,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **The operations scripts no longer delete the other containers of the
   machine.** `deploy/manage.sh up` and `scripts/ensure-stack.sh` removed every
   container on the host. They now remove only the five Huginn containers, and
-  a Podman pod only when it holds nothing else. All scripts follow
-  `CONTAINER_ENGINE`, and `ensure-stack.sh` no longer recreates a Docker stack
-  every two minutes.
+  a Podman pod only when it holds nothing else than them and its own infra
+  container. All scripts follow `CONTAINER_ENGINE`, and `ensure-stack.sh` no
+  longer recreates a Docker stack every two minutes.
 - **Database dumps from `scripts/backup-db.sh` are readable by root only.** A
   failed dump leaves no file, and the purge always keeps the newest backup.
 - **`scripts/smoke.sh` has no built-in address.** Without a URL or
