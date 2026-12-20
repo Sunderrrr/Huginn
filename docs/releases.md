@@ -47,6 +47,11 @@ The build jobs depend on it, then publish the container images. The worker job
 builds the binaries and `checksums.txt` and creates the GitHub release as a
 draft. CI never signs and never has a signing secret.
 
+The worker job runs the Rust tests and clippy before the cross-compilation. The
+hub and MCP images are built locally and checked by a startup smoke test before
+the workflow logs in to GHCR and pushes them. The `:latest` tag is moved only
+when the pushed tag is the highest stable `vX.Y.Z` tag in the repository.
+
 On the maintainer workstation, once the workflow has created the draft release:
 
 ```bash

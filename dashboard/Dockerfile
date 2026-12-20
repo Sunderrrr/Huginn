@@ -1,8 +1,8 @@
 # Build the SPA, then serve the static assets with nginx.
 FROM node:24-alpine AS build
 WORKDIR /app
-COPY package.json package-lock.json* ./
-RUN npm install
+COPY package.json package-lock.json ./
+RUN npm ci
 COPY . .
 # The hub base URL is baked in at build time.
 # Empty default = same-origin (relative /api calls), which the prod reverse

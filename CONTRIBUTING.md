@@ -60,7 +60,7 @@ Every PR must be green on these, enforced in CI:
   errors** (the test code is linted too).
 - `cargo test --release` — all tests pass.
 - Dependency audit (`rustsec/audit-check`) — no known vulnerabilities (see
-  `audit.toml` for documented exceptions).
+  `.cargo/audit.toml` for documented exceptions).
 - **Live-database suites** (`hub-rs`): the suites that need a real PostgreSQL
   (RBAC, enrollment, session revocation, browser endpoints, audit chain) run
   in CI against a service database — not only locally.

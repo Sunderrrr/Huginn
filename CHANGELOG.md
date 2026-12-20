@@ -11,6 +11,16 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   With the certificate files of `deploy/certs/`, it still sent requests for
   `HUGINN_DOMAIN`, failed and retried for 30 days. To use Let's Encrypt, remove
   the `auto_https disable_certs` line.
+- **Backup retention on S3 deletes only the files that Huginn created.** It
+  used to delete every old object under the configured prefix. It now needs the
+  exact name `huginn-db-<date>T<time>Z.sql.gz`, with or without `.age`. Files
+  that you put there yourself are kept.
+- **A release image is tested before it is published.** The workflow builds the
+  hub and MCP images, starts them, and only then logs in to the registry.
+  `:latest` moves only for the highest stable version, so a fix on an older
+  version no longer replaces it. Each job has only the rights it needs.
+- **The dashboard image installs the exact versions of its lockfile** with
+  `npm ci`.
 - **The dashboard container no longer runs as root.** It uses the unprivileged
   nginx image and listens on port 8080 instead of 80. Update the dashboard
   image and the `Caddyfile` together: with only one of them, Caddy answers 502

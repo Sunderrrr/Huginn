@@ -10,7 +10,8 @@ venv/
 .ruff_cache/
 .coverage
 htmlcov/
-dist/
+/dist/
+/worker/dist/
 build/
 
 # Rust build artifacts (per-crate .gitignore too)
@@ -43,7 +44,7 @@ worker-identity.json
 deploy/artifacts/
 
 # Obscura browser engine installed on this host (versioned payloads)
-obscura/
+/obscura/
 
 # TLS cert/key mounted into Caddy (issued by the internal Internal CA) + config backups
 deploy/certs/
