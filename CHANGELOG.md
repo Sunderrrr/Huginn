@@ -7,6 +7,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Security
+- **The dashboard container no longer runs as root.** It uses the unprivileged
+  nginx image and listens on port 8080 instead of 80. Update the dashboard
+  image and the `Caddyfile` together: with only one of them, Caddy answers 502
+  for the dashboard. `deploy/manage.sh up` does both.
+- **The Kubernetes manifests work.** Three of them were not valid YAML. The hub
+  runs one replica because its rate limits and task events live in memory, and
+  it reads the client IP set by the Ingress. The example Secret has the missing
+  `HUGINN_MFA_ENCRYPTION_KEY`, and an example NetworkPolicy closes the hub to
+  the other pods.
 - **The dashboard keeps its security headers when nginx serves it alone.**
   nginx dropped every `server` security header on the pages that also set a
   cache header (`/index.html` and `/assets/`), so the main page had no CSP

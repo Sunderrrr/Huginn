@@ -6,7 +6,7 @@ Pick the path that fits your scale:
 |---|---|---|
 | **Local** (compose) | development | the full stack on `localhost`, ports exposed |
 | **Docker production** (compose + Caddy) | a single host | hardened stack behind Caddy with **automatic HTTPS** |
-| **Kubernetes** | clusters / HA | manifests for hub, MCP, dashboard, migration Job, ingress |
+| **Kubernetes** | managed clusters | example manifests for each service, the ingress and a network policy |
 
 Docker and Kubernetes are first-class alternatives — you do **not** need
 Kubernetes to run Huginn in production.
@@ -205,13 +205,15 @@ are designed to run on any conformant cluster.
 ```bash
 kubectl create namespace huginn
 
-# 1. Secrets (edit with real values first — openssl rand -hex 32).
+# 1. Secrets (edit with real values first: run openssl rand -hex 32 once
+#    for each of the four secret keys).
 kubectl -n huginn apply -f deploy/k8s/secret.example.yaml
 
 # 2. Workloads.
 kubectl -n huginn apply -f deploy/k8s/hub-deployment.yaml -f deploy/k8s/hub-service.yaml
 kubectl -n huginn apply -f deploy/k8s/mcp-deployment.yaml
 kubectl -n huginn apply -f deploy/k8s/dashboard-deployment.yaml
+kubectl -n huginn apply -f deploy/k8s/hub-networkpolicy.example.yaml
 
 # 3. Ingress (edit host/issuer first).
 kubectl -n huginn apply -f deploy/k8s/ingress.example.yaml
@@ -220,8 +222,17 @@ kubectl -n huginn apply -f deploy/k8s/ingress.example.yaml
 Notes:
 
 - The hub image runs the Rust `huginn-hub` binary, which applies its embedded
-  migrations idempotently on start. `deploy/k8s/` ships no migration Job, so
-  roll the hub out before the replicas that need the new schema.
+  migrations idempotently on start. `deploy/k8s/` ships no migration Job.
+- The hub runs **one replica** with the `Recreate` strategy. Rate limits and
+  task events live in memory, so a second pod would not see the tasks created
+  on the first one. An update stops the hub for a few seconds.
+- The hub reads the client IP from the `X-Forwarded-For` entry that the Ingress
+  adds (`HUGINN_TRUST_FORWARDED_FOR=true`). Keep its Service reachable only from
+  the Ingress and the MCP pod, as `hub-networkpolicy.example.yaml` does. Set the
+  namespace of your ingress controller in that file. To scrape `/metrics`, add
+  your monitoring namespace too.
+- The dashboard container runs nginx as UID 101 on port 8080. Its Service keeps
+  port 80.
 - The **dashboard** calls the API **same-origin** by default (empty
   `VITE_HUB_URL` → relative `/api`). Route `/api` (and `/mcp`) to the hub on the
   same host the dashboard is served from and no CORS is needed. Only set
@@ -234,7 +245,8 @@ Notes:
 
 - Terminate TLS in front of the hub (Ingress / gateway) and keep
   `HUGINN_REQUIRE_TLS=true`.
-- Store all secrets in Kubernetes Secrets (never in images or env files).
+- Store all secrets in Kubernetes Secrets (never in images or env files), and
+  never use one value for two keys.
 - Point `HUGINN_DATABASE_URL` at a managed/HA PostgreSQL.
 - Set `HUGINN_TARGET_WORKER_VERSION` to a published release tag.
 

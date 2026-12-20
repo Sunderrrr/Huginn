@@ -133,7 +133,7 @@ services:
     depends_on:
       - hub
     expose:
-      - "80"
+      - "8080"
 
   caddy:
     # Pinned by digest, like the PostgreSQL image above.

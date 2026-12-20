@@ -1,0 +1,31 @@
+# Deny every pod except the Ingress controller (and the in-cluster MCP pod,
+# which calls the hub API with its service token) from reaching the hub. This
+# keeps HUGINN_TRUST_FORWARDED_FOR safe: only the Ingress can set the
+# X-Forwarded-For hop the hub reads. Adjust the namespace selector to match
+# your ingress controller.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: huginn-hub-ingress-only
+  namespace: huginn
+spec:
+  podSelector:
+    matchLabels:
+      app: huginn-hub
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 8000
+    - from:
+        - podSelector:
+            matchLabels:
+              app: huginn-mcp
+      ports:
+        - protocol: TCP
+          port: 8000
