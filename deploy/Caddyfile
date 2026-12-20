@@ -6,12 +6,16 @@
 # public IP, localhost). Clients only need to trust huginn-ca.crt — served at
 # /caddy-root.crt so the worker installer can bootstrap trust automatically.
 # To switch to trusted Let's Encrypt certs instead, replace the `tls` block
-# below with `tls <your-email>` and point HUGINN_DOMAIN at a real public domain.
+# below with `tls <your-email>`, remove `auto_https disable_certs`, and point HUGINN_DOMAIN at a real public domain.
 
 # Clients connecting by IP literal send no SNI; treat such connections as the
 # configured host so the right certificate is served.
 {
 	default_sni {$HUGINN_DOMAIN}
+	# The certificate comes from ./certs/: without this line Caddy also asks
+	# Let's Encrypt for one, fails and retries for 30 days. The redirect from
+	# HTTP to HTTPS stays on.
+	auto_https disable_certs
 	# Reverse proxies in front of Caddy (space-separated exact IPs/CIDRs) whose
 	# X-Forwarded-For is trusted. Strict mode uses the rightmost untrusted
 	# address, so a client cannot prepend a fake IP. Do not add private or
