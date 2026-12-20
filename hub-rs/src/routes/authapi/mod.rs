@@ -40,7 +40,10 @@ pub mod auth;
 pub mod mfa;
 pub mod users;
 
-use axum::extract::DefaultBodyLimit;
+use axum::extract::{DefaultBodyLimit, Request};
+use axum::http::{header, HeaderValue};
+use axum::middleware::{from_fn, Next};
+use axum::response::Response;
 use axum::Router;
 
 use crate::config::Config;
@@ -84,6 +87,8 @@ pub struct AuthState {
     pub webauthn_limiter: RateLimiter,
     /// Per-IP guard on the OIDC start/callback endpoints (10/minute — `auth._oidc_limiter`).
     pub oidc_limiter: RateLimiter,
+    /// Single-use codes bridging the OIDC callback redirect and the SPA exchange.
+    pub(crate) oidc_exchange: auth::OidcExchangeStore,
 }
 
 impl AuthState {
@@ -102,11 +107,22 @@ impl AuthState {
             verify_limiter: RateLimiter::new(10),
             webauthn_limiter: RateLimiter::new(20),
             oidc_limiter: RateLimiter::new(10),
+            oidc_exchange: auth::OidcExchangeStore::default(),
             pool,
             config,
             security,
         }
     }
+}
+
+/// Never let a browser or proxy cache an authentication response carrying a
+/// token (or a one-time code).
+async fn no_store(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 /// The `/api/auth` + `/api/users` router (prefixes included, merge as-is).
@@ -115,6 +131,7 @@ pub fn router(state: AuthState) -> Router {
     auth::router()
         .merge(mfa::router())
         .merge(users::router())
+        .layer(from_fn(no_store))
         .layer(DefaultBodyLimit::max(body_cap))
         .with_state(state)
 }

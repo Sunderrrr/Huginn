@@ -288,7 +288,7 @@ pub async fn upsert_ldap_user(
             }
             user::set_ldap_dn(pool, existing.id, dn)
                 .await?
-                .unwrap_or(existing)
+                .ok_or(super::oidc::ReconcileError::UsernameTaken)?
         }
         Reconcile::Create => {
             user::create(

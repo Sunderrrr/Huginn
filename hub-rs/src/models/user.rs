@@ -312,7 +312,8 @@ pub async fn set_oidc_subject(
     subject: &str,
 ) -> Result<Option<User>, DbError> {
     let row = sqlx::query_as::<_, User>(&format!(
-        "UPDATE users SET oidc_subject = $2, updated_at = $3 WHERE id = $1 RETURNING {COLUMNS}"
+        "UPDATE users SET oidc_subject = $2, updated_at = $3 \
+         WHERE id = $1 AND oidc_subject IS NULL AND ldap_dn IS NULL RETURNING {COLUMNS}"
     ))
     .bind(id)
     .bind(subject)
@@ -325,7 +326,8 @@ pub async fn set_oidc_subject(
 /// Link an LDAP DN to this account.
 pub async fn set_ldap_dn(pool: &PgPool, id: Uuid, dn: &str) -> Result<Option<User>, DbError> {
     let row = sqlx::query_as::<_, User>(&format!(
-        "UPDATE users SET ldap_dn = $2, updated_at = $3 WHERE id = $1 RETURNING {COLUMNS}"
+        "UPDATE users SET ldap_dn = $2, updated_at = $3 \
+         WHERE id = $1 AND ldap_dn IS NULL AND oidc_subject IS NULL RETURNING {COLUMNS}"
     ))
     .bind(id)
     .bind(dn)

@@ -88,6 +88,33 @@ OIDC is configured from **Settings → SSO / OIDC** in the dashboard. The
 `HUGINN_OIDC_*` variables only seed the settings on the very first boot. After
 that they are ignored, so they never re-enable OIDC once it is disabled.
 
+The OIDC callback URL stays `/api/auth/oidc/callback`. Existing provider
+registrations keep working and no provider setting needs to change.
+
+### OIDC flow hardening
+
+- The login flow uses PKCE with the S256 method. The verifier lives in an
+  HttpOnly SameSite=Lax cookie, like the nonce, and is sent to the token
+  endpoint with the authorization code.
+- The callback no longer places the access token in the URL. When a dashboard
+  redirect URL is configured, the hub redirects with a single-use code that
+  expires after 60 seconds and is bound to the browser that started the login.
+  The dashboard removes the code from the URL immediately and exchanges it on
+  `POST /api/auth/oidc/exchange`. The exchange requires the HttpOnly binding
+  cookie and returns the token response with `Cache-Control: no-store`.
+- In production the configured issuer and the discovered endpoints must use
+  HTTPS. Plain HTTP is accepted only for a loopback host in development.
+- The discovery issuer must match the configured issuer, ignoring a trailing
+  slash. ID tokens are verified against the provider JWKS, including the nonce,
+  the audience rules with `azp`, `nbf`, and key type or use or algorithm
+  matching. A token without `kid` is accepted only when exactly one key fits.
+- A `preferred_username` that is empty after trimming falls back to the
+  subject. Control characters in a username are refused. An email with
+  `email_verified` set to false is ignored.
+- Automatic account linking only applies to a bare read-only account with no
+  password and no existing OIDC or LDAP identity. A new identity never relinks
+  an account that already has a subject or a distinguished name.
+
 ## WebAuthn / passkey constraints
 
 - `HUGINN_WEBAUTHN_RP_ID` **must be a registrable domain, not a bare IP** — the
