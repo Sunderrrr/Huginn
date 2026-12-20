@@ -1,5 +1,5 @@
 # Build the SPA, then serve the static assets with nginx.
-FROM node:24-alpine AS build
+FROM node:26-alpine AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
