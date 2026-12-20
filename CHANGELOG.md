@@ -28,7 +28,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `worker.json` opt-in (`huginn-worker set-browser-allow-private-network
   true|false`, default false, applies to the next browser task).
   `HUGINN_BROWSER_ALLOW_PRIVATE_NETWORK` is ignored with a startup warning,
-  and loopback outside the task address and cloud metadata stay denied.
+  and loopback outside the task address and cloud metadata stay denied. DNS
+  resolvers on 127.0.0.1, link-local or metadata addresses are refused, and
+  the task says what to change.
 - **Password rehashing at login no longer signs the user out or revokes
   their MCP tokens.** When an account still carried an older Argon2 hash,
   the transparent upgrade used to bump both session and credential epochs,

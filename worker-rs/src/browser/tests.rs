@@ -4,10 +4,11 @@
 use super::cdp::{classify_cdp_frame, js_string, CdpFrame};
 use super::install::{parse_libc_version, sha256_gate, version_gate};
 use super::process::{
-    build_launch_plan, cgroup_names_unit, check_sandbox_support, listening_socket_inodes,
-    loopback_from_random, parse_max_rss_mb, parse_resolv_conf, pids_of_socket_inode,
-    random_cdp_token, random_task_loopback, spawn_obscura_in, unit_short_name,
-    verify_network_filter, verify_port_ownership, EnvFile, SandboxSpec,
+    build_launch_plan, cgroup_names_unit, check_sandbox_support, engine_stopped_message,
+    filter_resolvers, listening_socket_inodes, loopback_from_random, parse_max_rss_mb,
+    parse_resolv_ips, pids_of_socket_inode, random_cdp_token, random_task_loopback, resolver_cidr,
+    spawn_obscura_in, spawn_obscura_with_launch_timeout, unit_short_name, verify_network_filter,
+    verify_port_ownership, EnvFile, SandboxSpec,
 };
 use super::steps::{key_spec, navigate_url_allowed, BrowserStep, ScreenshotFormat, ScrollTarget};
 use super::{
@@ -1091,7 +1092,8 @@ fn sandbox_args_default_and_private_network_modes() {
         "--property=RestrictSUIDSGID=yes",
         "--property=RestrictRealtime=yes",
         "--property=LockPersonality=yes",
-        "--property=SystemCallFilter=@system-service",
+        "--property=SystemCallFilter=@system-service pkey_alloc pkey_free pkey_mprotect",
+        "--property=SystemCallErrorNumber=EPERM",
         "--property=SystemCallArchitectures=native",
         "--property=RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
         "--property=InaccessiblePaths=-/etc/huginn -/etc/huginn/worker.json",
@@ -1187,15 +1189,186 @@ fn env_file_is_private_and_cleaned_up() {
 }
 
 #[test]
-fn resolv_conf_resolvers_ipv4_ipv6_and_empty() {
-    let parsed = parse_resolv_conf(
-        "# comment\n\
-         nameserver 1.1.1.1\n\
-         nameserver 2606:4700:4700::1111 ; trailing\n\
-         search example.com\n\
-         nameserver not-an-ip\n\
-         nameserver 1.1.1.1\n",
+fn dns_resolver_filter_refuses_forbidden_addresses_and_keeps_stubs() {
+    use std::net::IpAddr;
+    let refused = [
+        ("127.0.0.1", "127.0.0.1", "loopback"),
+        ("::1", "::1", "loopback"),
+        ("0.0.0.0", "0.0.0.0", "unspecified"),
+        ("::", "::", "unspecified"),
+        ("169.254.0.1", "169.254.0.1", "link-local"),
+        ("169.254.169.254", "169.254.169.254", "link-local"),
+        ("fe80::1", "fe80::1", "link-local"),
+        ("100.100.100.200", "100.100.100.200", "metadata"),
+        ("fd00:ec2::254", "fd00:ec2::254", "metadata"),
+        ("fd20:ce::254", "fd20:ce::254", "metadata"),
+        ("::ffff:127.0.0.1", "127.0.0.1", "loopback"),
+        ("::ffff:169.254.169.254", "169.254.169.254", "link-local"),
+        ("::ffff:100.100.100.200", "100.100.100.200", "metadata"),
+    ];
+    for (raw, needle, reason) in refused {
+        let ip: IpAddr = raw.parse().unwrap();
+        let err = filter_resolvers(&[ip]).expect_err(&format!("{raw} must be refused"));
+        assert!(err.contains(needle), "{err} must name {needle}");
+        assert!(
+            err.to_lowercase().contains(reason),
+            "{err} must explain why {raw} is refused ({reason})"
+        );
+        assert!(err.contains("systemd-resolved"), "{err}");
+        assert!(err.contains("network"), "{err}");
+    }
+
+    let kept = [
+        ("127.0.0.53", "127.0.0.53"),
+        ("127.0.0.54", "127.0.0.54"),
+        ("127.0.0.2", "127.0.0.2"),
+        ("10.0.0.2", "10.0.0.2"),
+        ("172.16.0.1", "172.16.0.1"),
+        ("192.168.1.1", "192.168.1.1"),
+        ("8.8.8.8", "8.8.8.8"),
+        ("1.1.1.1", "1.1.1.1"),
+        ("2606:4700:4700::1111", "2606:4700:4700::1111"),
+        ("fd00::1", "fd00::1"),
+        ("::ffff:8.8.8.8", "8.8.8.8"),
+        ("::ffff:127.0.0.53", "127.0.0.53"),
+    ];
+    for (raw, expected) in kept {
+        let ip: IpAddr = raw.parse().unwrap();
+        let out = filter_resolvers(&[ip]).unwrap_or_else(|e| panic!("{raw} must be kept: {e}"));
+        assert_eq!(out, vec![expected.parse::<IpAddr>().unwrap()], "{raw}");
+    }
+
+    // A mix keeps only the allowed resolvers.
+    let mixed: Vec<IpAddr> = ["127.0.0.53", "169.254.169.254", "8.8.8.8", "::1"]
+        .iter()
+        .map(|s| s.parse().unwrap())
+        .collect();
+    assert_eq!(
+        filter_resolvers(&mixed).unwrap(),
+        vec![
+            "127.0.0.53".parse::<IpAddr>().unwrap(),
+            "8.8.8.8".parse::<IpAddr>().unwrap()
+        ]
     );
+
+    // All refused is an error naming each one and what to do; no resolvers is fine.
+    let all_refused: Vec<IpAddr> = ["127.0.0.1", "169.254.169.254"]
+        .iter()
+        .map(|s| s.parse().unwrap())
+        .collect();
+    let err = filter_resolvers(&all_refused).unwrap_err();
+    assert!(err.contains("127.0.0.1"), "{err}");
+    assert!(err.contains("169.254.169.254"), "{err}");
+    assert!(err.contains("systemd-resolved"), "{err}");
+    assert!(err.contains("network"), "{err}");
+    assert!(filter_resolvers(&[]).unwrap().is_empty());
+}
+
+#[test]
+fn engine_stopped_diagnostic_is_built_from_unit_state() {
+    let show = "Result=signal\nExecMainCode=2\nExecMainStatus=31\n";
+    assert_eq!(
+        engine_stopped_message(Some(show)),
+        "engine stopped: result=signal status=31"
+    );
+    assert_eq!(engine_stopped_message(None), "engine unit is gone");
+    assert_eq!(
+        engine_stopped_message(Some(
+            "LoadState=not-found\nResult=success\nExecMainCode=0\nExecMainStatus=0\n"
+        )),
+        "engine unit is gone"
+    );
+    assert_eq!(
+        engine_stopped_message(Some("Result=signal\nExecMainStatus=31\n")),
+        "engine unit is gone"
+    );
+    assert_eq!(
+        engine_stopped_message(Some(
+            "LoadState=loaded\nActiveState=active\nResult=success\nExecMainCode=0\nExecMainStatus=0\n"
+        )),
+        "engine is still running"
+    );
+    assert_eq!(
+        engine_stopped_message(Some(
+            "LoadState=loaded\nActiveState=activating\nResult=success\nExecMainCode=0\nExecMainStatus=0\n"
+        )),
+        "engine is still running"
+    );
+}
+
+/// A blocked `systemd-run` must not freeze the worker: the injected timeout
+/// stops the unit and removes the token file, then returns a clear error.
+#[tokio::test]
+async fn systemd_run_timeout_stops_unit_and_removes_token() {
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = ENV_MUTEX.lock().await;
+    let dir = crate::config::testutil::temp_dir("timeout-systemd-run");
+    let log = dir.join("log");
+    fake_systemctl(&dir, &log, false);
+    let sdrun = dir.join("systemd-run");
+    std::fs::write(&sdrun, "#!/bin/sh\nexec sleep 5\n").unwrap();
+    std::fs::set_permissions(&sdrun, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let root = crate::config::testutil::temp_dir("timeout-obscura");
+    let version = root.join("v0.2.4");
+    std::fs::create_dir_all(&version).unwrap();
+    std::fs::write(version.join("obscura"), b"#!/bin/sh\n").unwrap();
+    let env_parent = crate::config::testutil::temp_dir("timeout-env");
+    let old_path = with_fake_systemctl_path(&dir);
+    std::env::set_var("HUGINN_OBSCURA_DIR", &root);
+    let opts = ObscuraSpawn {
+        allow_private_network: false,
+        max_rss_mb: 512,
+        timeout: std::time::Duration::from_secs(30),
+        task_id: "timeout-test".into(),
+    };
+    let started = std::time::Instant::now();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        spawn_obscura_with_launch_timeout(
+            opts,
+            "",
+            &env_parent,
+            std::time::Duration::from_millis(150),
+        ),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    std::env::remove_var("HUGINN_OBSCURA_DIR");
+    restore_path(old_path);
+    let inner = result.expect("launch must not block past the injected timeout");
+    let err = inner.expect_err("a blocked systemd-run must time out");
+    assert!(err.contains("timed out"), "{err}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(1),
+        "the injected timeout must bound the launch (took {elapsed:?})"
+    );
+    let leftovers: Vec<_> = std::fs::read_dir(&env_parent).unwrap().flatten().collect();
+    assert!(
+        leftovers.is_empty(),
+        "the token env directory must be removed: {leftovers:?}"
+    );
+    let lines = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        lines
+            .lines()
+            .any(|l| l == "stop huginn-obscura-timeout-test.service"),
+        "the unit must be stopped on timeout: {lines:?}"
+    );
+}
+
+#[test]
+fn resolv_conf_resolvers_ipv4_ipv6_and_empty() {
+    let text = "# comment\n\
+                nameserver 1.1.1.1\n\
+                nameserver 2606:4700:4700::1111 ; trailing\n\
+                search example.com\n\
+                nameserver not-an-ip\n\
+                nameserver 1.1.1.1\n";
+    let parsed: Vec<String> = filter_resolvers(&parse_resolv_ips(text))
+        .unwrap()
+        .into_iter()
+        .map(resolver_cidr)
+        .collect();
     assert_eq!(
         parsed,
         vec![
@@ -1203,8 +1376,14 @@ fn resolv_conf_resolvers_ipv4_ipv6_and_empty() {
             "2606:4700:4700::1111/128".to_string()
         ]
     );
-    assert!(parse_resolv_conf("").is_empty());
-    assert!(parse_resolv_conf("# only comments\nsearch lan\n").is_empty());
+    assert!(parse_resolv_ips("").is_empty());
+    assert!(filter_resolvers(&parse_resolv_ips("")).unwrap().is_empty());
+    assert!(parse_resolv_ips("# only comments\nsearch lan\n").is_empty());
+    assert!(
+        filter_resolvers(&parse_resolv_ips("# only comments\nsearch lan\n"))
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]

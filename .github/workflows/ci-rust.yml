@@ -115,6 +115,11 @@ jobs:
           # HUGINN_OBSCURA_E2E is passed explicitly because sudo can empty the environment.
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo env HUGINN_OBSCURA_E2E=1
         run: cargo test --release --locked -- --ignored
+      - name: Browser engine logs (on failure)
+        if: failure()
+        run: |
+          sudo journalctl --no-pager -n 200 -u 'huginn-obscura-*'
+          sudo journalctl --no-pager -k -n 50
 
   # The live-database suites (RBAC, enrollment, session revocation, browser
   # endpoints, audit chain…) need a real PostgreSQL and DROP the schema to

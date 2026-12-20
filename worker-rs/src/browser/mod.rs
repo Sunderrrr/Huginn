@@ -257,7 +257,7 @@ pub async fn run_browser_task(task: &Task, state_dir: &str) -> TaskResult {
 
     let mut stdout = String::new();
     let run = execute_steps(&obscura, &steps, &mut stdout);
-    let (status, exit_code, error) = match tokio::time::timeout(timeout, run).await {
+    let (status, exit_code, mut error) = match tokio::time::timeout(timeout, run).await {
         Ok(Ok(())) => ("succeeded".to_owned(), Some(0), None),
         Ok(Err(e)) => ("failed".to_owned(), None, Some(e)),
         Err(_elapsed) => (
@@ -269,6 +269,20 @@ pub async fn run_browser_task(task: &Task, state_dir: &str) -> TaskResult {
             )),
         ),
     };
+
+    // Read the unit state BEFORE stopping it, and say why the engine is
+    // unavailable when the CDP connection itself failed.
+    if error
+        .as_deref()
+        .is_some_and(|message| message.contains("cdp connect"))
+    {
+        let show = process::unit_exit_state(&obscura.unit_full).await;
+        let diagnostic = process::engine_stopped_message(show.as_deref());
+        if let Some(message) = error.as_mut() {
+            message.push_str("; ");
+            message.push_str(&diagnostic);
+        }
+    }
 
     // The unit is stopped here on every path — result, error, timeout,
     // panic/cancellation (Drop backstop) — never outliving the task.
