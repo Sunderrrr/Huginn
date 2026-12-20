@@ -5,6 +5,7 @@ import { useAuth } from "../auth/AuthContext";
 import { TagBadge, safeTagColor } from "../components/badges";
 import { Modal } from "../components/Dialog";
 import { useToast } from "../components/Toast";
+import { Spinner } from "../components/Spinner";
 import type { Tag } from "../api/types";
 
 const PRESET_COLORS = [
@@ -174,14 +175,27 @@ function TagModal({
         </div>
         <div className="spread" style={{ marginTop: 8 }}>
           {tag ? (
-            <button type="button" className="btn btn--danger btn--sm" onClick={remove} disabled={del.isPending}>
-              {del.isPending ? <span className="spin" /> : "Delete"}
+            <button
+              type="button"
+              className="btn btn--danger btn--sm"
+              onClick={remove}
+              disabled={del.isPending}
+              aria-busy={del.isPending}
+              aria-label="Delete"
+            >
+              {del.isPending ? <Spinner aria-hidden /> : "Delete"}
             </button>
           ) : <span />}
           <div className="row" style={{ gap: 8 }}>
             <button type="button" className="btn btn--ghost" onClick={onClose}>Cancel</button>
-            <button type="submit" className="btn btn--primary" disabled={pending}>
-              {pending ? <span className="spin" /> : tag ? "Save" : "Create"}
+            <button
+              type="submit"
+              className="btn btn--primary"
+              disabled={pending}
+              aria-busy={pending}
+              aria-label={tag ? "Save" : "Create"}
+            >
+              {pending ? <Spinner aria-hidden /> : tag ? "Save" : "Create"}
             </button>
           </div>
         </div>

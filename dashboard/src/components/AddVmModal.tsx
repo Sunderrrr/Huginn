@@ -3,6 +3,7 @@ import { useCreateToken, useRevokeToken, useSettings, useTokens } from "../api/h
 import type { EnrollmentToken, EnrollmentTokenCreated } from "../api/types";
 import { Modal } from "./Dialog";
 import { useToast } from "./Toast";
+import { Spinner } from "./Spinner";
 import { fmtTime } from "../lib/format";
 import {
   installCommand,
@@ -320,8 +321,14 @@ export function AddVmModal({ open, onClose }: { open: boolean; onClose: () => vo
                 ))}
               </select>
             </div>
-            <button className="btn btn--primary" onClick={onGenerate} disabled={create.isPending || usesError}>
-              {create.isPending ? <span className="spin" /> : "Create invite ›"}
+            <button
+              className="btn btn--primary"
+              onClick={onGenerate}
+              disabled={create.isPending || usesError}
+              aria-busy={create.isPending}
+              aria-label="Create invite ›"
+            >
+              {create.isPending ? <Spinner aria-hidden /> : "Create invite ›"}
             </button>
           </div>
 
@@ -455,6 +462,8 @@ export function AddVmModal({ open, onClose }: { open: boolean; onClose: () => vo
                     <button
                       className="btn btn--sm btn--danger"
                       disabled={revoke.isPending && revoke.variables === t.id}
+                      aria-busy={revoke.isPending && revoke.variables === t.id}
+                      aria-label="Revoke"
                       onClick={async () => {
                         if (revoke.isPending) return;
                         try {
@@ -465,7 +474,7 @@ export function AddVmModal({ open, onClose }: { open: boolean; onClose: () => vo
                         }
                       }}
                     >
-                      {revoke.isPending && revoke.variables === t.id ? <span className="spin" /> : "Revoke"}
+                      {revoke.isPending && revoke.variables === t.id ? <Spinner aria-hidden /> : "Revoke"}
                     </button>
                   </div>
                 ))}

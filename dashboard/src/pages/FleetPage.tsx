@@ -1,11 +1,12 @@
 import { motion } from "framer-motion";
 import { useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { useApproveVm, useBulkRunAction, useSettings, useTags, useVms } from "../api/hooks";
 import { useAuth } from "../auth/AuthContext";
 import { AddVmModal } from "../components/AddVmModal";
 import { ModeBadge, StateBadge, TagBadge } from "../components/badges";
 import { useToast } from "../components/Toast";
+import { Spinner } from "../components/Spinner";
 import { timeAgo, shortId } from "../lib/format";
 import { formatSystemLabel } from "../lib/system";
 import { ACTION_CATALOG, type VM } from "../api/types";
@@ -97,7 +98,7 @@ export function FleetPage() {
         refused.length > 0
           ? `Dispatched on ${queued} VM(s), ${refused.length} refused`
           : `Dispatched on ${queued} VM(s)`;
-      toast(refused.length > 0 ? (queued > 0 ? "info" : "err") : "ok", message);
+      toast(refused.length > 0 ? "info" : "ok", message);
       setSelected(new Set());
     } catch (e: unknown) {
       toast("err", e instanceof Error ? e.message : "bulk action failed");
@@ -127,13 +128,20 @@ export function FleetPage() {
 
       {/* Tag filter */}
       {tags && tags.length > 0 && (
-        <div className="row" style={{ gap: 8, flexWrap: "wrap", marginBottom: 14, alignItems: "center" }}>
+        <div
+          role="group"
+          aria-label="Filter by tags"
+          className="row"
+          style={{ gap: 8, flexWrap: "wrap", marginBottom: 14, alignItems: "center" }}
+        >
           <span className="eyebrow">filter</span>
           {tags.map((t) => {
             const on = filterTags.has(t.id);
             return (
               <button
                 key={t.id}
+                type="button"
+                aria-pressed={on}
                 onClick={() =>
                   setFilterTags((prev) => {
                     const next = new Set(prev);
@@ -174,6 +182,7 @@ export function FleetPage() {
             <select
               className="field"
               style={{ maxWidth: 200 }}
+              aria-label="Bulk action"
               value={bulkAction}
               onChange={(e) => {
                 setBulkAction(e.target.value);
@@ -188,13 +197,20 @@ export function FleetPage() {
               <input
                 className="field"
                 style={{ maxWidth: 180 }}
+                aria-label={spec.param.name}
                 placeholder={spec.param.placeholder}
                 value={bulkParam}
                 onChange={(e) => setBulkParam(e.target.value)}
               />
             )}
-            <button className="btn btn--primary" onClick={runBulk} disabled={bulkRun.isPending}>
-              {bulkRun.isPending ? <span className="spin" /> : `Run on ${visibleSelected.size} ›`}
+            <button
+              className="btn btn--primary"
+              onClick={runBulk}
+              disabled={bulkRun.isPending}
+              aria-busy={bulkRun.isPending}
+              aria-label={`Run on ${visibleSelected.size} ›`}
+            >
+              {bulkRun.isPending ? <Spinner aria-hidden /> : `Run on ${visibleSelected.size} ›`}
             </button>
             <button className="btn btn--ghost btn--sm" onClick={() => setSelected(new Set())}>
               Clear
@@ -237,7 +253,7 @@ export function FleetPage() {
         style={{ overflow: "hidden" }}
       >
         <div style={{ overflowX: "auto" }}>
-        <table className="tbl">
+        <table className="tbl" aria-label="Fleet nodes">
           <thead>
             <tr>
               {canExecute && (
@@ -257,7 +273,7 @@ export function FleetPage() {
               <th>Tags</th>
               <th>Worker</th>
               <th>Heartbeat</th>
-              <th style={{ textAlign: "right" }}>—</th>
+              <th style={{ textAlign: "right" }}>Actions</th>
             </tr>
           </thead>
           <tbody>
@@ -284,7 +300,13 @@ export function FleetPage() {
                   )}
                   <td>
                     <div style={{ fontFamily: "var(--font-display)", letterSpacing: "0.04em" }}>
-                      {vm.name}
+                      <Link
+                        to={`/vm/${vm.id}`}
+                        onClick={(e) => e.stopPropagation()}
+                        style={{ color: "inherit" }}
+                      >
+                        {vm.name}
+                      </Link>
                     </div>
                     <div className="muted tiny">
                       {vm.ip_address ?? "no ip"} · {vm.arch} · {shortId(vm.id)}
@@ -314,8 +336,14 @@ export function FleetPage() {
                   <td className="muted">{timeAgo(vm.last_heartbeat_at)}</td>
                   <td style={{ textAlign: "right" }}>
                     {vm.state === "pending" && isAdmin ? (
-                      <button className="btn btn--primary btn--sm" disabled={approve.isPending} onClick={(e) => onApprove(e, vm.id)}>
-                        {approve.isPending && approve.variables === vm.id ? <span className="spin" /> : "Approve"}
+                      <button
+                        className="btn btn--primary btn--sm"
+                        disabled={approve.isPending}
+                        aria-busy={approve.isPending && approve.variables === vm.id}
+                        aria-label="Approve"
+                        onClick={(e) => onApprove(e, vm.id)}
+                      >
+                        {approve.isPending && approve.variables === vm.id ? <Spinner aria-hidden /> : "Approve"}
                       </button>
                     ) : (
                       <span className="muted">›</span>
@@ -330,7 +358,7 @@ export function FleetPage() {
 
         {isLoading && (
           <div style={{ padding: 40, textAlign: "center" }}>
-            <span className="spin" />
+            <Spinner />
           </div>
         )}
         {!isLoading && vmsError && (

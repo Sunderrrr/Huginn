@@ -22,6 +22,7 @@ import { BrowserAutomation } from "../components/BrowserAutomation";
 import { ModeBadge, StateBadge, TagBadge } from "../components/badges";
 import { TaskResultView } from "../components/TaskOutput";
 import { Modal } from "../components/Dialog";
+import { Spinner } from "../components/Spinner";
 import { useToast } from "../components/Toast";
 import { fmtTime, timeAgo } from "../lib/format";
 import { scriptFile, uninstallCommand } from "../lib/commands";
@@ -78,7 +79,7 @@ export function VMDetailPage() {
   if (isLoading) {
     return (
       <div style={{ display: "grid", placeItems: "center", padding: 80 }}>
-        <span className="spin" />
+        <Spinner />
       </div>
     );
   }
@@ -316,9 +317,13 @@ export function VMDetailPage() {
                   className={stale ? "btn btn--sm btn--primary" : "btn btn--sm"}
                   onClick={doUpdate}
                   disabled={triggerUpdate.isPending}
+                  aria-busy={triggerUpdate.isPending}
+                  aria-label={
+                    stale ? `⟳ Update worker → ${settings?.target_worker_version}` : "⟳ Update worker"
+                  }
                 >
                   {triggerUpdate.isPending ? (
-                    <span className="spin" />
+                    <Spinner aria-hidden />
                   ) : (
                     <>⟳ Update worker{stale ? ` → ${settings?.target_worker_version}` : ""}</>
                   )}
@@ -459,8 +464,14 @@ export function VMDetailPage() {
                       onChange={(e) => setServiceParam(e.target.value)}
                     />
                   )}
-                  <button className="btn btn--primary" onClick={doAction} disabled={runAction.isPending}>
-                    {runAction.isPending ? <span className="spin" /> : "Run ›"}
+                  <button
+                    className="btn btn--primary"
+                    onClick={doAction}
+                    disabled={runAction.isPending}
+                    aria-busy={runAction.isPending}
+                    aria-label="Run ›"
+                  >
+                    {runAction.isPending ? <Spinner aria-hidden /> : "Run ›"}
                   </button>
                 </div>
                 <div className="muted tiny" style={{ marginTop: 8 }}>
@@ -487,8 +498,14 @@ export function VMDetailPage() {
                     onChange={(e) => setCommand(e.target.value)}
                     onKeyDown={(e) => e.key === "Enter" && command && doCommand()}
                   />
-                  <button className="btn btn--danger" onClick={doCommand} disabled={!command || runCommand.isPending}>
-                    {runCommand.isPending ? <span className="spin" /> : "Exec"}
+                  <button
+                    className="btn btn--danger"
+                    onClick={doCommand}
+                    disabled={!command || runCommand.isPending}
+                    aria-busy={runCommand.isPending}
+                    aria-label="Exec"
+                  >
+                    {runCommand.isPending ? <Spinner aria-hidden /> : "Exec"}
                   </button>
                 </div>
               </div>
@@ -546,7 +563,7 @@ export function VMDetailPage() {
               <strong>{vm.name}</strong>. Every command is audited. Enable only when necessary.
             </p>
             <div className="row" style={{ justifyContent: "flex-end" }}>
-              <button className="btn btn--ghost" onClick={() => setConfirmMode(null)}>
+              <button autoFocus className="btn btn--ghost" onClick={() => setConfirmMode(null)}>
                 Cancel
               </button>
               <button className="btn btn--danger" onClick={confirmModeChange}>
@@ -558,7 +575,7 @@ export function VMDetailPage() {
           <div>
             <p style={{ marginBottom: 16 }}>Return {vm.name} to whitelist-only execution?</p>
             <div className="row" style={{ justifyContent: "flex-end" }}>
-              <button className="btn btn--ghost" onClick={() => setConfirmMode(null)}>
+              <button autoFocus className="btn btn--ghost" onClick={() => setConfirmMode(null)}>
                 Cancel
               </button>
               <button className="btn btn--primary" onClick={confirmModeChange}>
@@ -592,11 +609,17 @@ export function VMDetailPage() {
             </label>
           )}
           <div className="row" style={{ justifyContent: "flex-end" }}>
-            <button className="btn btn--ghost" onClick={() => setConfirmRevoke(false)}>
+            <button autoFocus className="btn btn--ghost" onClick={() => setConfirmRevoke(false)}>
               Cancel
             </button>
-            <button className="btn btn--danger" onClick={doRevoke} disabled={revoke.isPending}>
-              {revoke.isPending ? <span className="spin" /> : "Revoke node"}
+            <button
+              className="btn btn--danger"
+              onClick={doRevoke}
+              disabled={revoke.isPending}
+              aria-busy={revoke.isPending}
+              aria-label="Revoke node"
+            >
+              {revoke.isPending ? <Spinner aria-hidden /> : "Revoke node"}
             </button>
           </div>
         </div>
@@ -610,11 +633,17 @@ export function VMDetailPage() {
             grants. The audit history is kept. This cannot be undone.
           </p>
           <div className="row" style={{ justifyContent: "flex-end" }}>
-            <button className="btn btn--ghost" onClick={() => setConfirmDelete(false)}>
+            <button autoFocus className="btn btn--ghost" onClick={() => setConfirmDelete(false)}>
               Cancel
             </button>
-            <button className="btn btn--danger" onClick={doDelete} disabled={del.isPending}>
-              {del.isPending ? <span className="spin" /> : "Delete permanently"}
+            <button
+              className="btn btn--danger"
+              onClick={doDelete}
+              disabled={del.isPending}
+              aria-busy={del.isPending}
+              aria-label="Delete permanently"
+            >
+              {del.isPending ? <Spinner aria-hidden /> : "Delete permanently"}
             </button>
           </div>
         </div>

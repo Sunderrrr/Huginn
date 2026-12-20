@@ -19,16 +19,27 @@ const COLOR: Record<ToastKind, string> = {
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([]);
 
-  const push = useCallback((kind: ToastKind, msg: string) => {
-    const id = Date.now() + Math.random();
-    setToasts((t) => [...t, { id, kind, msg }]);
-    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 4200);
+  const dismiss = useCallback((id: number) => {
+    setToasts((t) => t.filter((x) => x.id !== id));
   }, []);
+
+  const push = useCallback(
+    (kind: ToastKind, msg: string) => {
+      const id = Date.now() + Math.random();
+      setToasts((t) => [...t, { id, kind, msg }]);
+      if (kind !== "err") {
+        setTimeout(() => dismiss(id), 4200);
+      }
+    },
+    [dismiss],
+  );
 
   return (
     <ToastContext.Provider value={push}>
       {children}
       <div
+        role="region"
+        aria-label="Notifications"
         style={{
           position: "fixed",
           bottom: 24,
@@ -44,6 +55,8 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           {toasts.map((t) => (
             <motion.div
               key={t.id}
+              role={t.kind === "err" ? "alert" : "status"}
+              aria-atomic="true"
               initial={{ opacity: 0, x: 40, scale: 0.96 }}
               animate={{ opacity: 1, x: 0, scale: 1 }}
               exit={{ opacity: 0, x: 40, scale: 0.96 }}
@@ -58,10 +71,27 @@ export function ToastProvider({ children }: { children: ReactNode }) {
                 boxShadow: "var(--shadow)",
               }}
             >
-              <span style={{ color: COLOR[t.kind], fontFamily: "var(--font-display)" }}>
+              <span aria-hidden style={{ color: COLOR[t.kind], fontFamily: "var(--font-display)" }}>
                 {t.kind === "ok" ? "✓" : t.kind === "err" ? "✕" : "›"}
               </span>
               <span style={{ fontSize: 13 }}>{t.msg}</span>
+              <button
+                type="button"
+                onClick={() => dismiss(t.id)}
+                aria-label="Close notification"
+                style={{
+                  marginLeft: "auto",
+                  background: "none",
+                  border: "none",
+                  color: "var(--dim)",
+                  cursor: "pointer",
+                  fontSize: 14,
+                  lineHeight: 1,
+                  padding: "0 2px",
+                }}
+              >
+                ×
+              </button>
             </motion.div>
           ))}
         </AnimatePresence>

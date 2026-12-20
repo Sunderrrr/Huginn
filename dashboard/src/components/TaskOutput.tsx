@@ -1,5 +1,6 @@
 import type { Task, TaskStatus } from "../api/types";
 import { TaskStatusTag } from "./badges";
+import { Spinner } from "./Spinner";
 
 // Browser tasks embed captures in stdout as `step N (action): data:…` lines.
 // One line = one capture: screenshots (image) as <img>, PDFs as a download
@@ -32,7 +33,13 @@ export function TaskOutput({ stdout }: { stdout: string }) {
   let shots = 0;
   let pdfs = 0;
   return (
-    <div className="codeblock" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+    <div
+      role="region"
+      aria-label="Task output"
+      aria-live="polite"
+      className="codeblock"
+      style={{ display: "flex", flexDirection: "column", gap: 8 }}
+    >
       {stdout.split("\n").map((line, i) => {
         const uri = screenshotUri(line);
         const pdf = uri ? null : pdfUri(line);
@@ -95,10 +102,10 @@ const IN_FLIGHT: ReadonlySet<TaskStatus> = new Set(["pending", "dispatched", "ru
 export function TaskResultView({ task }: { task: Task }) {
   return (
     <div style={{ marginTop: 12 }}>
-      <div className="row" style={{ gap: 12, marginBottom: 6 }}>
+      <div className="row" aria-live="polite" style={{ gap: 12, marginBottom: 6 }}>
         <TaskStatusTag status={task.status} />
         {task.exit_code !== null && <span className="muted tiny">exit {task.exit_code}</span>}
-        {IN_FLIGHT.has(task.status) && <span className="spin" />}
+        {IN_FLIGHT.has(task.status) && <Spinner />}
       </div>
       {task.stdout && <TaskOutput stdout={task.stdout} />}
       {task.stderr && (

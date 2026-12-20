@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setToken } from "../api/client";
 import type { Tag, User, VM } from "../api/types";
@@ -113,10 +113,13 @@ function renderPage() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const result = render(
     <QueryClientProvider client={qc}>
-      <MemoryRouter>
+      <MemoryRouter initialEntries={["/fleet"]}>
         <AuthProvider>
           <ToastProvider>
-            <FleetPage />
+            <Routes>
+              <Route path="/fleet" element={<FleetPage />} />
+              <Route path="/vm/:id" element={<div>VM detail route</div>} />
+            </Routes>
           </ToastProvider>
         </AuthProvider>
       </MemoryRouter>
@@ -290,6 +293,54 @@ describe("FleetPage", () => {
     expect(screen.getByRole("alert")).not.toHaveTextContent(/vm-2/);
   });
 
+  it("opens a VM with a real keyboard link while keeping row click navigation", async () => {
+    stubApi({
+      vms: [vm({ id: "vm-1", name: "vm-1" }), vm({ id: "vm-2", name: "vm-2" })],
+      tags: [],
+    });
+    const user = userEvent.setup();
+    renderPage();
+
+    const link = await screen.findByRole("link", { name: "vm-1" });
+    expect(link).toHaveAttribute("href", "/vm/vm-1");
+    link.focus();
+    await user.keyboard("{Enter}");
+    expect(await screen.findByText("VM detail route")).toBeInTheDocument();
+  });
+
+  it("navigates when the row is clicked", async () => {
+    stubApi({ vms: [vm({ id: "vm-1", name: "vm-1" })], tags: [] });
+    const user = userEvent.setup();
+    renderPage();
+
+    const row = (await screen.findByText("vm-1")).closest("tr")!;
+    await user.click(row);
+    expect(await screen.findByText("VM detail route")).toBeInTheDocument();
+  });
+
+  it("names the table and fields, labels the action column, and exposes tag filter state", async () => {
+    stubApi({
+      vms: [vm({ id: "vm-1", name: "vm-1", tags: [TAG_A] })],
+      tags: [TAG_A],
+    });
+    const user = userEvent.setup();
+    renderPage();
+
+    await screen.findByText("vm-1");
+    expect(screen.getByRole("table", { name: /fleet/i })).toBeInTheDocument();
+    expect(screen.getByRole("columnheader", { name: /actions/i })).toBeInTheDocument();
+
+    const filter = screen.getByRole("button", { name: /alpha/i });
+    expect(filter).toHaveAttribute("aria-pressed", "false");
+    await user.click(filter);
+    expect(filter).toHaveAttribute("aria-pressed", "true");
+
+    await user.click(screen.getByLabelText("select vm-1"));
+    expect(screen.getByRole("combobox", { name: /bulk action/i })).toBeInTheDocument();
+    await user.selectOptions(screen.getByRole("combobox", { name: /bulk action/i }), "restart_service");
+    expect(screen.getByRole("textbox", { name: /service/i })).toBeInTheDocument();
+  });
+
   it("shows the pending spinner only on the VM being approved", async () => {
     const vm1 = vm({ id: "vm-1", name: "vm-1", state: "pending" });
     const vm2 = vm({ id: "vm-2", name: "vm-2", state: "pending" });
@@ -306,7 +357,13 @@ describe("FleetPage", () => {
     await user.click(button1);
 
     await waitFor(() => expect(button1.querySelector(".spin")).not.toBeNull());
+    const spinner = button1.querySelector(".spin")!;
     expect(button1).toBeDisabled();
+    expect(button1).toHaveAttribute("aria-busy", "true");
+    expect(button1).toHaveAccessibleName("Approve");
+    expect(spinner).toHaveAttribute("aria-hidden", "true");
+    expect(spinner).not.toHaveAttribute("role");
+    expect(screen.queryByRole("status")).toBeNull();
     expect(button2).toBeDisabled();
     expect(button2.querySelector(".spin")).toBeNull();
     expect(button2).toHaveTextContent("Approve");

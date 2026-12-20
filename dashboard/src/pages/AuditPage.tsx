@@ -5,6 +5,7 @@ import { useAudit } from "../api/hooks";
 import type { AuditVerifyResult } from "../api/types";
 import { useAuth } from "../auth/AuthContext";
 import { useToast } from "../components/Toast";
+import { Spinner } from "../components/Spinner";
 import { fmtTime } from "../lib/format";
 
 const EVENT_TYPES = [
@@ -78,8 +79,14 @@ export function AuditPage() {
             ))}
           </select>
           {user?.role === "admin" && (
-            <button className="btn" onClick={verify} disabled={verifying}>
-              {verifying ? <span className="spin" /> : "✓ Verify chain"}
+            <button
+              className="btn"
+              onClick={verify}
+              disabled={verifying}
+              aria-busy={verifying}
+              aria-label="✓ Verify chain"
+            >
+              {verifying ? <Spinner aria-hidden /> : "✓ Verify chain"}
             </button>
           )}
         </div>
@@ -127,7 +134,7 @@ export function AuditPage() {
         </table>
         {isLoading && (
           <div style={{ padding: 36, textAlign: "center" }}>
-            <span className="spin" />
+            <Spinner />
           </div>
         )}
       </motion.div>
