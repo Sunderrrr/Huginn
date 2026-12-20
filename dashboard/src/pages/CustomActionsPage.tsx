@@ -8,6 +8,7 @@ import {
   useUpdateCustomAction,
 } from "../api/hooks";
 import { useToast } from "../components/Toast";
+import { Spinner } from "../components/Spinner";
 
 export function CustomActionsPage() {
   const { data: actions, isLoading, error: actionsError } = useCustomActions();
@@ -46,7 +47,7 @@ export function CustomActionsPage() {
     }
   }
 
-  if (isLoading) return <span className="spin" />;
+  if (isLoading) return <Spinner />;
 
   return (
     <div>
@@ -108,8 +109,14 @@ export function CustomActionsPage() {
               <span className="muted tiny">No tags yet — create some on the Tags page first.</span>
             )}
           </div>
-          <button className="btn btn--primary" onClick={onCreate} disabled={create.isPending}>
-            {create.isPending ? <span className="spin" /> : "Create ›"}
+          <button
+            className="btn btn--primary"
+            onClick={onCreate}
+            disabled={create.isPending}
+            aria-busy={create.isPending}
+            aria-label="Create ›"
+          >
+            {create.isPending ? <Spinner aria-hidden /> : "Create ›"}
           </button>
         </motion.div>
 
@@ -150,6 +157,8 @@ export function CustomActionsPage() {
                     <button
                       className={`btn btn--sm ${a.enabled ? "btn--ghost" : ""}`}
                       disabled={update.isPending && update.variables?.id === a.id}
+                      aria-busy={update.isPending && update.variables?.id === a.id}
+                      aria-label={a.enabled ? "on" : "off"}
                       onClick={() => {
                         if (update.isPending) return;
                         update.mutateAsync({ id: a.id, enabled: !a.enabled }).then(
@@ -159,7 +168,7 @@ export function CustomActionsPage() {
                       }}
                     >
                       {update.isPending && update.variables?.id === a.id ? (
-                        <span className="spin" />
+                        <Spinner aria-hidden />
                       ) : a.enabled ? (
                         "on"
                       ) : (
@@ -171,6 +180,8 @@ export function CustomActionsPage() {
                     <button
                       className="btn btn--danger btn--sm"
                       disabled={del.isPending && del.variables === a.id}
+                      aria-busy={del.isPending && del.variables === a.id}
+                      aria-label="Delete"
                       onClick={() => {
                         if (!confirm(`Delete command "${a.name}"?`)) return;
                         if (del.isPending) return;
@@ -180,7 +191,7 @@ export function CustomActionsPage() {
                         );
                       }}
                     >
-                      {del.isPending && del.variables === a.id ? <span className="spin" /> : "Delete"}
+                      {del.isPending && del.variables === a.id ? <Spinner aria-hidden /> : "Delete"}
                     </button>
                   </td>
                 </tr>

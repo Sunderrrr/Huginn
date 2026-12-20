@@ -11,6 +11,7 @@ import {
 import type { McpTokenCreated, RateProfile } from "../api/types";
 import { Modal } from "../components/Dialog";
 import { useToast } from "../components/Toast";
+import { Spinner } from "../components/Spinner";
 import { fmtTime } from "../lib/format";
 
 const DOCS_URL = "https://github.com/Sunderrrr/Huginn/blob/main/docs/mcp-agents.md";
@@ -126,7 +127,7 @@ export function AccessTokensPage() {
     }
   }
 
-  if (isLoading) return <span className="spin" />;
+  if (isLoading) return <Spinner />;
 
   return (
     <div>
@@ -190,8 +191,14 @@ export function AccessTokensPage() {
                 <option value={90}>90 days</option>
               </select>
             </div>
-            <button className="btn btn--primary" onClick={onCreate} disabled={create.isPending || !name.trim()}>
-              {create.isPending ? <span className="spin" /> : "Create ›"}
+            <button
+              className="btn btn--primary"
+              onClick={onCreate}
+              disabled={create.isPending || !name.trim()}
+              aria-busy={create.isPending}
+              aria-label="Create ›"
+            >
+              {create.isPending ? <Spinner aria-hidden /> : "Create ›"}
             </button>
           </div>
           <div className="muted tiny" style={{ marginTop: 10 }}>
@@ -261,8 +268,10 @@ export function AccessTokensPage() {
                           className="btn btn--sm btn--primary"
                           onClick={() => saveIp(t.id)}
                           disabled={update.isPending && update.variables?.id === t.id}
+                          aria-busy={update.isPending && update.variables?.id === t.id}
+                          aria-label="save"
                         >
-                          {update.isPending && update.variables?.id === t.id ? <span className="spin" /> : "save"}
+                          {update.isPending && update.variables?.id === t.id ? <Spinner aria-hidden /> : "save"}
                         </button>
                         <button className="btn btn--sm btn--ghost" onClick={() => setEditingId(null)}>×</button>
                       </div>
@@ -307,6 +316,8 @@ export function AccessTokensPage() {
                       <button
                         className="btn btn--danger btn--sm"
                         disabled={revoke.isPending && revoke.variables === t.id}
+                        aria-busy={revoke.isPending && revoke.variables === t.id}
+                        aria-label="Revoke"
                         onClick={async () => {
                           if (!confirm(`Revoke token "${t.name}"? Agents using it stop working.`)) return;
                           if (revoke.isPending) return;
@@ -318,7 +329,7 @@ export function AccessTokensPage() {
                           }
                         }}
                       >
-                        {revoke.isPending && revoke.variables === t.id ? <span className="spin" /> : "Revoke"}
+                        {revoke.isPending && revoke.variables === t.id ? <Spinner aria-hidden /> : "Revoke"}
                       </button>
                     )}
                   </td>

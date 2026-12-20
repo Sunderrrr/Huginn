@@ -11,6 +11,7 @@ import {
 import { useAuth } from "../auth/AuthContext";
 import { Modal } from "../components/Dialog";
 import { useToast } from "../components/Toast";
+import { Spinner } from "../components/Spinner";
 import { ACTION_CATALOG, type Schedule, type ScheduleTargetKind } from "../api/types";
 import { fmtTime } from "../lib/format";
 
@@ -126,6 +127,8 @@ export function SchedulesPage() {
                       <button
                         className="btn btn--danger btn--sm"
                         disabled={del.isPending && del.variables === s.id}
+                        aria-busy={del.isPending && del.variables === s.id}
+                        aria-label="Delete"
                         onClick={() => {
                           if (!confirm(`Delete schedule "${s.name}"?`)) return;
                           if (del.isPending) return;
@@ -135,7 +138,7 @@ export function SchedulesPage() {
                           });
                         }}
                       >
-                        {del.isPending && del.variables === s.id ? <span className="spin" /> : "Delete"}
+                        {del.isPending && del.variables === s.id ? <Spinner aria-hidden /> : "Delete"}
                       </button>
                     </div>
                   </td>
@@ -360,8 +363,14 @@ function ScheduleModal({
 
         <div className="spread" style={{ marginTop: 8 }}>
           <button type="button" className="btn btn--ghost" onClick={onClose}>Cancel</button>
-          <button type="submit" className="btn btn--primary" disabled={pending}>
-            {pending ? <span className="spin" /> : editing ? "Save changes" : "Create schedule"}
+          <button
+            type="submit"
+            className="btn btn--primary"
+            disabled={pending}
+            aria-busy={pending}
+            aria-label={editing ? "Save changes" : "Create schedule"}
+          >
+            {pending ? <Spinner aria-hidden /> : editing ? "Save changes" : "Create schedule"}
           </button>
         </div>
       </form>

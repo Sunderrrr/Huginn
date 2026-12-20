@@ -15,6 +15,7 @@ import {
   useUpdateProfile,
 } from "../api/hooks";
 import { Modal } from "../components/Dialog";
+import { Spinner } from "../components/Spinner";
 import { useToast } from "../components/Toast";
 import { fmtTime } from "../lib/format";
 
@@ -194,8 +195,10 @@ export function AccountPage() {
               className="btn btn--primary"
               style={{ alignSelf: "flex-start" }}
               disabled={updateProfile.isPending || email === (me?.email ?? "")}
+              aria-busy={updateProfile.isPending}
+              aria-label="Save email"
             >
-              {updateProfile.isPending ? <span className="spin" /> : "Save email"}
+              {updateProfile.isPending ? <Spinner aria-hidden /> : "Save email"}
             </button>
           </form>
         </Section>
@@ -211,8 +214,14 @@ export function AccountPage() {
               <label className="lbl">New password</label>
               <input className="field" type="password" value={newPw} onChange={(e) => setNewPw(e.target.value)} />
             </div>
-            <button className="btn btn--primary" style={{ alignSelf: "flex-start" }} disabled={changePw.isPending || newPw.length < 12}>
-              {changePw.isPending ? <span className="spin" /> : "Change password"}
+            <button
+              className="btn btn--primary"
+              style={{ alignSelf: "flex-start" }}
+              disabled={changePw.isPending || newPw.length < 12}
+              aria-busy={changePw.isPending}
+              aria-label="Change password"
+            >
+              {changePw.isPending ? <Spinner aria-hidden /> : "Change password"}
             </button>
           </form>
         </Section>
@@ -236,8 +245,13 @@ export function AccountPage() {
                 <input className="field" value={totpCode} onChange={(e) => setTotpCode(e.target.value)} placeholder="123456" inputMode="numeric" />
               </div>
               <div className="row" style={{ gap: 8 }}>
-                <button className="btn btn--primary" disabled={enrollFinish.isPending || !totpCode}>
-                  {enrollFinish.isPending ? <span className="spin" /> : "Enable"}
+                <button
+                  className="btn btn--primary"
+                  disabled={enrollFinish.isPending || !totpCode}
+                  aria-busy={enrollFinish.isPending}
+                  aria-label="Enable"
+                >
+                  {enrollFinish.isPending ? <Spinner aria-hidden /> : "Enable"}
                 </button>
                 <button type="button" className="btn btn--ghost" onClick={() => setSecret(null)}>Cancel</button>
               </div>
@@ -245,8 +259,14 @@ export function AccountPage() {
           ) : (
             <div className="row" style={{ justifyContent: "space-between" }}>
               <span className="muted tiny">Not configured.</span>
-              <button className="btn btn--sm btn--primary" onClick={startTotp} disabled={enrollBegin.isPending}>
-                {enrollBegin.isPending ? <span className="spin" /> : "Enable"}
+              <button
+                className="btn btn--sm btn--primary"
+                onClick={startTotp}
+                disabled={enrollBegin.isPending}
+                aria-busy={enrollBegin.isPending}
+                aria-label="Enable"
+              >
+                {enrollBegin.isPending ? <Spinner aria-hidden /> : "Enable"}
               </button>
             </div>
           )}
@@ -278,8 +298,14 @@ export function AccountPage() {
                         value={editName}
                         onChange={(e) => setEditName(e.target.value)}
                       />
-                      <button className="btn btn--sm btn--primary" type="submit" disabled={renamePasskey.isPending}>
-                        {renamePasskey.isPending ? <span className="spin" /> : "Save"}
+                      <button
+                        className="btn btn--sm btn--primary"
+                        type="submit"
+                        disabled={renamePasskey.isPending}
+                        aria-busy={renamePasskey.isPending}
+                        aria-label="Save"
+                      >
+                        {renamePasskey.isPending ? <Spinner aria-hidden /> : "Save"}
                       </button>
                       <button className="btn btn--sm btn--ghost" type="button" onClick={() => setEditingId(null)}>Cancel</button>
                     </form>
@@ -302,6 +328,8 @@ export function AccountPage() {
                 <button
                   className="btn btn--sm btn--danger"
                   disabled={deletePasskey.isPending && deletePasskey.variables === p.id}
+                  aria-busy={deletePasskey.isPending && deletePasskey.variables === p.id}
+                  aria-label="Remove"
                   onClick={async () => {
                     if (deletePasskey.isPending) return;
                     try {
@@ -313,15 +341,22 @@ export function AccountPage() {
                   }}
                 >
                   {deletePasskey.isPending && deletePasskey.variables === p.id ? (
-                    <span className="spin" />
+                    <Spinner aria-hidden />
                   ) : (
                     "Remove"
                   )}
                 </button>
               </div>
             ))}
-            <button className="btn btn--sm" style={{ alignSelf: "flex-start", marginTop: 4 }} onClick={addPasskey} disabled={registerPasskey.isPending}>
-              {registerPasskey.isPending ? <span className="spin" /> : "Add passkey"}
+            <button
+              className="btn btn--sm"
+              style={{ alignSelf: "flex-start", marginTop: 4 }}
+              onClick={addPasskey}
+              disabled={registerPasskey.isPending}
+              aria-busy={registerPasskey.isPending}
+              aria-label="Add passkey"
+            >
+              {registerPasskey.isPending ? <Spinner aria-hidden /> : "Add passkey"}
             </button>
             <div className="muted tiny" style={{ lineHeight: 1.6 }}>
               Passkeys require reaching the dashboard over its configured domain (not a bare IP).
@@ -352,17 +387,24 @@ export function AccountPage() {
       <Modal open={showDisable} onClose={() => setShowDisable(false)} title="Disable 2FA" width={420}>
         <form onSubmit={doDisable} className="stack" style={{ gap: 14 }}>
           <p className="muted tiny">Enter a current authenticator code to confirm.</p>
-          <input className="field" value={disableCode} onChange={(e) => setDisableCode(e.target.value)} placeholder="123456" inputMode="numeric" autoFocus />
+          <input className="field" value={disableCode} onChange={(e) => setDisableCode(e.target.value)} placeholder="123456" inputMode="numeric" />
           <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
-            <button type="button" className="btn btn--ghost" onClick={() => setShowDisable(false)}>Cancel</button>
-            <button className="btn btn--danger" disabled={disableTotp.isPending || !disableCode}>
-              {disableTotp.isPending ? <span className="spin" /> : "Disable 2FA"}
+            <button type="button" autoFocus className="btn btn--ghost" onClick={() => setShowDisable(false)}>Cancel</button>
+            <button
+              className="btn btn--danger"
+              disabled={disableTotp.isPending || !disableCode}
+              aria-busy={disableTotp.isPending}
+              aria-label="Disable 2FA"
+            >
+              {disableTotp.isPending ? <Spinner aria-hidden /> : "Disable 2FA"}
             </button>
           </div>
           <button
             type="button"
             className="btn btn--ghost btn--sm"
             disabled={regen.isPending || !disableCode}
+            aria-busy={regen.isPending}
+            aria-label="…or regenerate backup codes instead"
             onClick={async () => {
               if (regen.isPending) return;
               try {
@@ -375,7 +417,7 @@ export function AccountPage() {
               }
             }}
           >
-            {regen.isPending ? <span className="spin" /> : "…or regenerate backup codes instead"}
+            {regen.isPending ? <Spinner aria-hidden /> : "…or regenerate backup codes instead"}
           </button>
         </form>
       </Modal>

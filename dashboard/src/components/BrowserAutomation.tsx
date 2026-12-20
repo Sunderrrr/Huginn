@@ -16,6 +16,7 @@ import type { Task, VM } from "../api/types";
 import { useAuth } from "../auth/AuthContext";
 import { TaskResultView } from "./TaskOutput";
 import { useToast } from "./Toast";
+import { Spinner } from "./Spinner";
 
 // Mirrors the hub/worker step catalog — a client-side affordance only; the
 // hub re-validates every step authoritatively (URL scheme, caps, fields).
@@ -285,9 +286,13 @@ export function BrowserAutomation({ vm }: { vm: VM }) {
                 className={`btn btn--sm ${engine === "missing" ? "btn--primary" : ""}`}
                 onClick={installEngine}
                 disabled={!isActive || install.isPending}
+                aria-busy={install.isPending}
+                aria-label={
+                  engine === "installed" ? "Reinstall browser engine" : "Install browser engine"
+                }
               >
                 {install.isPending ? (
-                  <span className="spin" />
+                  <Spinner aria-hidden />
                 ) : engine === "installed" ? (
                   "Reinstall browser engine"
                 ) : (
@@ -375,8 +380,10 @@ export function BrowserAutomation({ vm }: { vm: VM }) {
                   className="btn btn--primary"
                   onClick={doRun}
                   disabled={run.isPending || engine === "missing"}
+                  aria-busy={run.isPending}
+                  aria-label="Run ›"
                 >
-                  {run.isPending ? <span className="spin" /> : "Run ›"}
+                  {run.isPending ? <Spinner aria-hidden /> : "Run ›"}
                 </button>
               </span>
             </div>

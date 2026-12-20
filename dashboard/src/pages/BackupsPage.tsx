@@ -9,6 +9,7 @@ import {
 } from "../api/hooks";
 import { useAuth } from "../auth/AuthContext";
 import { useToast } from "../components/Toast";
+import { Spinner } from "../components/Spinner";
 import type { BackupRunResult, Settings } from "../api/types";
 import { fmtBytes, fmtTime } from "../lib/format";
 
@@ -290,8 +291,14 @@ export function BackupsPage() {
           {isAdmin ? (
             <div className="spread" style={{ marginTop: 20 }}>
               <span className="muted tiny">updated {fmtTime(settings?.updated_at ?? null)}</span>
-              <button className="btn btn--primary" onClick={save} disabled={update.isPending}>
-                {update.isPending ? <span className="spin" /> : "Save target"}
+              <button
+                className="btn btn--primary"
+                onClick={save}
+                disabled={update.isPending}
+                aria-busy={update.isPending}
+                aria-label="Save target"
+              >
+                {update.isPending ? <Spinner aria-hidden /> : "Save target"}
               </button>
             </div>
           ) : (
@@ -328,9 +335,11 @@ export function BackupsPage() {
                 className="btn btn--primary"
                 onClick={runNow}
                 disabled={create.isPending || !s3Configured}
+                aria-busy={create.isPending}
+                aria-label="Back up now"
                 title={s3Configured ? "Run a backup now" : "Configure the S3 target first"}
               >
-                {create.isPending ? <span className="spin" /> : "Back up now"}
+                {create.isPending ? <Spinner aria-hidden /> : "Back up now"}
               </button>
             )}
           </div>
@@ -369,7 +378,7 @@ export function BackupsPage() {
             </div>
           ) : loadingBackups && !backups ? (
             <div style={{ padding: 28 }}>
-              <span className="spin" />
+              <Spinner />
             </div>
           ) : !s3Configured ? (
             <div style={{ padding: "36px 28px", textAlign: "center" }}>
@@ -406,9 +415,11 @@ export function BackupsPage() {
                           <button
                             className="btn btn--danger btn--sm"
                             disabled={del.isPending}
+                            aria-busy={del.isPending && del.variables === b.name}
+                            aria-label="Delete"
                             onClick={() => remove(b.name)}
                           >
-                            {del.isPending && del.variables === b.name ? <span className="spin" /> : "Delete"}
+                            {del.isPending && del.variables === b.name ? <Spinner aria-hidden /> : "Delete"}
                           </button>
                         )}
                       </td>

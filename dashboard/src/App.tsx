@@ -1,7 +1,9 @@
+import { MotionConfig } from "framer-motion";
 import { Navigate, Route, Routes } from "react-router-dom";
 import { getToken } from "./api/client";
 import { useAuth } from "./auth/AuthContext";
 import { Layout } from "./components/Layout";
+import { Spinner } from "./components/Spinner";
 import { LoginPage } from "./pages/LoginPage";
 import { FleetPage } from "./pages/FleetPage";
 import { VMDetailPage } from "./pages/VMDetailPage";
@@ -27,7 +29,7 @@ function Protected({ children }: { children: React.ReactNode }) {
   if (loading) {
     return (
       <div style={{ display: "grid", placeItems: "center", height: "100vh" }}>
-        <span className="spin" />
+        <Spinner />
       </div>
     );
   }
@@ -58,72 +60,74 @@ function RequireRole({ min, children }: { min: MinRole; children: React.ReactNod
 
 export function App() {
   return (
-    <Routes>
-      <Route path="/login" element={<LoginPage />} />
-      <Route
-        element={
-          <Protected>
-            <Layout />
-          </Protected>
-        }
-      >
-        <Route path="/" element={<HomePage />} />
-        <Route path="/fleet" element={<FleetPage />} />
-        <Route path="/vm/:id" element={<VMDetailPage />} />
-        {/* Operator+ (the hub requires an operator to read the audit log). */}
+    <MotionConfig reducedMotion="user">
+      <Routes>
+        <Route path="/login" element={<LoginPage />} />
         <Route
-          path="/audit"
           element={
-            <RequireRole min="operator">
-              <AuditPage />
-            </RequireRole>
+            <Protected>
+              <Layout />
+            </Protected>
           }
-        />
-        <Route path="/settings" element={<SettingsPage />} />
-        <Route
-          path="/users"
-          element={
-            <RequireRole min="admin">
-              <UsersPage />
-            </RequireRole>
-          }
-        />
-        <Route
-          path="/tags"
-          element={
-            <RequireRole min="admin">
-              <TagsPage />
-            </RequireRole>
-          }
-        />
-        <Route
-          path="/commands"
-          element={
-            <RequireRole min="admin">
-              <CustomActionsPage />
-            </RequireRole>
-          }
-        />
-        <Route
-          path="/schedules"
-          element={
-            <RequireRole min="admin">
-              <SchedulesPage />
-            </RequireRole>
-          }
-        />
-        <Route
-          path="/backups"
-          element={
-            <RequireRole min="admin">
-              <BackupsPage />
-            </RequireRole>
-          }
-        />
-        <Route path="/access-tokens" element={<AccessTokensPage />} />
-        <Route path="/account" element={<AccountPage />} />
-      </Route>
-      <Route path="*" element={<Navigate to="/" replace />} />
-    </Routes>
+        >
+          <Route path="/" element={<HomePage />} />
+          <Route path="/fleet" element={<FleetPage />} />
+          <Route path="/vm/:id" element={<VMDetailPage />} />
+          {/* Operator+ (the hub requires an operator to read the audit log). */}
+          <Route
+            path="/audit"
+            element={
+              <RequireRole min="operator">
+                <AuditPage />
+              </RequireRole>
+            }
+          />
+          <Route path="/settings" element={<SettingsPage />} />
+          <Route
+            path="/users"
+            element={
+              <RequireRole min="admin">
+                <UsersPage />
+              </RequireRole>
+            }
+          />
+          <Route
+            path="/tags"
+            element={
+              <RequireRole min="admin">
+                <TagsPage />
+              </RequireRole>
+            }
+          />
+          <Route
+            path="/commands"
+            element={
+              <RequireRole min="admin">
+                <CustomActionsPage />
+              </RequireRole>
+            }
+          />
+          <Route
+            path="/schedules"
+            element={
+              <RequireRole min="admin">
+                <SchedulesPage />
+              </RequireRole>
+            }
+          />
+          <Route
+            path="/backups"
+            element={
+              <RequireRole min="admin">
+                <BackupsPage />
+              </RequireRole>
+            }
+          />
+          <Route path="/access-tokens" element={<AccessTokensPage />} />
+          <Route path="/account" element={<AccountPage />} />
+        </Route>
+        <Route path="*" element={<Navigate to="/" replace />} />
+      </Routes>
+    </MotionConfig>
   );
 }

@@ -334,4 +334,16 @@ describe("VMDetailPage states and actions", () => {
 
     expect(await screen.findByText(/uninstall task already running/i)).toBeInTheDocument();
   });
+
+  it("focuses Cancel when a destructive confirmation opens", async () => {
+    stubDetail();
+    const user = userEvent.setup();
+    renderPage();
+
+    await screen.findByText("vm-1");
+    await user.click(screen.getByRole("button", { name: /revoke node/i }));
+    const dialog = await screen.findByRole("dialog", { name: /revoke node/i });
+    expect(dialog).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /cancel/i })).toHaveFocus();
+  });
 });

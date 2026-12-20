@@ -9,6 +9,7 @@ import {
 } from "../api/hooks";
 import { useAuth } from "../auth/AuthContext";
 import { useToast } from "../components/Toast";
+import { Spinner } from "../components/Spinner";
 import type { Settings } from "../api/types";
 import { fmtTime } from "../lib/format";
 
@@ -297,15 +298,19 @@ export function SettingsPage() {
                         className="btn btn--primary"
                         onClick={approveProposal}
                         disabled={approveEngine.isPending}
+                        aria-busy={approveEngine.isPending}
+                        aria-label="Approve"
                       >
-                        {approveEngine.isPending ? <span className="spin" /> : "Approve"}
+                        {approveEngine.isPending ? <Spinner aria-hidden /> : "Approve"}
                       </button>
                       <button
                         className="btn"
                         onClick={dismissProposal}
                         disabled={dismissEngine.isPending}
+                        aria-busy={dismissEngine.isPending}
+                        aria-label="Dismiss"
                       >
-                        {dismissEngine.isPending ? <span className="spin" /> : "Dismiss"}
+                        {dismissEngine.isPending ? <Spinner aria-hidden /> : "Dismiss"}
                       </button>
                     </div>
                   </div>
@@ -470,8 +475,14 @@ export function SettingsPage() {
         {isAdmin ? (
           <div className="spread">
             <span className="muted tiny">updated {fmtTime(settings?.updated_at ?? null)}</span>
-            <button className="btn btn--primary" onClick={save} disabled={update.isPending}>
-              {update.isPending ? <span className="spin" /> : "Save settings"}
+            <button
+              className="btn btn--primary"
+              onClick={save}
+              disabled={update.isPending}
+              aria-busy={update.isPending}
+              aria-label="Save settings"
+            >
+              {update.isPending ? <Spinner aria-hidden /> : "Save settings"}
             </button>
           </div>
         ) : (

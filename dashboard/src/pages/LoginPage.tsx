@@ -6,6 +6,7 @@ import { api, ApiError, hasSessionExpired } from "../api/client";
 import { useAuthConfig } from "../api/hooks";
 import { useAuth } from "../auth/AuthContext";
 import { useToast } from "../components/Toast";
+import { Spinner } from "../components/Spinner";
 import type { TotpEnrollBegin } from "../api/types";
 
 type Step = "credentials" | "mfa" | "setup";
@@ -238,8 +239,10 @@ export function LoginPage() {
                   className="btn btn--primary"
                   style={{ width: "100%", justifyContent: "center" }}
                   disabled={busy || !username || !password}
+                  aria-busy={busy}
+                  aria-label="Authenticate ›"
                 >
-                  {busy ? <span className="spin" /> : "Authenticate ›"}
+                  {busy ? <Spinner aria-hidden /> : "Authenticate ›"}
                 </motion.button>
               </form>
             )}
@@ -301,8 +304,10 @@ export function LoginPage() {
               className="btn btn--primary"
               style={{ width: "100%", justifyContent: "center" }}
               disabled={busy || !code}
+              aria-busy={busy}
+              aria-label="Verify ›"
             >
-              {busy ? <span className="spin" /> : "Verify ›"}
+              {busy ? <Spinner aria-hidden /> : "Verify ›"}
             </button>
             <button
               type="button"
@@ -327,12 +332,26 @@ export function LoginPage() {
             </p>
             {!enroll ? (
               <div className="stack" style={{ gap: 10 }}>
-                <button className="btn btn--primary" style={{ justifyContent: "center" }} onClick={beginSetup} disabled={busy}>
-                  {busy ? <span className="spin" /> : "Authenticator app (TOTP)"}
+                <button
+                  className="btn btn--primary"
+                  style={{ justifyContent: "center" }}
+                  onClick={beginSetup}
+                  disabled={busy}
+                  aria-busy={busy}
+                  aria-label="Authenticator app (TOTP)"
+                >
+                  {busy ? <Spinner aria-hidden /> : "Authenticator app (TOTP)"}
                 </button>
                 {cfg?.webauthn_enabled && (
-                  <button className="btn" style={{ justifyContent: "center" }} onClick={setupPasskey} disabled={busy}>
-                    {busy ? <span className="spin" /> : "Passkey / security key"}
+                  <button
+                    className="btn"
+                    style={{ justifyContent: "center" }}
+                    onClick={setupPasskey}
+                    disabled={busy}
+                    aria-busy={busy}
+                    aria-label="Passkey / security key"
+                  >
+                    {busy ? <Spinner aria-hidden /> : "Passkey / security key"}
                   </button>
                 )}
               </div>
@@ -363,8 +382,10 @@ export function LoginPage() {
                   className="btn btn--primary"
                   style={{ justifyContent: "center" }}
                   disabled={busy || !setupCode}
+                  aria-busy={busy}
+                  aria-label="Enable & continue ›"
                 >
-                  {busy ? <span className="spin" /> : "Enable & continue ›"}
+                  {busy ? <Spinner aria-hidden /> : "Enable & continue ›"}
                 </button>
               </form>
             )}

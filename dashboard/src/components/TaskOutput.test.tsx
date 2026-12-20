@@ -69,6 +69,12 @@ describe("TaskOutput", () => {
     // No <img> for a PDF.
     expect(screen.queryByRole("img")).not.toBeInTheDocument();
   });
+
+  it("exposes the output as a labelled live region", () => {
+    render(<TaskOutput stdout="step 1 (navigate): https://example.com" />);
+    const region = screen.getByRole("region", { name: /task output/i });
+    expect(region).toHaveAttribute("aria-live", "polite");
+  });
 });
 
 describe("TaskResultView", () => {
@@ -83,5 +89,10 @@ describe("TaskResultView", () => {
     render(<TaskResultView task={task} />);
     expect(screen.getByText("boom")).toBeInTheDocument();
     expect(screen.getByText(/step 1 \(navigate\) failed/)).toBeInTheDocument();
+  });
+
+  it("announces an in-flight task with a loading status", () => {
+    render(<TaskResultView task={{ ...taskWith("out"), status: "running", finished_at: null }} />);
+    expect(screen.getByRole("status", { name: /loading/i })).toBeInTheDocument();
   });
 });

@@ -475,6 +475,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   passkey account must run the passkey ceremony.
 
 ### Fixed
+- **The dashboard works with a keyboard and a screen reader.** Dialogs have
+  a title, keep the focus inside, close with Escape and give the focus back to
+  the button that opened them. A dangerous confirmation starts on Cancel. Each
+  node name in the fleet table is a link. Error messages stay until you close
+  them and are read out once. Buttons say when they are busy, and animations
+  follow the system setting that asks for less motion.
 - **Custom-action schedules run again:** the scheduler now queues them with their fixed commands payload, so the worker can claim and execute them instead of being refused.
 - **A Windows worker could keep running with a stale identity.** After a
   re-enrollment, the running service still held the previous (revoked)

@@ -4,6 +4,7 @@ import { Link } from "react-router-dom";
 import { useAudit, useSchedules, useSettings, useTriggerUpdate, useVms } from "../api/hooks";
 import { useAuth } from "../auth/AuthContext";
 import { useToast } from "../components/Toast";
+import { Spinner } from "../components/Spinner";
 import { timeAgo, fmtTime } from "../lib/format";
 import type { VM, VMState } from "../api/types";
 
@@ -267,8 +268,14 @@ export function HomePage() {
               <div className="spread" style={{ marginBottom: 12 }}>
                 <div className="eyebrow">stale workers</div>
                 {isAdmin && (
-                  <button className="btn btn--sm" onClick={updateAllStale} disabled={updatingAll}>
-                    {updatingAll ? <span className="spin" /> : "update all"}
+                  <button
+                    className="btn btn--sm"
+                    onClick={updateAllStale}
+                    disabled={updatingAll}
+                    aria-busy={updatingAll}
+                    aria-label="update all"
+                  >
+                    {updatingAll ? <Spinner aria-hidden /> : "update all"}
                   </button>
                 )}
               </div>

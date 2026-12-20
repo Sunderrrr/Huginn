@@ -13,6 +13,7 @@ import {
 import { RoleBadge } from "../components/badges";
 import { Modal } from "../components/Dialog";
 import { useToast } from "../components/Toast";
+import { Spinner } from "../components/Spinner";
 import type { UserRole, User } from "../api/types";
 
 export function UsersPage() {
@@ -21,7 +22,7 @@ export function UsersPage() {
   const [createOpen, setCreateOpen] = useState(false);
   const [editUser, setEditUser] = useState<User | null>(null);
 
-  if (isLoading) return <span className="spin" />;
+  if (isLoading) return <Spinner />;
 
   return (
     <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }}>
@@ -215,8 +216,14 @@ function CreateUserModal({
           <button type="button" className="btn btn--ghost" onClick={onClose}>
             Cancel
           </button>
-          <button type="submit" className="btn btn--primary" disabled={create.isPending}>
-            {create.isPending ? <span className="spin" /> : "Create"}
+          <button
+            type="submit"
+            className="btn btn--primary"
+            disabled={create.isPending}
+            aria-busy={create.isPending}
+            aria-label="Create"
+          >
+            {create.isPending ? <Spinner aria-hidden /> : "Create"}
           </button>
         </div>
       </form>
@@ -320,8 +327,10 @@ function EditUserModal({
               className="btn btn--sm btn--primary"
               onClick={handleSaveRole}
               disabled={role === user.role || update.isPending}
+              aria-busy={update.isPending}
+              aria-label="Save"
             >
-              {update.isPending ? <span className="spin" /> : "Save"}
+              {update.isPending ? <Spinner aria-hidden /> : "Save"}
             </button>
           </div>
         </div>
@@ -347,8 +356,10 @@ function EditUserModal({
               style={{ marginTop: 8 }}
               onClick={handleSaveVms}
               disabled={setVms.isPending}
+              aria-busy={setVms.isPending}
+              aria-label="Save VM access"
             >
-              {setVms.isPending ? <span className="spin" /> : "Save VM access"}
+              {setVms.isPending ? <Spinner aria-hidden /> : "Save VM access"}
             </button>
           </div>
         )}
@@ -385,8 +396,14 @@ function EditUserModal({
                 <button type="button" className="btn btn--ghost btn--sm" onClick={() => setShowPwForm(false)}>
                   Cancel
                 </button>
-                <button type="submit" className="btn btn--sm btn--primary" disabled={changePw.isPending}>
-                  {changePw.isPending ? <span className="spin" /> : "Change password"}
+                <button
+                  type="submit"
+                  className="btn btn--sm btn--primary"
+                  disabled={changePw.isPending}
+                  aria-busy={changePw.isPending}
+                  aria-label="Change password"
+                >
+                  {changePw.isPending ? <Spinner aria-hidden /> : "Change password"}
                 </button>
               </div>
             </form>
@@ -402,6 +419,8 @@ function EditUserModal({
             <button
               className="btn btn--ghost btn--sm"
               disabled={resetMfa.isPending}
+              aria-busy={resetMfa.isPending}
+              aria-label="Reset 2FA"
               onClick={() => {
                 if (!confirm(`Reset 2FA for "${user.username}"? This removes their TOTP and passkeys.`)) return;
                 if (resetMfa.isPending) return;
@@ -414,7 +433,7 @@ function EditUserModal({
                 );
               }}
             >
-              {resetMfa.isPending ? <span className="spin" /> : "Reset 2FA"}
+              {resetMfa.isPending ? <Spinner aria-hidden /> : "Reset 2FA"}
             </button>
           </div>
         )}
@@ -426,8 +445,10 @@ function EditUserModal({
               className="btn btn--danger"
               onClick={handleDeactivate}
               disabled={deactivate.isPending}
+              aria-busy={deactivate.isPending}
+              aria-label="Deactivate user"
             >
-              {deactivate.isPending ? <span className="spin" /> : "Deactivate user"}
+              {deactivate.isPending ? <Spinner aria-hidden /> : "Deactivate user"}
             </button>
           </div>
         )}
