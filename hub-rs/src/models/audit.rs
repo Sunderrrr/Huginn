@@ -242,6 +242,7 @@ pub async fn append_chained(pool: &PgPool, mut new: AuditNew) -> Result<AuditLog
     .await?;
 
     tx.commit().await?;
+    crate::services::audit_anchor::notify_if_sensitive(&row.event_type);
     Ok(row)
 }
 

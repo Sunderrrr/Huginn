@@ -13,6 +13,7 @@
 pub mod task_events;
 
 pub use task_events::{PendingQueueWakes, QueueWaiter, TaskEvents, TaskWaiter};
+pub mod audit_anchor;
 pub mod backup;
 pub mod browser_engine;
 pub mod ldap;

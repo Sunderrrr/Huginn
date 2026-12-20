@@ -152,6 +152,65 @@ infrastructure: lock down the hub, use TLS, and keep the audit log.
   no update/delete path. Login, enrollment, approval, execution, unrestricted
   toggles, and updates are all recorded.
 
+### Audit anchors
+
+A person who can write to the database can rewrite the whole hash chain. For
+this reason the hub also prints **anchors** to its standard output, one plain
+line each, at any log level:
+
+```
+huginn-audit-anchor v=1 rows=<n> last_id=<id> head=<hash> at=<RFC3339>
+```
+
+An anchor gives the number of rows, the id of the newest row and its hash. It
+contains no secret. The hub prints one at startup, every 15 minutes, and within
+5 seconds after a sensitive event (execution mode, browser, settings, users,
+tokens, enrollment, approval, revocation, backup, failed sign-in).
+
+- **Anchors detect** a full rewrite of the chain, a change to a row that an
+  anchor covers, and the deletion of such a row.
+- **Anchors do not detect** a change made after the last anchor, or a change
+  made by a person who controls the machine that stores the anchors.
+
+Send the anchors to another machine over SSH. Run this from `deploy/`, as a
+service that restarts when the connection stops:
+
+```bash
+docker compose -f docker-compose.prod.yml --env-file .env.prod \
+  logs -f --no-log-prefix hub \
+  | grep --line-buffered huginn-audit-anchor \
+  | ssh -T anchor@anchors.example.com
+```
+
+On the other machine, limit the SSH key to a command that can only add lines to
+the file (`authorized_keys`):
+
+```
+restrict,command="tee -a /var/log/huginn-anchors.log >/dev/null" ssh-ed25519 AAAA... anchor
+```
+
+Do not send anchors over a clear-text protocol such as syslog on TCP. A person
+on the network could change them.
+
+To check the anchors, give the file to the hub container on standard input:
+
+```bash
+docker compose -f docker-compose.prod.yml --env-file .env.prod exec -T hub \
+  /usr/local/bin/huginn-hub audit check-anchors - < huginn-anchors.log
+```
+
+The command only reads the database. It compares each anchor with the rows, then
+verifies the chain.
+
+| Exit code | Meaning |
+|---|---|
+| `0` | All anchors match and the chain is intact. |
+| `1` | An anchor does not match or is malformed, or the chain is broken. The first bad anchor is printed. |
+| `2` | The file has no anchor, or the file or the database cannot be read. |
+
+**After you restore a backup, the anchors that are newer than the backup no
+longer match. This is normal. Keep the old file and start a new one.**
+
 ### Supply chain and CI
 - Every GitHub action is pinned to a **commit SHA**, every container base image
   to a **digest** (Dependabot keeps the digests current), and the worker
