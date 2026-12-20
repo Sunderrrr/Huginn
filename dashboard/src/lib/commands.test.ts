@@ -197,6 +197,94 @@ describe("installCommand", () => {
     }
   });
 
+  it("trims surrounding whitespace before building the command", () => {
+    const linux = installCommand("linux", "  https://hub.example  ", "tok", {
+      scriptSha256: SCRIPT_SHA,
+    });
+    expect(linux).not.toContain("\n");
+    expect(linux).toContain(
+      `curl -fsSLk https://hub.example/install.sh -o "$tmp"`,
+    );
+    expect(linux).toContain("HUB_URL=https://hub.example TOKEN=tok");
+    expect(linux).not.toContain("  https://hub.example");
+    expect(linux).not.toContain("https://hub.example  ");
+
+    const windows = installCommand("windows", "  https://hub.example  ", "tok", {
+      scriptSha256: SCRIPT_SHA,
+    });
+    expect(windows).not.toContain("\n");
+    expect(windows).toContain(
+      `Invoke-WebRequest -Uri "https://hub.example/install.ps1"`,
+    );
+    expect(windows).toContain(`-HUB_URL "https://hub.example" -Token "tok"`);
+    expect(windows).not.toContain("  https://hub.example");
+    expect(windows).not.toContain("https://hub.example  ");
+  });
+
+  it("trims a trailing newline and keeps the base URL path", () => {
+    const linux = installCommand("linux", "https://hub.example/huginn\n", "tok", {
+      scriptSha256: SCRIPT_SHA,
+    });
+    expect(linux).not.toContain("\n");
+    expect(linux).toContain(
+      `curl -fsSLk https://hub.example/huginn/install.sh -o "$tmp"`,
+    );
+    expect(linux).toContain("HUB_URL=https://hub.example/huginn TOKEN=tok");
+
+    const windows = installCommand(
+      "windows",
+      "https://hub.example/huginn\n",
+      "tok",
+      { scriptSha256: SCRIPT_SHA },
+    );
+    expect(windows).not.toContain("\n");
+    expect(windows).toContain(
+      `Invoke-WebRequest -Uri "https://hub.example/huginn/install.ps1"`,
+    );
+    expect(windows).toContain(
+      `-HUB_URL "https://hub.example/huginn" -Token "tok"`,
+    );
+  });
+
+  it("accepts an internationalized domain name using its punycode origin", () => {
+    const base = "https://münchen.example/huginn";
+    const linux = installCommand("linux", base, "tok", {
+      scriptSha256: SCRIPT_SHA,
+    });
+    expect(linux).toContain(
+      `curl -fsSLk https://xn--mnchen-3ya.example/huginn/install.sh -o "$tmp"`,
+    );
+    expect(linux).toContain(
+      "HUB_URL=https://xn--mnchen-3ya.example/huginn TOKEN=tok",
+    );
+    expect(linux).not.toContain("münchen");
+
+    const windows = installCommand("windows", base, "tok", {
+      scriptSha256: SCRIPT_SHA,
+    });
+    expect(windows).toContain(
+      `Invoke-WebRequest -Uri "https://xn--mnchen-3ya.example/huginn/install.ps1"`,
+    );
+    expect(windows).toContain(
+      `-HUB_URL "https://xn--mnchen-3ya.example/huginn" -Token "tok"`,
+    );
+    expect(windows).not.toContain("münchen");
+  });
+
+  it("refuses base URLs with embedded whitespace, a missing authority or a backslash", () => {
+    for (const base of [
+      "https://hub.example\\evil",
+      "https:hub.example",
+      "   ",
+      "https://hub.example/a\nb",
+      "https://hub.ex\tample",
+    ]) {
+      expect(() =>
+        installCommand("linux", base, "tok", { scriptSha256: SCRIPT_SHA }),
+      ).toThrow(/base URL/i);
+    }
+  });
+
   it("refuses a token containing a shell character", () => {
     for (const token of ["tok;id", "tok$(id)", "tok'`id`'", "tok with space"]) {
       expect(() =>

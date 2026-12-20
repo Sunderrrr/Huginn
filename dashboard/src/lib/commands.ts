@@ -30,8 +30,7 @@ const SHA256_RE = /^[0-9a-fA-F]{64}$/;
 const TOKEN_RE = /^[A-Za-z0-9_-]+$/;
 const ORIGIN_RE =
   /^https?:\/\/(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)(?::[0-9]{1,5})?$/;
-const BASE_URL_RE =
-  /^https?:\/\/(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)(?::[0-9]{1,5})?(\/.*)?$/i;
+const BASE_URL_RE = /^https?:\/\/[^/\\?#@\s]+(\/.*)?$/i;
 const PATH_SEGMENT_RE = /^[A-Za-z0-9._~-]+$/;
 
 function validateSha256(value: unknown, name: string): string {
@@ -42,12 +41,16 @@ function validateSha256(value: unknown, name: string): string {
 }
 
 function validateBaseUrl(base: unknown): string {
-  if (typeof base !== "string" || base.length === 0) {
+  if (typeof base !== "string") {
+    throw new Error("install base URL must be a URL such as https://hub.example");
+  }
+  const value = base.trim();
+  if (value.length === 0) {
     throw new Error("install base URL must be a URL such as https://hub.example");
   }
   let url: URL;
   try {
-    url = new URL(base);
+    url = new URL(value);
   } catch {
     throw new Error("install base URL must be a URL such as https://hub.example");
   }
@@ -57,7 +60,7 @@ function validateBaseUrl(base: unknown): string {
   if (url.username || url.password || url.search || url.hash) {
     throw new Error("install base URL must not carry credentials, a query or a fragment");
   }
-  const match = BASE_URL_RE.exec(base);
+  const match = BASE_URL_RE.exec(value);
   if (!match) {
     throw new Error("install base URL contains characters that are not allowed");
   }
