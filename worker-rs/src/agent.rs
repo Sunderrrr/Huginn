@@ -228,21 +228,32 @@ impl Agent {
         let received = known_received.unwrap_or(ExecMode::Whitelist);
         self.sync_local_cap(known_received).await;
         *self.received_mode.lock().await = received;
-        // Always re-derive the allowlist from the hub's CURRENT list
-        // (built-in defaults + validated additions): an empty response must
-        // drop previously-pushed domains, not keep them forever.
+        // Always re-derive the allowlist from the hub's CURRENT list: a
+        // non-empty safe list replaces the built-in defaults, so an admin can
+        // remove a default domain. An empty list falls back to the defaults.
         {
-            let mut merged = config::DEFAULT_ALLOWED_RELEASE_DOMAINS
-                .iter()
-                .map(|s| s.to_string())
-                .collect::<Vec<_>>();
+            let mut validated = Vec::new();
             for d in &resp.allowed_release_domains {
-                if !merged.contains(d) && is_safe_release_domain(d) {
-                    merged.push(d.clone());
+                if is_safe_release_domain(d) && !validated.contains(d) {
+                    validated.push(d.clone());
                 }
             }
+            let domains = if !validated.is_empty() {
+                validated
+            } else {
+                if !resp.allowed_release_domains.is_empty() {
+                    eprintln!(
+                        "huginn-worker: warning: hub allowed_release_domains {:?} has no safe domain; using defaults",
+                        resp.allowed_release_domains
+                    );
+                }
+                config::DEFAULT_ALLOWED_RELEASE_DOMAINS
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>()
+            };
             let mut state = self.state.lock().await;
-            state.allowed_release_domains = Some(merged);
+            state.allowed_release_domains = Some(domains);
         }
     }
 
@@ -308,7 +319,9 @@ impl Agent {
             task.id, task.task_type
         );
         let task_id = task.id.clone();
-        let (result, restart) = self.dispatch(task).await;
+        let attempt = task.attempt;
+        let (mut result, restart) = self.dispatch(task).await;
+        result.attempt = attempt;
         if let Err(e) = client.submit_result(&task_id, result).await {
             eprintln!("huginn-worker: submit result failed: {e}");
             return (true, false);
@@ -915,6 +928,7 @@ mod tests {
             task_type: r#type.into(),
             action_name: action.into(),
             payload: payload.as_object().cloned().unwrap_or_default(),
+            attempt: None,
         }
     }
 
@@ -1617,6 +1631,106 @@ mod tests {
         assert_eq!(res.status, "failed");
         assert!(runner.argv().is_none(), "runner must not be invoked");
         assert!(res.error.contains("whitelist"), "{}", res.error);
+    }
+
+    #[tokio::test]
+    async fn hub_release_domain_list_replaces_defaults_when_non_empty() {
+        let dir = config::testutil::temp_dir("domains-replace");
+        let state_dir = dir.to_str().unwrap();
+        let server = wiremock::MockServer::start().await;
+        let defaults = vec![
+            "github.com".to_string(),
+            "objects.githubusercontent.com".to_string(),
+        ];
+        let cases: Vec<(Vec<&str>, Vec<String>)> = vec![
+            (
+                vec!["objects.githubusercontent.com"],
+                vec!["objects.githubusercontent.com".to_string()],
+            ),
+            (vec![], defaults.clone()),
+            (vec!["localhost"], defaults),
+        ];
+        for (sent, expected) in cases {
+            mount_heartbeat(&server, "whitelist", &sent).await;
+            let initial = State {
+                hub_url: "http://hub.invalid".into(),
+                worker_id: "w1".into(),
+                worker_secret: "s1".into(),
+                ..Default::default()
+            };
+            let client = Client::new(crate::hubclient::Options {
+                base_url: server.uri(),
+                worker_id: "w1".into(),
+                worker_secret: "s1".into(),
+                allow_insecure: true,
+                ca_cert_path: None,
+            })
+            .expect("client");
+            let (_tx, rx) = watch::channel(());
+            let a = Agent::new(Arc::new(client), initial, state_dir, rx);
+            a.heartbeat().await;
+            let got = a
+                .state
+                .lock()
+                .await
+                .allowed_release_domains
+                .clone()
+                .expect("domains must be set");
+            assert_eq!(got, expected, "hub sent {sent:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn result_carries_the_task_attempt_and_omits_it_for_old_hubs() {
+        for attempt in [Some(7), None] {
+            let server = wiremock::MockServer::start().await;
+            let mut task_json = serde_json::json!({
+                "id": "t1",
+                "type": "action",
+                "action_name": "status",
+                "payload": {}
+            });
+            if let Some(n) = attempt {
+                task_json["attempt"] = serde_json::json!(n);
+            }
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/api/worker/tasks/next"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(task_json))
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::path("/api/worker/tasks/t1/result"))
+                .respond_with(wiremock::ResponseTemplate::new(200))
+                .mount(&server)
+                .await;
+            let client = Client::new(crate::hubclient::Options {
+                base_url: server.uri(),
+                worker_id: "w1".into(),
+                worker_secret: "s1".into(),
+                allow_insecure: true,
+                ca_cert_path: None,
+            })
+            .expect("client");
+            let (_tx, rx) = watch::channel(());
+            let mut agent = Agent::new(Arc::new(client), State::default(), "", rx);
+            agent.runner = Arc::new(FakeRunner::new(exec(0)));
+            let (did_work, _) = agent.poll_once().await;
+            assert!(did_work);
+            let requests = server.received_requests().await.expect("requests");
+            let result = requests
+                .iter()
+                .find(|r| r.url.path() == "/api/worker/tasks/t1/result")
+                .expect("result request");
+            let body: Value = serde_json::from_slice(&result.body).expect("body");
+            assert_eq!(
+                body.get("attempt").and_then(Value::as_i64),
+                attempt.map(i64::from),
+                "attempt must be echoed as received: {body}"
+            );
+            if attempt.is_none() {
+                assert!(body.get("attempt").is_none(), "{body}");
+            }
+        }
     }
 
     #[tokio::test]

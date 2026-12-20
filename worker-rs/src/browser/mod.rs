@@ -117,21 +117,17 @@ pub(crate) const MAX_STDOUT: usize = 1 << 20;
 // Obscura install discovery
 // ---------------------------------------------------------------------------
 
-/// Parse a version directory name (`v0.2.4` / `0.2.4`) into comparable
-/// numeric parts. Non-version directories are skipped by the caller.
-pub(crate) fn parse_version(name: &str) -> Option<Vec<u64>> {
-    let trimmed = name.trim_start_matches('v');
-    let mut parts = Vec::new();
-    for part in trimmed.split('.') {
-        parts.push(part.parse::<u64>().ok()?);
-    }
-    Some(parts)
+/// Parse an installed version directory name using the install naming rule
+/// and semver ordering. Non-version directories are skipped by the caller.
+pub(crate) fn parse_version(name: &str) -> Option<semver::Version> {
+    install::version_gate(name).ok()?;
+    semver::Version::parse(name.strip_prefix('v')?).ok()
 }
 
 /// The newest `<root>/<version>/obscura` binary under one install root.
 pub(crate) fn newest_binary(root: &Path) -> Option<PathBuf> {
     let entries = std::fs::read_dir(root).ok()?;
-    let mut best: Option<(Vec<u64>, PathBuf)> = None;
+    let mut best: Option<(semver::Version, PathBuf)> = None;
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
@@ -144,7 +140,7 @@ pub(crate) fn newest_binary(root: &Path) -> Option<PathBuf> {
         }
         if best
             .as_ref()
-            .is_none_or(|(best_version, _)| version > *best_version)
+            .is_none_or(|(best_version, _)| &version > best_version)
         {
             best = Some((version, bin));
         }
@@ -250,14 +246,29 @@ pub async fn run_browser_task(task: &Task, state_dir: &str) -> TaskResult {
         task_id: task.id.clone(),
         ..ObscuraSpawn::default()
     };
-    let obscura = match spawn_obscura(spawn, state_dir).await {
-        Ok(obscura) => obscura,
-        Err(e) => return failed(&e),
+    // Startup and steps share one deadline: the whole task never outlives
+    // its declared timeout. Stopping the unit keeps its own short timeout.
+    let deadline = tokio::time::Instant::now() + timeout;
+    let timeout_result = || {
+        let message = format!("browser task exceeded its {}s timeout", timeout.as_secs());
+        TaskResult {
+            status: "timeout".into(),
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            error: message,
+            attempt: None,
+        }
+    };
+    let obscura = match tokio::time::timeout_at(deadline, spawn_obscura(spawn, state_dir)).await {
+        Ok(Ok(obscura)) => obscura,
+        Ok(Err(e)) => return failed(&e),
+        Err(_) => return timeout_result(),
     };
 
     let mut stdout = String::new();
     let run = execute_steps(&obscura, &steps, &mut stdout);
-    let (status, exit_code, mut error) = match tokio::time::timeout(timeout, run).await {
+    let (status, exit_code, mut error) = match tokio::time::timeout_at(deadline, run).await {
         Ok(Ok(())) => ("succeeded".to_owned(), Some(0), None),
         Ok(Err(e)) => ("failed".to_owned(), None, Some(e)),
         Err(_elapsed) => (
@@ -294,6 +305,7 @@ pub async fn run_browser_task(task: &Task, state_dir: &str) -> TaskResult {
         stdout,
         stderr: String::new(),
         error: error.unwrap_or_default(),
+        attempt: None,
     }
 }
 
@@ -305,6 +317,7 @@ pub(crate) fn failed(reason: &str) -> TaskResult {
         stdout: String::new(),
         stderr: String::new(),
         error: reason.to_owned(),
+        attempt: None,
     }
 }
 
@@ -349,7 +362,7 @@ async fn drive_steps(
                     .press_key(&normalized, &chrome, vk)
                     .await
                     .map(|_| Some(format!("pressed {normalized}"))),
-                None => Err(format!("invalid press_key {key:?}")),
+                None => Err("invalid press_key".to_owned()),
             },
             BrowserStep::Hover { selector } => client
                 .hover_selector(selector)

@@ -127,12 +127,7 @@ fn restart_service_argv(service: &str) -> Vec<String> {
 
 #[cfg(windows)]
 fn powershell_argv(command: &str) -> Vec<String> {
-    vec![
-        crate::exec::unrestricted_shell(),
-        "-NoProfile".into(),
-        "-Command".into(),
-        command.into(),
-    ]
+    crate::exec::powershell_argv(&crate::exec::unrestricted_shell(), command)
 }
 
 /// Returns the argv for a whitelisted action, or an error if the action is
@@ -305,6 +300,9 @@ mod windows_tests {
         vec![
             crate::exec::unrestricted_shell(),
             "-NoProfile".into(),
+            "-NonInteractive".into(),
+            "-ExecutionPolicy".into(),
+            "Bypass".into(),
             "-Command".into(),
             command.into(),
         ]

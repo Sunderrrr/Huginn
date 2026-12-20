@@ -310,6 +310,55 @@ fn press_key_steps_validate() {
     assert!(err.contains("requires key"), "{err}");
 }
 
+#[tokio::test]
+async fn invalid_press_key_error_does_not_echo_the_key() {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fake cdp");
+    let port = listener.local_addr().expect("addr").port();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let mut ws = tokio_tungstenite::accept_async(stream)
+            .await
+            .expect("ws accept");
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let request: serde_json::Value = serde_json::from_str(&text).expect("request");
+            let id = request["id"].as_u64().expect("id");
+            let result = match request["method"].as_str().unwrap_or("") {
+                "Target.createTarget" => json!({ "targetId": "target-1" }),
+                "Target.attachToTarget" => json!({ "sessionId": "session-1" }),
+                _ => json!({}),
+            };
+            let response = json!({ "id": id, "result": result });
+            ws.send(Message::Text(response.to_string()))
+                .await
+                .expect("response");
+        }
+    });
+
+    let url = format!("ws://127.0.0.1:{port}/devtools/browser");
+    let mut client = super::CdpClient::connect(&url, "tok", "127.0.0.1".parse().unwrap())
+        .await
+        .expect("connect fake cdp");
+    let steps = vec![BrowserStep::PressKey {
+        key: "s3cret".into(),
+    }];
+    let mut stdout = String::new();
+    let err = super::drive_steps(&mut client, &steps, &mut stdout)
+        .await
+        .expect_err("an invalid press_key must fail");
+    server.abort();
+
+    assert!(err.contains("step 1"), "{err}");
+    assert!(
+        !err.contains("s3cret"),
+        "the error must not echo the key: {err}"
+    );
+}
+
 #[test]
 fn scroll_steps_require_exactly_one_target() {
     let (steps, _) = parse_steps(&payload(json!({
@@ -517,11 +566,26 @@ fn version_directories_are_picked_newest() {
         std::fs::write(dir.join(version).join("obscura"), b"#!/bin/sh\n").unwrap();
     }
     let bin = newest_binary(&dir).expect("a binary");
-    assert_eq!(bin, dir.join("v0.10.0").join("obscura"));
+    assert_eq!(bin, dir.join("v1.0.0-rc1").join("obscura"));
     // An empty root yields nothing.
     let empty = crate::config::testutil::temp_dir("obscura-empty");
     std::fs::create_dir_all(&empty).unwrap();
     assert!(newest_binary(&empty).is_none());
+}
+
+#[test]
+fn prerelease_version_directory_is_discovered_and_reported() {
+    let dir = crate::config::testutil::temp_dir("obscura-prerelease");
+    let version = dir.join("v0.3.0-rc1");
+    std::fs::create_dir_all(&version).unwrap();
+    std::fs::write(version.join("obscura"), b"#!/bin/sh\n").unwrap();
+    assert_eq!(newest_binary(&dir), Some(version.join("obscura")));
+
+    let _guard = ENV_MUTEX.blocking_lock();
+    std::env::set_var("HUGINN_OBSCURA_DIR", &dir);
+    let reported = installed_version("/tmp/state-prerelease");
+    std::env::remove_var("HUGINN_OBSCURA_DIR");
+    assert_eq!(reported.as_deref(), Some("v0.3.0-rc1"));
 }
 
 #[test]
@@ -1416,6 +1480,69 @@ fn engine_stopped_diagnostic_is_built_from_unit_state() {
             "LoadState=loaded\nActiveState=activating\nResult=success\nExecMainCode=0\nExecMainStatus=0\n"
         )),
         "engine is still running"
+    );
+}
+
+/// Startup and steps share the task deadline: a slow-starting engine must not
+/// push the task past its declared timeout. The unit is still stopped.
+#[tokio::test]
+async fn slow_start_is_inside_the_task_deadline() {
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = ENV_MUTEX.lock().await;
+    let dir = crate::config::testutil::temp_dir("slow-start");
+    let log = dir.join("log");
+    fake_systemctl(&dir, &log, false);
+    let sdrun = dir.join("systemd-run");
+    std::fs::write(&sdrun, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&sdrun, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let root = crate::config::testutil::temp_dir("slow-start-obscura");
+    let version = root.join("v0.2.4");
+    std::fs::create_dir_all(&version).unwrap();
+    std::fs::write(version.join("obscura"), b"#!/bin/sh\n").unwrap();
+    let old_path = with_fake_systemctl_path(&dir);
+    std::env::set_var("HUGINN_OBSCURA_DIR", &root);
+
+    let task = crate::hubclient::Task {
+        id: "slow-start".into(),
+        task_type: "browser".into(),
+        action_name: String::new(),
+        payload: payload(json!({
+            "steps": [{ "action": "get_text" }],
+            "timeout": 1
+        })),
+        attempt: None,
+    };
+    let started = std::time::Instant::now();
+    let result = super::run_browser_task(&task, "").await;
+    let elapsed = started.elapsed();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut lines = String::new();
+    while std::time::Instant::now() < deadline {
+        lines = std::fs::read_to_string(&log).unwrap_or_default();
+        if lines
+            .lines()
+            .any(|l| l == "stop huginn-obscura-slow-start.service")
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    std::env::remove_var("HUGINN_OBSCURA_DIR");
+    restore_path(old_path);
+
+    assert!(
+        elapsed < std::time::Duration::from_secs(4),
+        "the task must end within its 1s deadline (took {elapsed:?}, status {})",
+        result.status
+    );
+    assert_eq!(result.status, "timeout", "error: {}", result.error);
+    assert!(result.error.contains("timeout"), "{}", result.error);
+    assert!(
+        lines
+            .lines()
+            .any(|l| l == "stop huginn-obscura-slow-start.service"),
+        "the unit must be stopped after the timeout: {lines:?}"
     );
 }
 

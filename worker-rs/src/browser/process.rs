@@ -16,6 +16,7 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::process::Command;
 
 use super::ensure_obscura_installed;
+use crate::service::quote_systemd_path;
 
 /// How long `spawn_obscura` waits for the port to accept connections.
 const PORT_READY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -456,18 +457,6 @@ fn system_resolvers(resolv_conf: &Path) -> Result<Vec<String>, String> {
 // ---------------------------------------------------------------------------
 // Transient-unit argv + environment file
 // ---------------------------------------------------------------------------
-
-fn quote_systemd_path(path: &Path) -> String {
-    let text = path.display().to_string();
-    if text
-        .chars()
-        .any(|c| c.is_whitespace() || c == '"' || c == '\\')
-    {
-        format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
-    } else {
-        text
-    }
-}
 
 fn inaccessible_paths(state_dir: &str) -> Vec<PathBuf> {
     let mut paths = Vec::new();

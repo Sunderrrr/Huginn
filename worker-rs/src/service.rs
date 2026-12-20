@@ -64,6 +64,27 @@ ProtectHome=true
 WantedBy=multi-user.target
 ";
 
+/// Quote a path for a systemd unit value: whitespace, quotes and backslashes
+/// are escaped/quoted, and `%`/`$` are doubled so systemd does not expand
+/// specifiers or environment variables.
+#[cfg(unix)]
+pub(crate) fn quote_systemd_path(path: &std::path::Path) -> String {
+    let text = path.display().to_string();
+    let escaped = text
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%")
+        .replace('$', "$$");
+    if text
+        .chars()
+        .any(|c| c.is_whitespace() || c == '"' || c == '\\')
+    {
+        format!("\"{escaped}\"")
+    } else {
+        escaped
+    }
+}
+
 /// UnitContent renders the unit file for the given binary path and state dir.
 ///
 /// The two interpolated values land in a systemd unit file: a newline (or
@@ -81,9 +102,11 @@ pub fn unit_content(binary_path: &str, state_dir: &str) -> Result<String, String
             return Err(format!("{what} must not contain control characters"));
         }
     }
+    let bin = quote_systemd_path(std::path::Path::new(binary_path));
+    let dir = quote_systemd_path(std::path::Path::new(state_dir));
     Ok(UNIT_TEMPLATE
-        .replacen("{bin}", binary_path, 1)
-        .replacen("{dir}", state_dir, 1))
+        .replacen("{bin}", &bin, 1)
+        .replacen("{dir}", &dir, 1))
 }
 
 /// Install writes the unit file (0644) and enables the service.
@@ -204,6 +227,23 @@ mod tests {
             unit_content("/usr/local/bin/huginn-worker", "/etc/huginn").expect("unit content");
         assert!(content.contains("StartLimitIntervalSec=300"), "{content}");
         assert!(content.contains("StartLimitBurst=5"), "{content}");
+    }
+
+    #[test]
+    fn test_unit_content_quotes_and_escapes_the_paths() {
+        let content =
+            unit_content("/opt/my worker/bin%x", "/var/lib/$state dir").expect("unit content");
+        assert!(
+            content.contains(
+                "ExecStart=\"/opt/my worker/bin%%x\" run --state-dir \"/var/lib/$$state dir\""
+            ),
+            "{content}"
+        );
+        let content = unit_content("/opt/a\"b\\c", "/var/lib/huginn").expect("unit content");
+        assert!(
+            content.contains("ExecStart=\"/opt/a\\\"b\\\\c\" run --state-dir /var/lib/huginn"),
+            "{content}"
+        );
     }
 
     /// The unit file is a directive file: a path carrying a newline could
