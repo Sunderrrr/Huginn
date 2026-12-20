@@ -155,6 +155,9 @@ for data_dir in "$DATA_GOOD" "$DATA_WRONG" "$DATA_HTTP"; do
   cp "$FAKE_WORKER" "$data_dir/dist/huginn-worker-linux-amd64"
   printf '%s  huginn-worker-linux-amd64\n' "$WORKER_HASH" > "$data_dir/dist/checksums.txt"
 done
+mkdir -p "$DATA_GOOD/alt/dist"
+cp "$FAKE_WORKER" "$DATA_GOOD/alt/dist/huginn-worker-linux-amd64"
+printf '%s  huginn-worker-linux-amd64\n' "$WORKER_HASH" > "$DATA_GOOD/alt/dist/checksums.txt"
 
 # --- minimal local HTTP/HTTPS server ---------------------------------------
 cat > "$WORK_DIR/https_server.py" <<'PY'
@@ -223,6 +226,8 @@ start_server() {
 
 start_server "$CERT_DIR/good.crt" "$CERT_DIR/good.key" "$DATA_GOOD" "$WORK_DIR/good.port"
 GOOD_PORT="$SERVER_PORT"
+start_server "$CERT_DIR/good.crt" "$CERT_DIR/good.key" "$DATA_GOOD" "$WORK_DIR/alt-good.port"
+ALT_GOOD_PORT="$SERVER_PORT"
 start_server "$CERT_DIR/wrong.crt" "$CERT_DIR/wrong.key" "$DATA_WRONG" "$WORK_DIR/wrong.port"
 WRONG_PORT="$SERVER_PORT"
 start_server "-" "-" "$DATA_HTTP" "$WORK_DIR/http.port"
@@ -592,5 +597,60 @@ fi
 if grep -F "127.0.0.1:$HTTP_PORT/dist/" "$WORK_DIR/$CASE.curl.log" | grep -q -- "--cacert"; then
   fail "downloads from another BINARY_BASE_URL server must not use --cacert"
 fi
+
+# --- case 15: BINARY_BASE_URL on the same host with another path uses --cacert
+CASE="same-host-other-path"
+CASE_DIR="$WORK_DIR/$CASE"
+CASE_BIN="$CASE_DIR/bin"
+CASE_STATE="$CASE_DIR/state"
+run_install "$CASE" "https://127.0.0.1:$GOOD_PORT" "$CASE_BIN" "$CASE_STATE" \
+  "CA_SHA256=$CA_SHA256" \
+  "BINARY_BASE_URL=https://127.0.0.1:$GOOD_PORT/alt/dist"
+assert_ok "$CASE" "downloads from the same host with another path must install"
+if ! grep -qF "127.0.0.1:$GOOD_PORT/alt/dist/" "$WORK_DIR/$CASE.curl.log"; then
+  fail "expected downloads from the alternate path on the hub host"
+fi
+if grep -F "127.0.0.1:$GOOD_PORT/alt/dist/" "$WORK_DIR/$CASE.curl.log" | grep -vq -- "--cacert"; then
+  fail "downloads from the same host with another path must use --cacert"
+fi
+
+# --- case 16: BINARY_BASE_URL on the same host with another port uses --cacert
+CASE="same-host-other-port"
+CASE_DIR="$WORK_DIR/$CASE"
+CASE_BIN="$CASE_DIR/bin"
+CASE_STATE="$CASE_DIR/state"
+run_install "$CASE" "https://127.0.0.1:$GOOD_PORT" "$CASE_BIN" "$CASE_STATE" \
+  "CA_SHA256=$CA_SHA256" \
+  "BINARY_BASE_URL=https://127.0.0.1:$ALT_GOOD_PORT/dist"
+assert_ok "$CASE" "downloads from the same host with another port must install"
+if ! grep -qF "127.0.0.1:$ALT_GOOD_PORT/dist/" "$WORK_DIR/$CASE.curl.log"; then
+  fail "expected downloads from the alternate port on the hub host"
+fi
+if grep -F "127.0.0.1:$ALT_GOOD_PORT/dist/" "$WORK_DIR/$CASE.curl.log" | grep -vq -- "--cacert"; then
+  fail "downloads from the same host with another port must use --cacert"
+fi
+
+# --- url_host unit checks ----------------------------------------------------
+URL_HOST_FN="$(sed -n '/^url_host() {/,/^}/p' "$INSTALL_SH")"
+if [ -z "$URL_HOST_FN" ]; then
+  fail "could not extract url_host from install.sh"
+fi
+eval "$URL_HOST_FN"
+assert_url_host() {
+  local url="$1"
+  local expected="$2"
+  local got
+  got="$(url_host "$url")"
+  if [ "$got" != "$expected" ]; then
+    fail "url_host '$url' = '$got', expected '$expected'"
+  fi
+}
+assert_url_host "https://hub.example" "hub.example"
+assert_url_host "https://HUB.EXAMPLE:8443/some/path?x=1" "hub.example"
+assert_url_host "https://hub.example?x=1" "hub.example"
+assert_url_host "https://[2001:DB8::1]:8443/path" "2001:db8::1"
+assert_url_host "https://user@hub.example/" ""
+assert_url_host "http://hub.example/" ""
+assert_url_host "https://hub.example.evil/" "hub.example.evil"
 
 printf 'PASS: install CA pin tests\n'

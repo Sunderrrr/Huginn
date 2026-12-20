@@ -10,6 +10,7 @@
 //!     set-max-exec-mode set the local execution-mode ceiling in worker.json
 //!     set-browser-allow-private-network
 //!                     toggle browser private-network access in worker.json
+//!     set-hub-ca      set the hub CA certificate path in worker.json
 //!
 //! Rust port of the Go worker; identical CLI, wire protocol, and state file
 //! on Linux and Windows.
@@ -31,7 +32,7 @@ use std::io::Write;
 use std::sync::Arc;
 use tokio::sync::watch;
 
-const USAGE: &str = "usage: huginn-worker <enroll|run|install-service|healthcheck|version|set-max-exec-mode|set-browser-allow-private-network> [--state-dir DIR]\n       huginn-worker enroll [--max-exec-mode whitelist|custom|unrestricted] [--state-dir DIR]\n       huginn-worker set-max-exec-mode <whitelist|custom|unrestricted> [--state-dir DIR]\n       huginn-worker set-browser-allow-private-network <true|false> [--state-dir DIR]";
+const USAGE: &str = "usage: huginn-worker <enroll|run|install-service|healthcheck|version|set-max-exec-mode|set-browser-allow-private-network|set-hub-ca> [--state-dir DIR]\n       huginn-worker enroll [--max-exec-mode whitelist|custom|unrestricted] [--state-dir DIR]\n       huginn-worker set-max-exec-mode <whitelist|custom|unrestricted> [--state-dir DIR]\n       huginn-worker set-browser-allow-private-network <true|false> [--state-dir DIR]\n       huginn-worker set-hub-ca <path> [--state-dir DIR]";
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -54,6 +55,7 @@ fn main() {
         "set-browser-allow-private-network" => {
             cmd_set_browser_allow_private_network(&state_dir, &rest)
         }
+        "set-hub-ca" => cmd_set_hub_ca(&state_dir, &rest),
         "healthcheck" => {
             println!("huginn-worker {} ok", config::VERSION);
             0
@@ -284,6 +286,40 @@ fn cmd_set_max_exec_mode(state_dir: &str, args: &[String]) -> i32 {
     match set_max_exec_mode(state_dir, args) {
         Ok(mode) => {
             println!("max_exec_mode set to {mode}; restart the huginn-worker service to apply it");
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
+}
+
+fn set_hub_ca(state_dir: &str, args: &[String]) -> Result<String, String> {
+    if args.len() != 1 {
+        return Err("usage: huginn-worker set-hub-ca <path> [--state-dir DIR]".to_string());
+    }
+    let ca_path = &args[0];
+    if !std::path::Path::new(ca_path).is_absolute() {
+        return Err(format!("hub CA path must be absolute: {ca_path}"));
+    }
+    hubclient::load_ca_certificate(ca_path).map_err(|e| e.to_string())?;
+    let path = config::state_path(state_dir);
+    match config::with_state_lock(&path, true, |state| {
+        state.ca_cert_path = Some(ca_path.clone());
+        Ok(((), true))
+    }) {
+        Ok(_) => Ok(ca_path.clone()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn cmd_set_hub_ca(state_dir: &str, args: &[String]) -> i32 {
+    match set_hub_ca(state_dir, args) {
+        Ok(ca_path) => {
+            println!(
+                "ca_cert_path set to {ca_path}; restart the huginn-worker service to apply it"
+            );
             0
         }
         Err(e) => {
@@ -806,6 +842,153 @@ mod tests {
         handle.join().unwrap();
         let loaded = config::load(&path).unwrap();
         assert_eq!(loaded.max_exec_mode, Some(ExecMode::Unrestricted));
+    }
+
+    fn write_valid_test_ca(dir: &std::path::Path) -> String {
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+            .expect("self-signed cert");
+        let path = dir.join("hub-ca.crt");
+        std::fs::write(&path, certified.cert.pem()).expect("write ca");
+        path.to_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn set_hub_ca_changes_only_that_field() {
+        let dir = config::testutil::temp_dir("set-hub-ca");
+        let state_dir = dir.to_str().unwrap();
+        let path = config::state_path(state_dir);
+        let state = State {
+            hub_url: "https://hub.example.com".into(),
+            worker_id: "w1".into(),
+            worker_secret: "s1".into(),
+            allowed_release_domains: Some(vec!["extra.example.com".into()]),
+            binary_path: "/srv/huginn".into(),
+            allow_insecure_transport: true,
+            max_exec_mode: Some(ExecMode::Custom),
+            ca_cert_path: Some("/old-ca.pem".into()),
+            browser_allow_private_network: true,
+        };
+        config::save(&path, &state).unwrap();
+        let before: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let ca_path = write_valid_test_ca(&dir);
+        assert_eq!(cmd_set_hub_ca(state_dir, std::slice::from_ref(&ca_path)), 0);
+        let after: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let mut expected = before.clone();
+        expected["ca_cert_path"] = serde_json::json!(ca_path);
+        assert_eq!(after, expected);
+        let loaded = config::load(&path).unwrap();
+        assert_eq!(loaded.ca_cert_path, Some(ca_path));
+        assert_eq!(loaded.max_exec_mode, Some(ExecMode::Custom));
+        assert_eq!(
+            loaded.allowed_release_domains,
+            state.allowed_release_domains
+        );
+        assert_eq!(loaded.binary_path, state.binary_path);
+        assert!(loaded.browser_allow_private_network);
+        assert!(loaded.allow_insecure_transport);
+    }
+
+    #[test]
+    fn set_hub_ca_refuses_bad_paths_without_changing_the_state() {
+        let dir = config::testutil::temp_dir("set-hub-ca-bad");
+        let state_dir = dir.to_str().unwrap();
+        let path = config::state_path(state_dir);
+        let state = State {
+            hub_url: "https://hub.example.com".into(),
+            worker_id: "w1".into(),
+            worker_secret: "s1".into(),
+            max_exec_mode: Some(ExecMode::Custom),
+            ca_cert_path: Some("/old-ca.pem".into()),
+            ..Default::default()
+        };
+        config::save(&path, &state).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+
+        let err = set_hub_ca(state_dir, &["hub-ca.crt".to_string()])
+            .expect_err("a relative path must be refused");
+        assert!(err.contains("absolute"), "unexpected error: {err}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        let missing = dir.join("missing.pem").to_str().unwrap().to_string();
+        let err = set_hub_ca(state_dir, &[missing]).expect_err("a missing file must be refused");
+        assert!(err.contains("cannot be read"), "unexpected error: {err}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        let not_pem = dir.join("not-pem.pem");
+        std::fs::write(&not_pem, b"this is not a certificate").unwrap();
+        let not_pem = not_pem.to_str().unwrap().to_string();
+        let err = set_hub_ca(state_dir, &[not_pem]).expect_err("a non-PEM file must be refused");
+        assert!(err.contains("PEM certificate"), "unexpected error: {err}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        let ca_path = write_valid_test_ca(&dir);
+        assert_eq!(cmd_set_hub_ca(state_dir, std::slice::from_ref(&ca_path)), 0);
+        assert_eq!(config::load(&path).unwrap().ca_cert_path, Some(ca_path));
+    }
+
+    #[test]
+    fn set_hub_ca_fails_when_worker_json_is_missing() {
+        let dir = config::testutil::temp_dir("set-hub-ca-no-state");
+        let state_dir = dir.to_str().unwrap();
+        let ca_path = write_valid_test_ca(&dir);
+        assert_eq!(cmd_set_hub_ca(state_dir, &[ca_path]), 1);
+        assert!(!config::state_path(state_dir).exists());
+    }
+
+    #[test]
+    fn set_hub_ca_waits_for_state_lock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = config::testutil::temp_dir("set-hub-ca-lock");
+        let state_dir = dir.to_str().unwrap().to_string();
+        let path = config::state_path(&state_dir);
+        config::save(
+            &path,
+            &State {
+                hub_url: "https://hub.example.com".into(),
+                worker_id: "w1".into(),
+                worker_secret: "s1".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ca_path = write_valid_test_ca(&dir);
+
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join("worker.json.lock"))
+            .expect("open lock file");
+        lock_file.lock().expect("hold the lock");
+
+        let (tx, rx) = mpsc::channel();
+        let thread_dir = state_dir.clone();
+        let thread_ca = ca_path.clone();
+        let handle = std::thread::spawn(move || {
+            let res = set_hub_ca(&thread_dir, &[thread_ca]);
+            let _ = tx.send(res);
+        });
+
+        let early = rx.recv_timeout(Duration::from_millis(300));
+        assert!(
+            matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+            "set-hub-ca must wait for the state lock, got {early:?}"
+        );
+
+        lock_file.unlock().expect("release the lock");
+        drop(lock_file);
+        let result = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("set-hub-ca must finish after the lock is released");
+        assert_eq!(result, Ok(ca_path.clone()));
+        handle.join().unwrap();
+        let loaded = config::load(&path).unwrap();
+        assert_eq!(loaded.ca_cert_path, Some(ca_path));
     }
 
     #[cfg(unix)]

@@ -86,6 +86,23 @@ function Fail([string]$msg) {
     throw "huginn-install: $msg"
 }
 
+# Records the validated hub CA path in worker.json when the identity already
+# exists: enrollment is skipped, so the service still needs that path.
+function Set-WorkerHubCa {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Binary,
+        [Parameter(Mandatory = $true)]
+        [string]$StateDir,
+        [Parameter(Mandatory = $true)]
+        [string]$CaFile
+    )
+    & $Binary set-hub-ca $CaFile --state-dir $StateDir | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Fail "setting the hub CA failed (exit code $LASTEXITCODE)"
+    }
+}
+
 function Invoke-WebRequestAllowUntrustedCertificate {
     # Used only to fetch the hub CA before it can be verified. The requests
     # that follow are validated against that CA and the hub hostname.
@@ -662,6 +679,10 @@ if ($existing) {
         if ($LASTEXITCODE -ne 0) {
             Fail "setting max exec mode failed (exit code $LASTEXITCODE)"
         }
+    }
+    if ($HubCaValidationCert) {
+        Log "storing the validated hub CA in the worker state"
+        Set-WorkerHubCa -Binary $binaryPath -StateDir $StateDir -CaFile $HubCaFile
     }
 }
 else {

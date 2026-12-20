@@ -125,7 +125,10 @@ real certificate verification error and keeps it in the worker state directory
 (`hub-ca.crt`, never the Windows trust store). That first fetch runs with the
 TLS validation **disabled**, so it is not proof of the hub's identity on its
 own: pass `-CaSha256 <fingerprint>` (obtained over a trusted channel) to pin
-the real root.
+the real root. On an existing identity the installer records that path in
+`worker.json`; to do it manually, run
+`huginn-worker set-hub-ca <absolute path> --state-dir <dir>` and restart the
+service.
 
 ### Local execution ceiling (max_exec_mode)
 

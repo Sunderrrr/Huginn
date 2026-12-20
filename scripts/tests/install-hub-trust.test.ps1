@@ -29,6 +29,7 @@ function Get-InstallerFunction {
 }
 
 Get-InstallerFunction "Fail"
+Get-InstallerFunction "Set-WorkerHubCa"
 Get-InstallerFunction "Test-IsCertificateTrustError"
 Get-InstallerFunction "Initialize-HubTls"
 Get-InstallerFunction "Test-HubServerCertificate"
@@ -511,6 +512,65 @@ try {
     Assert-TlsRequestRefused -ServerCert $otherServerCert -Ca $global:TestCaCert -Message "a certificate signed by another CA must be refused"
     $selfSignedCert = New-TestServerCertificate -DnsNames @("localhost")
     Assert-TlsRequestRefused -ServerCert $selfSignedCert -Ca $global:TestCaCert -Message "a self-signed certificate must be refused"
+
+    # Set-WorkerHubCa runs `set-hub-ca <ca file> --state-dir <dir>` on the
+    # worker binary and fails with the exit code when the worker refuses.
+    function New-FakeWorkerCommand([string]$Path, [int]$ExitCode, [string]$LogFile) {
+        $content = "@echo off`r`n:loop`r`nif `"%~1`"==`"`" goto done`r`n>>`"$LogFile`" echo %~1`r`nshift`r`ngoto loop`r`n:done`r`nexit /b $ExitCode`r`n"
+        [System.IO.File]::WriteAllText($Path, $content, [System.Text.ASCIIEncoding]::new())
+    }
+
+    $hubCaTestDir = Join-Path $testRoot "set-worker-hub-ca"
+    New-Item -ItemType Directory -Path $hubCaTestDir -Force | Out-Null
+    $caPath = Join-Path $hubCaTestDir "hub-ca.crt"
+    $stateDir = Join-Path $hubCaTestDir "state"
+    $argsLog = Join-Path $hubCaTestDir "args.txt"
+    $okBinary = Join-Path $hubCaTestDir "worker-ok.cmd"
+    New-FakeWorkerCommand -Path $okBinary -ExitCode 0 -LogFile $argsLog
+    $null = Set-WorkerHubCa -Binary $okBinary -StateDir $stateDir -CaFile $caPath
+    Assert (Test-Path -LiteralPath $argsLog) "Set-WorkerHubCa must call the worker binary"
+    $loggedArgs = @(Get-Content -LiteralPath $argsLog)
+    Assert ($loggedArgs.Count -eq 4) "Set-WorkerHubCa must pass exactly 4 arguments (got: $($loggedArgs -join ' | '))"
+    Assert ($loggedArgs[0] -eq "set-hub-ca") "the first argument must be set-hub-ca (got: $($loggedArgs[0]))"
+    Assert ($loggedArgs[1] -eq $caPath) "the second argument must be the CA file (got: $($loggedArgs[1]))"
+    Assert ($loggedArgs[2] -eq "--state-dir") "the third argument must be --state-dir (got: $($loggedArgs[2]))"
+    Assert ($loggedArgs[3] -eq $stateDir) "the fourth argument must be the state dir (got: $($loggedArgs[3]))"
+
+    $badLog = Join-Path $hubCaTestDir "bad-args.txt"
+    $badBinary = Join-Path $hubCaTestDir "worker-fail.cmd"
+    New-FakeWorkerCommand -Path $badBinary -ExitCode 7 -LogFile $badLog
+    $failure = $null
+    try {
+        $null = Set-WorkerHubCa -Binary $badBinary -StateDir $stateDir -CaFile $caPath
+    }
+    catch {
+        $failure = $_.Exception.Message
+    }
+    Assert ([bool]$failure) "Set-WorkerHubCa must fail when the worker exits non-zero"
+    Assert ($failure -like "*exit code 7*") "Set-WorkerHubCa must report the worker exit code (got: $failure)"
+
+    # The existing-identity branch must record the CA only after a CA was
+    # validated in this run (otherwise a public hub or an OS-trusted CA would
+    # overwrite a working state for no reason).
+    $existingBranch = $ast.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.IfStatementAst] -and
+        $node.Clauses.Count -eq 1 -and
+        $node.Clauses[0].Item1.Extent.Text.Trim() -eq '$existing'
+    }, $true)
+    Assert ($null -ne $existingBranch) "install.ps1 must have an if (`$existing) branch"
+    $guardedCall = $existingBranch.Clauses[0].Item2.Find({
+        param($node)
+        if ($node -isnot [System.Management.Automation.Language.IfStatementAst]) { return $false }
+        $condition = ($node.Clauses | ForEach-Object { $_.Item1.Extent.Text }) -join ' '
+        if ($condition -notmatch '\$HubCaValidationCert') { return $false }
+        return $null -ne $node.Clauses[0].Item2.Find({
+            param($inner)
+            $inner -is [System.Management.Automation.Language.CommandAst] -and
+            $inner.GetCommandName() -eq "Set-WorkerHubCa"
+        }, $true)
+    }, $true)
+    Assert ($null -ne $guardedCall) "the `$existing branch must call Set-WorkerHubCa only when `$HubCaValidationCert is set"
 
     Write-Host "PASS: hub CA trust tests"
 }

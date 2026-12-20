@@ -13,6 +13,34 @@ use serde_json::Value;
 /// Timeout applied to every hub request (mirrors http.Client{Timeout: 70s}).
 const HTTP_TIMEOUT: Duration = Duration::from_secs(70);
 
+/// Reads and validates a configured hub CA certificate file. A configured CA
+/// that cannot be read or parsed is fatal. Silently continuing without it
+/// turns a clear "the file is missing" into a later "invalid peer certificate:
+/// UnknownIssuer".
+pub(crate) fn load_ca_certificate(path: &str) -> Result<reqwest::Certificate, Error> {
+    let pem = std::fs::read(path).map_err(|e| Error::CaCert {
+        path: path.to_string(),
+        detail: format!("cannot be read: {e}"),
+    })?;
+    // reqwest accepts any bytes here and only fails later, at the TLS
+    // handshake, with a misleading "invalid peer certificate". A PEM
+    // certificate block is checked first, so the operator is told which
+    // file is wrong.
+    if !pem
+        .windows("-----BEGIN CERTIFICATE-----".len())
+        .any(|w| w == b"-----BEGIN CERTIFICATE-----")
+    {
+        return Err(Error::CaCert {
+            path: path.to_string(),
+            detail: "is not a PEM certificate (no BEGIN CERTIFICATE block)".to_string(),
+        });
+    }
+    reqwest::Certificate::from_pem(&pem).map_err(|e| Error::CaCert {
+        path: path.to_string(),
+        detail: format!("is not a valid PEM certificate: {e}"),
+    })
+}
+
 /// Build the reqwest client: bundled Mozilla roots always, plus any CA
 /// certificate provided (self-signed/internal hub CAs). rustls does not
 /// read the OS trust store, so a self-signed hub CA must be handed in
@@ -24,30 +52,7 @@ fn build_http_client(
 ) -> Result<reqwest::Client, Error> {
     let mut builder = reqwest::Client::builder().timeout(HTTP_TIMEOUT);
     if let Some(path) = ca_cert_path {
-        // A configured CA that cannot be read or parsed is fatal. Silently
-        // continuing without it turns a clear "the file is missing" into a
-        // later "invalid peer certificate: UnknownIssuer".
-        let pem = std::fs::read(path).map_err(|e| Error::CaCert {
-            path: path.to_string(),
-            detail: format!("cannot be read: {e}"),
-        })?;
-        // reqwest accepts any bytes here and only fails later, at the TLS
-        // handshake, with a misleading "invalid peer certificate". A PEM
-        // certificate block is checked first, so the operator is told which
-        // file is wrong.
-        if !pem
-            .windows("-----BEGIN CERTIFICATE-----".len())
-            .any(|w| w == b"-----BEGIN CERTIFICATE-----")
-        {
-            return Err(Error::CaCert {
-                path: path.to_string(),
-                detail: "is not a PEM certificate (no BEGIN CERTIFICATE block)".to_string(),
-            });
-        }
-        let cert = reqwest::Certificate::from_pem(&pem).map_err(|e| Error::CaCert {
-            path: path.to_string(),
-            detail: format!("is not a valid PEM certificate: {e}"),
-        })?;
+        let cert = load_ca_certificate(path)?;
         builder = builder.add_root_certificate(cert);
     }
     builder.build().map_err(Error::Http)
