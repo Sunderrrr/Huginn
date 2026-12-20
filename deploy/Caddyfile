@@ -114,6 +114,6 @@
 
 	# Everything else: the dashboard SPA.
 	handle {
-		reverse_proxy dashboard:80
+		reverse_proxy dashboard:8080
 	}
 }

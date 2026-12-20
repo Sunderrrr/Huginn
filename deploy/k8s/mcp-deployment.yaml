@@ -21,7 +21,7 @@ spec:
       containers:
         - name: mcp
           # Substitute <owner> with your registry namespace.
-        image: ghcr.io/<owner>/huginn-mcp:latest
+          image: ghcr.io/<owner>/huginn-mcp:latest
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 9000

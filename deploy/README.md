@@ -9,7 +9,7 @@ Compose stacks + Caddy reverse proxy + Kubernetes manifests. Works with
 | `docker-compose.prod.yml` | production — Caddy in front, HTTPS on 80/443, everything behind one origin |
 | `manage.sh` | one command for the stack, engine-agnostic (Docker or Podman) |
 | `Caddyfile` | reverse proxy: `/` → dashboard, `/api` + `/healthz` + `/metrics` → hub, `/mcp` → MCP, `/install.sh` + `/dist` → worker artifacts |
-| `k8s/` | Kubernetes manifests (hub, mcp, dashboard, ingress) |
+| `k8s/` | Kubernetes manifests (each service, the ingress, a network policy) |
 | `../scripts/backup-db.sh` | database backup (schedule it with cron/systemd) |
 
 ## Production, step by step
@@ -138,7 +138,8 @@ stack (worker, installer, MCP) is affected.
 domain, database credentials, four `openssl rand -hex 32` secrets, MFA policy,
 proxy trust (`HUGINN_TRUST_FORWARDED_FOR`), bootstrap admin, and the target
 worker version. The hub refuses to boot in `HUGINN_ENV=prod` with placeholder secrets,
-including the bootstrap admin password.
+including the bootstrap admin password. Generate each of the four secrets
+separately.
 
 If another reverse proxy sits in front of Caddy, set
 `HUGINN_EDGE_TRUSTED_PROXIES` to its exact `/32` address(es), space-separated;
