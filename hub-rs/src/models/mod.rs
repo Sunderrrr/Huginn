@@ -520,7 +520,7 @@ mod live_tests {
                 token_hash: format!("eth-{k}"),
                 label: "fleet".into(),
                 created_by: admin.id,
-                ttl_seconds: 0,
+                ttl_seconds: 3600,
                 max_uses: 1,
                 auto_approve: true,
                 install_browser: false,

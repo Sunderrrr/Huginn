@@ -259,4 +259,270 @@ describe("AddVmModal", () => {
     rerender(tree(false));
     await waitFor(() => expect(scriptCall?.init?.signal?.aborted).toBe(true));
   });
+
+  it("defaults auto-approve tokens to a one-hour, one-use token", async () => {
+    const { calls } = stubApi();
+    renderModal();
+
+    const auto = screen.getByRole("checkbox", {
+      name: /Auto-approve enrolled VMs/i,
+    });
+    fireEvent.click(auto);
+    expect(auto).toBeChecked();
+    expect(screen.getByLabelText(/^uses$/i)).toHaveValue(1);
+
+    fireEvent.click(screen.getByRole("button", { name: /Create invite/i }));
+    await waitFor(() =>
+      expect(
+        calls.some(
+          (c) =>
+            c.url.includes("/api/enrollment-tokens") &&
+            c.init?.method === "POST",
+        ),
+      ).toBe(true),
+    );
+    const post = calls.find(
+      (c) =>
+        c.url.includes("/api/enrollment-tokens") && c.init?.method === "POST",
+    );
+    const sent = JSON.parse(String(post?.init?.body));
+    expect(sent).toMatchObject({
+      ttl_seconds: 3600,
+      max_uses: 1,
+      auto_approve: true,
+    });
+  });
+
+  it("sends the configured number of uses for an auto-approve token", async () => {
+    const { calls } = stubApi();
+    renderModal();
+
+    fireEvent.click(
+      screen.getByRole("checkbox", { name: /Auto-approve enrolled VMs/i }),
+    );
+    const uses = screen.getByLabelText(/^uses$/i);
+    fireEvent.change(uses, { target: { value: "25" } });
+    expect(uses).toHaveValue(25);
+
+    fireEvent.click(screen.getByRole("button", { name: /Create invite/i }));
+    await waitFor(() =>
+      expect(
+        calls.some(
+          (c) =>
+            c.url.includes("/api/enrollment-tokens") &&
+            c.init?.method === "POST",
+        ),
+      ).toBe(true),
+    );
+    const post = calls.find(
+      (c) =>
+        c.url.includes("/api/enrollment-tokens") && c.init?.method === "POST",
+    );
+    expect(JSON.parse(String(post?.init?.body))).toMatchObject({
+      ttl_seconds: 3600,
+      max_uses: 25,
+      auto_approve: true,
+    });
+  });
+
+  it.each(["0", "1001", "1.5", ""])(
+    "disables creation and explains an invalid uses value (%j)",
+    async (value) => {
+      stubApi();
+      renderModal();
+
+      fireEvent.click(
+        screen.getByRole("checkbox", { name: /Auto-approve enrolled VMs/i }),
+      );
+      const uses = screen.getByLabelText(/^uses$/i);
+      fireEvent.change(uses, { target: { value } });
+
+      expect(screen.getByRole("button", { name: /Create invite/i })).toBeDisabled();
+      expect(screen.getByRole("alert")).toHaveTextContent(/1.*1000/);
+    },
+  );
+
+  it("restores single use when auto-approve is unchecked", async () => {
+    const { calls } = stubApi();
+    renderModal();
+
+    const auto = screen.getByRole("checkbox", {
+      name: /Auto-approve enrolled VMs/i,
+    });
+    fireEvent.click(auto);
+    fireEvent.click(auto);
+
+    expect(screen.queryByLabelText(/^uses$/i)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Create invite/i }));
+    await waitFor(() =>
+      expect(
+        calls.some(
+          (c) =>
+            c.url.includes("/api/enrollment-tokens") &&
+            c.init?.method === "POST",
+        ),
+      ).toBe(true),
+    );
+    const post = calls.find(
+      (c) =>
+        c.url.includes("/api/enrollment-tokens") && c.init?.method === "POST",
+    );
+    expect(JSON.parse(String(post?.init?.body))).toMatchObject({
+      max_uses: 1,
+      auto_approve: false,
+    });
+  });
+
+  it("restores unlimited uses when reusable is selected after unchecking auto-approve", async () => {
+    const { calls } = stubApi();
+    renderModal();
+
+    const auto = screen.getByRole("checkbox", {
+      name: /Auto-approve enrolled VMs/i,
+    });
+    fireEvent.click(auto);
+    fireEvent.click(auto);
+    fireEvent.click(screen.getByRole("checkbox", { name: /Reusable/i }));
+
+    fireEvent.click(screen.getByRole("button", { name: /Create invite/i }));
+    await waitFor(() =>
+      expect(
+        calls.some(
+          (c) =>
+            c.url.includes("/api/enrollment-tokens") &&
+            c.init?.method === "POST",
+        ),
+      ).toBe(true),
+    );
+    const post = calls.find(
+      (c) =>
+        c.url.includes("/api/enrollment-tokens") && c.init?.method === "POST",
+    );
+    expect(JSON.parse(String(post?.init?.body))).toMatchObject({
+      max_uses: 0,
+      auto_approve: false,
+    });
+  });
+
+  it("resets the uses field to 1 after adding another invitation", async () => {
+    const { calls } = stubApi();
+    renderModal();
+
+    fireEvent.click(
+      screen.getByRole("checkbox", { name: /Auto-approve enrolled VMs/i }),
+    );
+    fireEvent.change(screen.getByLabelText(/^uses$/i), {
+      target: { value: "25" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Create invite/i }));
+    await waitFor(() =>
+      expect(
+        calls.some(
+          (c) =>
+            c.url.includes("/api/enrollment-tokens") &&
+            c.init?.method === "POST",
+        ),
+      ).toBe(true),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Add another" }));
+    fireEvent.click(
+      screen.getByRole("checkbox", { name: /Auto-approve enrolled VMs/i }),
+    );
+    expect(screen.getByLabelText(/^uses$/i)).toHaveValue(1);
+  });
+
+  it("forces a finite duration and limited uses when auto-approve is enabled", async () => {
+    const { calls } = stubApi();
+    renderModal();
+
+    const expires = screen.getByRole("combobox") as HTMLSelectElement;
+    fireEvent.change(expires, { target: { value: "0" } });
+    expect(expires.value).toBe("0");
+
+    const reusable = screen.getByRole("checkbox", { name: /Reusable/i });
+    fireEvent.click(reusable);
+    expect(reusable).toBeChecked();
+
+    const auto = screen.getByRole("checkbox", {
+      name: /Auto-approve enrolled VMs/i,
+    });
+    fireEvent.click(auto);
+
+    expect(expires.value).toBe("3600");
+    expect(screen.getByRole("option", { name: "Never" })).toBeDisabled();
+    expect(screen.getByRole("option", { name: "30 days" })).toBeDisabled();
+    expect(reusable).not.toBeChecked();
+    expect(reusable).toBeDisabled();
+
+    fireEvent.click(screen.getByRole("button", { name: /Create invite/i }));
+    await waitFor(() =>
+      expect(
+        calls.some(
+          (c) =>
+            c.url.includes("/api/enrollment-tokens") &&
+            c.init?.method === "POST",
+        ),
+      ).toBe(true),
+    );
+    const post = calls.find(
+      (c) =>
+        c.url.includes("/api/enrollment-tokens") && c.init?.method === "POST",
+    );
+    const sent = JSON.parse(String(post?.init?.body));
+    expect(sent).toMatchObject({
+      ttl_seconds: 3600,
+      max_uses: 1,
+      auto_approve: true,
+    });
+  });
+
+  it("flags legacy unlimited auto-approve tokens in the list", async () => {
+    const base = {
+      uses_count: 0,
+      install_browser: false,
+      revoked_at: null,
+      created_at: "2026-01-01T00:00:00Z",
+    };
+    const tokens = [
+      {
+        ...base,
+        id: "no-uses",
+        label: "legacy-no-uses",
+        max_uses: 0,
+        auto_approve: true,
+        expires_at: "2099-01-01T00:00:00Z",
+      },
+      {
+        ...base,
+        id: "no-expiry",
+        label: "legacy-no-expiry",
+        max_uses: 5,
+        auto_approve: true,
+        expires_at: "9999-12-31T23:59:59Z",
+      },
+      {
+        ...base,
+        id: "limited",
+        label: "limited-auto",
+        max_uses: 5,
+        auto_approve: true,
+        expires_at: "2099-01-01T00:00:00Z",
+      },
+    ];
+    stubApi({}, (url, init) => {
+      if (
+        url.includes("/api/enrollment-tokens") &&
+        init?.method === "GET"
+      ) {
+        return new Response(JSON.stringify(tokens), { status: 200 });
+      }
+      return new Response("[]", { status: 200 });
+    });
+    renderModal();
+
+    expect(await screen.findByText("legacy-no-uses")).toBeInTheDocument();
+    expect(screen.getByText("limited-auto")).toBeInTheDocument();
+    expect(screen.getAllByText(/auto-approve ignored/i)).toHaveLength(2);
+  });
 });

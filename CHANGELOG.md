@@ -7,6 +7,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Security
+- **Auto-approving enrollment tokens now require a short expiry and a use
+  limit.** `auto_approve` tokens must set `ttl_seconds` between 1 second and 7
+  days and `max_uses` above 0 (other tokens still allow never-expiring or
+  reusable keys). Existing auto-approve tokens that never expire or have
+  `max_uses: 0` are kept but no longer auto-approve new VMs: enrollment leaves
+  the VM pending, logs a warning and records `auto_approved: false` and
+  `auto_approve_ignored: true` in the audit without queueing a browser install.
+  The Add a VM dialog defaults auto-approve tokens to 1 hour and 1 use, blocks
+  unlimited choices, and flags legacy unlimited tokens in its list.
 - **The dashboard install and uninstall commands now pin the scripts and the
   hub CA fingerprint.** The browser reads `/install.sh`, `/install.ps1`, the
   uninstallers and `/caddy-root.crt` from its own origin, hashes the script

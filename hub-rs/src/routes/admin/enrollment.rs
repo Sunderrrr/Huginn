@@ -4,7 +4,8 @@
 //! A token is a limited-use, revocable credential to join the fleet: `label`,
 //! `ttl_seconds` (`0` = never expires), `max_uses` (`1` = one-time, `0` =
 //! unlimited/reusable) and `auto_approve` (enrolled VMs come up ACTIVE instead
-//! of PENDING). The plaintext secret is returned **exactly once**, at creation;
+//! of PENDING; such tokens must expire within 7 days and have a positive use
+//! limit). The plaintext secret is returned **exactly once**, at creation;
 //! only its HMAC is stored (`security::hash_secret`) and the listing never
 //! exposes it. Admin only, every mutation audited (`token_create`,
 //! `token_revoke`).
@@ -27,6 +28,9 @@ use crate::models::enrollment::{EnrollmentToken, EnrollmentTokenNew};
 
 /// 30 days — the `Field(le=30 * 24 * 3600)` bound of `EnrollmentTokenCreate`.
 pub const MAX_TTL_SECONDS: i64 = 30 * 24 * 3600;
+
+/// Auto-approving tokens are valid for at most 7 days.
+pub const AUTO_APPROVE_MAX_TTL_SECONDS: i64 = 7 * 24 * 3600;
 
 // ---------------------------------------------------------------------------
 // Wire schemas (app/schemas/enrollment.py)
@@ -72,6 +76,19 @@ impl EnrollmentTokenCreate {
             return Err(RouteError::unprocessable_entity(
                 "max_uses must be between 0 and 1000",
             ));
+        }
+        if self.auto_approve {
+            if !(1..=AUTO_APPROVE_MAX_TTL_SECONDS).contains(&self.ttl_seconds) {
+                return Err(RouteError::unprocessable_entity(format!(
+                    "auto_approve tokens require ttl_seconds between 1 and \
+                     {AUTO_APPROVE_MAX_TTL_SECONDS} (7 days)"
+                )));
+            }
+            if self.max_uses < 1 {
+                return Err(RouteError::unprocessable_entity(
+                    "auto_approve tokens require max_uses greater than 0",
+                ));
+            }
         }
         Ok(())
     }
@@ -343,27 +360,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reusable_and_auto_approve_tokens() {
-        let (_store, state, admin) = setup();
-        let cred = auth(&state, &admin);
-
-        let app = router(state.clone());
-        let request = json_request_with(
-            "POST",
-            "/api/enrollment-tokens",
-            json!({"label": "ansible", "ttl_seconds": 0, "max_uses": 0, "auto_approve": true}),
-            std::slice::from_ref(&cred),
-        );
-        let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::CREATED);
-        let created = body_json(response).await;
-        assert_eq!(created["label"], json!("ansible"));
-        assert_eq!(created["max_uses"], json!(0), "0 = unlimited uses");
-        assert_eq!(created["auto_approve"], json!(true));
-        assert!(created["expires_at"].is_string(), "0 ttl → far future");
-    }
-
-    #[tokio::test]
     async fn create_validates_bounds() {
         let (_store, state, admin) = setup();
         let cred = auth(&state, &admin);
@@ -391,6 +387,131 @@ mod tests {
                 "{note}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn auto_approve_tokens_require_time_and_use_limits() {
+        let (_store, state, admin) = setup();
+        let cred = auth(&state, &admin);
+        for (body, note, field) in [
+            (
+                json!({"ttl_seconds": 0, "max_uses": 1, "auto_approve": true}),
+                "auto-approve without expiry",
+                "ttl_seconds",
+            ),
+            (
+                json!({"ttl_seconds": 3600, "max_uses": 0, "auto_approve": true}),
+                "auto-approve without a use limit",
+                "max_uses",
+            ),
+            (
+                json!({
+                    "ttl_seconds": 7 * 24 * 3600 + 1,
+                    "max_uses": 1,
+                    "auto_approve": true
+                }),
+                "auto-approve over 7 days",
+                "ttl_seconds",
+            ),
+        ] {
+            let app = router(state.clone());
+            let request = json_request_with(
+                "POST",
+                "/api/enrollment-tokens",
+                body,
+                std::slice::from_ref(&cred),
+            );
+            let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{note}"
+            );
+            let detail = body_json(response).await["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            assert!(detail.contains("auto_approve"), "{note}: {detail}");
+            assert!(detail.contains(field), "{note}: {detail}");
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_approve_tokens_accept_limits_at_the_boundaries() {
+        let (_store, state, admin) = setup();
+        let cred = auth(&state, &admin);
+        for (body, note) in [
+            (
+                json!({"ttl_seconds": 1, "max_uses": 1, "auto_approve": true}),
+                "one second, one use",
+            ),
+            (
+                json!({
+                    "ttl_seconds": 7 * 24 * 3600,
+                    "max_uses": 1,
+                    "auto_approve": true
+                }),
+                "exactly 7 days",
+            ),
+            (
+                json!({"ttl_seconds": 3600, "max_uses": 1000, "auto_approve": true}),
+                "maximum uses",
+            ),
+        ] {
+            let app = router(state.clone());
+            let request = json_request_with(
+                "POST",
+                "/api/enrollment-tokens",
+                body,
+                std::slice::from_ref(&cred),
+            );
+            let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::CREATED, "{note}");
+            let created = body_json(response).await;
+            assert_eq!(created["auto_approve"], json!(true), "{note}");
+        }
+    }
+
+    #[tokio::test]
+    async fn reusable_and_auto_approve_tokens() {
+        let (_store, state, admin) = setup();
+        let cred = auth(&state, &admin);
+
+        // A reusable token without auto-approve may still be unlimited.
+        let app = router(state.clone());
+        let request = json_request_with(
+            "POST",
+            "/api/enrollment-tokens",
+            json!({"label": "ansible", "ttl_seconds": 0, "max_uses": 0}),
+            std::slice::from_ref(&cred),
+        );
+        let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let reusable = body_json(response).await;
+        assert_eq!(reusable["max_uses"], json!(0), "0 = unlimited uses");
+        assert_eq!(reusable["auto_approve"], json!(false));
+        assert!(reusable["expires_at"].is_string(), "0 ttl → far future");
+
+        // Auto-approve requires both a time limit and a use limit.
+        let app = router(state.clone());
+        let request = json_request_with(
+            "POST",
+            "/api/enrollment-tokens",
+            json!({
+                "label": "ansible-auto",
+                "ttl_seconds": 3600,
+                "max_uses": 1,
+                "auto_approve": true
+            }),
+            std::slice::from_ref(&cred),
+        );
+        let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let created = body_json(response).await;
+        assert_eq!(created["label"], json!("ansible-auto"));
+        assert_eq!(created["max_uses"], json!(1));
+        assert_eq!(created["auto_approve"], json!(true));
+        assert!(created["expires_at"].is_string());
     }
 
     #[tokio::test]

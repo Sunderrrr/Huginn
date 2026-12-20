@@ -136,6 +136,7 @@ pub(super) async fn enroll(
     };
     let vm = outcome.vm;
     let auto_approved = vm.state == VMState::Active;
+    let auto_approve_ignored = outcome.token.auto_approve_ignored();
 
     // Auto-queue a browser_install task when the ENROLLMENT TOKEN permits it
     // — only effective for auto-approved VMs, since the worker must be able
@@ -196,6 +197,7 @@ pub(super) async fn enroll(
         "name": vm.name,
         "arch": vm.arch.as_str(),
         "auto_approved": auto_approved,
+        "auto_approve_ignored": auto_approve_ignored,
     });
     new.source_ip = ip;
     // Best-effort: the VM is registered and the one-time worker secret was
@@ -534,6 +536,283 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(refreshes, 2, "status + metrics refresh");
+
+        drop(guard);
+    }
+
+    async fn reset_test_db(url: &str) -> sqlx::PgPool {
+        let pool = crate::db::connect(url, 4).await.expect("connect");
+        sqlx::query("DROP SCHEMA public CASCADE")
+            .execute(&pool)
+            .await
+            .expect("drop schema");
+        sqlx::query("CREATE SCHEMA public")
+            .execute(&pool)
+            .await
+            .expect("create schema");
+        crate::db::run_migrations(&pool).await.expect("migrations");
+        pool
+    }
+
+    fn enroll_body(token: &str, name: &str) -> serde_json::Value {
+        json!({"token": token, "name": name, "arch": "amd64"})
+    }
+
+    /// Tokens issued before the limit rule could be auto-approving without a
+    /// time limit, a use limit, or either. They must enroll as PENDING and
+    /// never queue an install or refresh task.
+    #[tokio::test]
+    async fn legacy_unlimited_auto_approve_tokens_enroll_as_pending() {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = reset_test_db(&url).await;
+        let config = Config {
+            require_tls: false,
+            ..Config::default()
+        };
+        let state = WorkerState::new(pool.clone(), config);
+
+        let tokens = [
+            ("legacy-never-expires", 0, 5_i32),
+            ("legacy-unlimited-uses", 3600, 0_i32),
+            ("legacy-unlimited-both", 0, 0_i32),
+        ];
+        for (plaintext, ttl_seconds, max_uses) in tokens {
+            crate::models::enrollment::create_token(
+                &pool,
+                crate::models::enrollment::EnrollmentTokenNew {
+                    token_hash: state.security.hash_secret(plaintext),
+                    label: plaintext.into(),
+                    created_by: Uuid::new_v4(),
+                    ttl_seconds,
+                    max_uses,
+                    auto_approve: true,
+                    install_browser: true,
+                },
+            )
+            .await
+            .unwrap();
+        }
+
+        for (idx, (plaintext, _, _)) in tokens.iter().enumerate() {
+            let response = router(state.clone())
+                .oneshot(json_request(
+                    "POST",
+                    "/api/worker/enroll",
+                    enroll_body(plaintext, &format!("legacy-vm-{idx}")),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CREATED, "{plaintext}");
+            let body = body_json(response).await;
+            assert_eq!(
+                body["state"],
+                json!("pending"),
+                "{plaintext}: no auto-approval without both limits"
+            );
+            let vm_id: Uuid = body["worker_id"].as_str().unwrap().parse().unwrap();
+            let vm = crate::models::vm::get_by_id(&pool, vm_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(vm.state, VMState::Pending, "{plaintext}");
+            assert!(vm.approved_at.is_none(), "{plaintext}");
+        }
+
+        let entries = crate::models::audit::list_filtered(&pool, None, Some("worker_enrolled"), 10)
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), tokens.len());
+        for entry in entries {
+            assert_eq!(entry.detail["auto_approved"], json!(false));
+            assert_eq!(entry.detail["auto_approve_ignored"], json!(true));
+        }
+
+        let (tasks,): (i64,) = sqlx::query_as("SELECT count(*) FROM tasks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(tasks, 0, "no refresh or browser_install while pending");
+        let (stored,): (i64,) = sqlx::query_as("SELECT count(*) FROM enrollment_tokens")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(stored, tokens.len() as i64, "tokens are not deleted");
+
+        drop(guard);
+    }
+
+    /// A limited auto-approving token activates VMs until its use cap is
+    /// reached, and an expired token is refused.
+    #[tokio::test]
+    async fn limited_auto_approve_token_stops_after_last_use_and_expiry() {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = reset_test_db(&url).await;
+        let config = Config {
+            require_tls: false,
+            ..Config::default()
+        };
+        let state = WorkerState::new(pool.clone(), config);
+
+        let plaintext = "limited-auto";
+        crate::models::enrollment::create_token(
+            &pool,
+            crate::models::enrollment::EnrollmentTokenNew {
+                token_hash: state.security.hash_secret(plaintext),
+                label: "limited".into(),
+                created_by: Uuid::new_v4(),
+                ttl_seconds: 3600,
+                max_uses: 2,
+                auto_approve: true,
+                install_browser: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        for name in ["limited-vm-1", "limited-vm-2"] {
+            let response = router(state.clone())
+                .oneshot(json_request(
+                    "POST",
+                    "/api/worker/enroll",
+                    enroll_body(plaintext, name),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CREATED, "{name}");
+            assert_eq!(
+                body_json(response).await["state"],
+                json!("active"),
+                "{name}"
+            );
+        }
+
+        // The use cap is exhausted: the token is refused.
+        let response = router(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/api/worker/enroll",
+                enroll_body(plaintext, "limited-vm-3"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        // A limited token that has expired is refused too.
+        let expiring = "limited-expiring";
+        crate::models::enrollment::create_token(
+            &pool,
+            crate::models::enrollment::EnrollmentTokenNew {
+                token_hash: state.security.hash_secret(expiring),
+                label: "expiring".into(),
+                created_by: Uuid::new_v4(),
+                ttl_seconds: 3600,
+                max_uses: 1,
+                auto_approve: true,
+                install_browser: false,
+            },
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE enrollment_tokens SET expires_at = now() - interval '1 second' \
+             WHERE token_hash = $1",
+        )
+        .bind(state.security.hash_secret(expiring))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let response = router(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/api/worker/enroll",
+                enroll_body(expiring, "expired-vm"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let entries = crate::models::audit::list_filtered(&pool, None, Some("worker_enrolled"), 10)
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 2, "only the two successful enrollments");
+        for entry in entries {
+            assert_eq!(entry.detail["auto_approved"], json!(true));
+            assert_eq!(entry.detail["auto_approve_ignored"], json!(false));
+        }
+
+        drop(guard);
+    }
+
+    /// Auto-approval only activates the VM: it stays in whitelist mode, has no
+    /// browsable capability and no tags. Installing the browser remains an
+    /// explicit admin choice on the token.
+    #[tokio::test]
+    async fn auto_approved_worker_stays_unprivileged() {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = reset_test_db(&url).await;
+        let config = Config {
+            require_tls: false,
+            ..Config::default()
+        };
+        let state = WorkerState::new(pool.clone(), config);
+
+        let plaintext = "auto-limited";
+        crate::models::enrollment::create_token(
+            &pool,
+            crate::models::enrollment::EnrollmentTokenNew {
+                token_hash: state.security.hash_secret(plaintext),
+                label: "auto".into(),
+                created_by: Uuid::new_v4(),
+                ttl_seconds: 3600,
+                max_uses: 1,
+                auto_approve: true,
+                install_browser: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        let response = router(state.clone())
+            .oneshot(json_request(
+                "POST",
+                "/api/worker/enroll",
+                enroll_body(plaintext, "auto-vm"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let vm_id: Uuid = body_json(response).await["worker_id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+
+        let vm = crate::models::vm::get_by_id(&pool, vm_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(vm.state, VMState::Active);
+        assert_eq!(vm.exec_mode, crate::models::ExecMode::Whitelist);
+        assert!(!vm.browser_enabled);
+        assert!(vm.approved_at.is_some());
+        let (tag_count,): (i64,) = sqlx::query_as("SELECT count(*) FROM vm_tags WHERE vm_id = $1")
+            .bind(vm_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(tag_count, 0, "auto-approved worker gets no tag");
 
         drop(guard);
     }

@@ -10,7 +10,9 @@ infrastructure: lock down the hub, use TLS, and keep the audit log.
   asked for, and only after approval. Approval is manual by default. An admin may
   issue an `auto_approve` enrollment token for unattended/bulk provisioning, which
   deliberately trades that human gate for convenience — such a token lets anyone
-  holding it add a live worker, so it must be kept secret and revoked after use.
+  holding it add a live worker, so it must expire within 7 days, carry a mandatory
+  use limit, be kept secret and be revoked after use. Tokens without both limits no
+  longer auto-approve new VMs.
 - The MCP server is a trusted façade authenticated by a service token and a
   per-user MCP token. A service token alone is refused; the MCP acts **on
   behalf of that token's user with their role capped at operator** — every such

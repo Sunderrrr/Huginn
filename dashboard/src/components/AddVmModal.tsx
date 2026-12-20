@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useCreateToken, useRevokeToken, useSettings, useTokens } from "../api/hooks";
-import type { EnrollmentTokenCreated } from "../api/types";
+import type { EnrollmentToken, EnrollmentTokenCreated } from "../api/types";
 import { Modal } from "./Dialog";
 import { useToast } from "./Toast";
 import { fmtTime } from "../lib/format";
@@ -19,6 +19,26 @@ const TTL_OPTIONS = [
   { label: "Never", value: 0 },
 ];
 
+const AUTO_APPROVE_MAX_TTL_SECONDS = 7 * 24 * 3600;
+const AUTO_APPROVE_DEFAULT_TTL_SECONDS = 3600;
+
+function isUnlimitedToken(t: EnrollmentToken): boolean {
+  if (t.max_uses <= 0) return true;
+  if (!t.expires_at) return true;
+  const expires = new Date(t.expires_at);
+  return Number.isNaN(expires.getTime()) || expires.getUTCFullYear() >= 9999;
+}
+
+function expiresTooLateForAutoApprove(ttl: number): boolean {
+  return ttl === 0 || ttl > AUTO_APPROVE_MAX_TTL_SECONDS;
+}
+
+function parseUses(value: string): number | null {
+  if (value.trim() === "") return null;
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 1 && n <= 1000 ? n : null;
+}
+
 const mask = (t: string) => (t.length > 8 ? `****${t.slice(-8)}` : "****");
 
 type OS = InstallOS;
@@ -36,6 +56,8 @@ export function AddVmModal({ open, onClose }: { open: boolean; onClose: () => vo
   // otherwise the token is single-use.
   const [reusable, setReusable] = useState(false);
   const [autoApprove, setAutoApprove] = useState(false);
+  const [uses, setUses] = useState("1");
+  const usesError = autoApprove && parseUses(uses) === null;
   const [installBrowser, setInstallBrowser] = useState(false);
   const [created, setCreated] = useState<EnrollmentTokenCreated | null>(null);
   const [reveal, setReveal] = useState(false);
@@ -82,6 +104,7 @@ export function AddVmModal({ open, onClose }: { open: boolean; onClose: () => vo
     setLabel("");
     setReusable(false);
     setAutoApprove(false);
+    setUses("1");
     setInstallBrowser(false);
     setOs("linux");
   }
@@ -89,10 +112,16 @@ export function AddVmModal({ open, onClose }: { open: boolean; onClose: () => vo
   async function onGenerate() {
     try {
       // Reusable token => unlimited uses (join key); otherwise single-use.
+      let maxUses = reusable ? 0 : 1;
+      if (autoApprove) {
+        const parsed = parseUses(uses);
+        if (parsed === null) return;
+        maxUses = parsed;
+      }
       const t = await create.mutateAsync({
         label,
         ttl_seconds: ttl,
-        max_uses: reusable ? 0 : 1,
+        max_uses: maxUses,
         auto_approve: autoApprove,
         install_browser: installBrowser,
       });
@@ -268,13 +297,27 @@ export function AddVmModal({ open, onClose }: { open: boolean; onClose: () => vo
             </div>
             <div style={{ flex: "1 1 130px" }}>
               <label className="lbl">Expires</label>
-              <select className="field" value={ttl} onChange={(e) => setTtl(Number(e.target.value))}>
+              <select
+                className="field"
+                value={ttl}
+                onChange={(e) => {
+                  const value = Number(e.target.value);
+                  if (autoApprove && expiresTooLateForAutoApprove(value)) return;
+                  setTtl(value);
+                }}
+              >
                 {TTL_OPTIONS.map((o) => (
-                  <option key={o.value} value={o.value}>{o.label}</option>
+                  <option
+                    key={o.value}
+                    value={o.value}
+                    disabled={autoApprove && expiresTooLateForAutoApprove(o.value)}
+                  >
+                    {o.label}
+                  </option>
                 ))}
               </select>
             </div>
-            <button className="btn btn--primary" onClick={onGenerate} disabled={create.isPending}>
+            <button className="btn btn--primary" onClick={onGenerate} disabled={create.isPending || usesError}>
               {create.isPending ? <span className="spin" /> : "Create invite ›"}
             </button>
           </div>
@@ -284,6 +327,7 @@ export function AddVmModal({ open, onClose }: { open: boolean; onClose: () => vo
               <input
                 type="checkbox"
                 checked={reusable}
+                disabled={autoApprove}
                 onChange={(e) => setReusable(e.target.checked)}
                 style={{ marginTop: 2 }}
               />
@@ -291,7 +335,7 @@ export function AddVmModal({ open, onClose }: { open: boolean; onClose: () => vo
                 <span style={{ fontSize: 13 }}>Reusable (join key)</span>
                 <span className="muted tiny" style={{ display: "block" }}>
                   Unlimited uses — enroll as many VMs as you want with one token. Ideal for Ansible
-                  or scripted provisioning.
+                  or scripted provisioning. Not available with auto-approve.
                 </span>
               </span>
             </label>
@@ -299,7 +343,16 @@ export function AddVmModal({ open, onClose }: { open: boolean; onClose: () => vo
               <input
                 type="checkbox"
                 checked={autoApprove}
-                onChange={(e) => setAutoApprove(e.target.checked)}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  setAutoApprove(checked);
+                  if (checked) {
+                    if (expiresTooLateForAutoApprove(ttl)) {
+                      setTtl(AUTO_APPROVE_DEFAULT_TTL_SECONDS);
+                    }
+                    setReusable(false);
+                  }
+                }}
                 style={{ marginTop: 2 }}
               />
               <span>
@@ -310,6 +363,42 @@ export function AddVmModal({ open, onClose }: { open: boolean; onClose: () => vo
                 </span>
               </span>
             </label>
+            {autoApprove && (
+              <>
+                <div>
+                  <label className="lbl" htmlFor="auto-approve-uses">Uses</label>
+                  <div className="row" style={{ gap: 8, alignItems: "center" }}>
+                    <input
+                      id="auto-approve-uses"
+                      className="field"
+                      type="number"
+                      min={1}
+                      max={1000}
+                      step={1}
+                      value={uses}
+                      aria-invalid={usesError}
+                      aria-describedby={usesError ? "auto-approve-uses-error" : undefined}
+                      onChange={(e) => setUses(e.target.value)}
+                      style={{ width: 110 }}
+                    />
+                    {usesError && (
+                      <span
+                        id="auto-approve-uses-error"
+                        role="alert"
+                        className="muted tiny"
+                        style={{ color: "var(--blood)" }}
+                      >
+                        Enter a whole number between 1 and 1000.
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <p className="muted tiny" style={{ marginTop: -2 }}>
+                  Auto-approve tokens must expire within 7 days and have a limited number of uses
+                  (default: 1 hour, 1 use).
+                </p>
+              </>
+            )}
             <label className="row" style={{ gap: 10, cursor: "pointer", alignItems: "flex-start" }}>
               <input
                 type="checkbox"
@@ -342,6 +431,14 @@ export function AddVmModal({ open, onClose }: { open: boolean; onClose: () => vo
                       )}
                       {t.auto_approve && (
                         <span className="badge badge--active">auto-approve</span>
+                      )}
+                      {t.auto_approve && isUnlimitedToken(t) && (
+                        <span
+                          className="badge badge--revoked"
+                          title="Unlimited auto-approve tokens no longer auto-approve new VMs"
+                        >
+                          no limit: auto-approve ignored
+                        </span>
                       )}
                       <span className="muted tiny">· expires {fmtTime(t.expires_at)}</span>
                     </div>

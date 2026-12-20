@@ -19,17 +19,21 @@ curl -X POST https://<hub>/api/enrollment-tokens \
 The plaintext token is shown **once**. Only its HMAC is stored.
 
 Fields:
-- `ttl_seconds` — lifetime in seconds. **`0` = never expires**.
+- `ttl_seconds` — lifetime in seconds. **`0` = never expires** (not allowed with
+  `auto_approve`).
 - `max_uses` — how many VMs may enroll with it. **`0` = unlimited** (a reusable
-  *join key*).
+  *join key*; not allowed with `auto_approve`).
 - `auto_approve` — when `true`, VMs enrolled with this token come up **ACTIVE**
-  immediately instead of PENDING (skips step 3). Convenient for unattended /
-  bulk provisioning. The tradeoff is that anyone holding the token can add a live
-  worker, so keep it secret and revoke it when the rollout is done.
+  immediately instead of PENDING (skips step 3). The token must expire within 7
+  days (`ttl_seconds` between 1 and 604800) and have a mandatory use limit
+  (`max_uses` at least 1). Convenient for unattended / bulk provisioning. The
+  tradeoff is that anyone holding the token can add a live worker, so keep it
+  secret and revoke it when the rollout is done.
 
 In the dashboard, **Fleet → Add a VM** exposes both as checkboxes ("Reusable
 (join key)" and "Auto-approve enrolled VMs") and shows the ready-to-paste install
-command for the generated token.
+command for the generated token. Auto-approve requires a duration and a number
+of uses (1–1000).
 
 ## Bulk / unattended enrollment (Ansible, cloud-init, scripts)
 
@@ -38,7 +42,7 @@ Create **one reusable, auto-approving token** and reuse it for the whole fleet:
 ```bash
 curl -X POST https://<hub>/api/enrollment-tokens \
   -H "Authorization: Bearer <admin-jwt>" -H "Content-Type: application/json" \
-  -d '{"label":"ansible","ttl_seconds":0,"max_uses":0,"auto_approve":true}'
+  -d '{"label":"ansible","ttl_seconds":604800,"max_uses":100,"auto_approve":true}'
 ```
 
 Then run the same one-liner on every host. No per-VM tokens and no manual

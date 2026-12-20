@@ -6,7 +6,7 @@
 //! a single conditional UPDATE, so concurrent enrollments can never exceed
 //! `max_uses`.
 
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgExecutor, PgPool};
 use uuid::Uuid;
@@ -52,6 +52,23 @@ impl EnrollmentToken {
         self.revoked_at.is_none()
             && (self.max_uses == 0 || self.uses_count < self.max_uses)
             && self.expires_at > now
+    }
+
+    /// The year-9999 sentinel means the token was created with `ttl_seconds: 0`
+    /// (never expires).
+    pub fn has_expiry_limit(&self) -> bool {
+        self.expires_at.year() < 9999
+    }
+
+    /// Auto-approval is only honoured when the token carries both a time limit
+    /// and a use limit; legacy unlimited tokens fall back to manual approval.
+    pub fn auto_approves_enrollment(&self) -> bool {
+        self.auto_approve && self.max_uses > 0 && self.has_expiry_limit()
+    }
+
+    /// True when the token asks for auto-approval but is missing either limit.
+    pub fn auto_approve_ignored(&self) -> bool {
+        self.auto_approve && !(self.max_uses > 0 && self.has_expiry_limit())
     }
 }
 
@@ -209,7 +226,9 @@ where
 
 /// Consume one token use and register a new VM in a single transaction
 /// (parity with `enrollment.enroll_worker`): the VM is PENDING and inert until
-/// approved, or ACTIVE immediately when the token is `auto_approve`.
+/// approved, or ACTIVE immediately when the token is a limited `auto_approve`
+/// token. Legacy auto-approving tokens without a time or use limit stay
+/// PENDING and log that auto-approval was ignored.
 pub async fn create_vm_on_enroll(
     pool: &PgPool,
     token_hash: &str,
@@ -224,7 +243,13 @@ pub async fn create_vm_on_enroll(
     };
 
     let now = Utc::now();
-    let approved = token.auto_approve;
+    let approved = token.auto_approves_enrollment();
+    if token.auto_approve_ignored() {
+        tracing::warn!(
+            "ignoring auto_approve on enrollment token {}: it has no time limit or no use limit",
+            token.id
+        );
+    }
     let mut new = VmNew::new(params.name, params.arch);
     new.hostname = params.hostname;
     new.ip_address = params.ip_address;
