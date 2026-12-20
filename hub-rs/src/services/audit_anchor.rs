@@ -499,21 +499,20 @@ pub async fn check_anchors_text(pool: &PgPool, text: &str) -> Result<CheckAnchor
     last_ids.sort_unstable();
     last_ids.dedup();
     let mut checks = std::collections::HashMap::with_capacity(last_ids.len());
-    let mut previous = 0i64;
-    let mut rows_up_to = 0i64;
-    for last_id in last_ids {
-        let (slice_rows, row_hash): (i64, Option<String>) = sqlx::query_as(
-            "SELECT \
-               (SELECT count(*) FROM audit_log WHERE id > $1 AND id <= $2), \
-               (SELECT row_hash FROM audit_log WHERE id = $2)",
+    if let Some(max_id) = last_ids.last().copied() {
+        let rows: Vec<(i64, i64, Option<String>)> = sqlx::query_as(
+            "SELECT id, n, row_hash FROM ( \
+               SELECT id, row_hash, row_number() OVER (ORDER BY id) AS n \
+               FROM audit_log WHERE id <= $1 \
+             ) t WHERE id = ANY($2)",
         )
-        .bind(previous)
-        .bind(last_id)
-        .fetch_one(&mut *tx)
+        .bind(max_id)
+        .bind(&last_ids)
+        .fetch_all(&mut *tx)
         .await?;
-        rows_up_to += slice_rows;
-        checks.insert(last_id, (rows_up_to, row_hash));
-        previous = last_id;
+        for (id, n, row_hash) in rows {
+            checks.insert(id, (n, row_hash));
+        }
     }
     for entry in &parsed.entries {
         match entry {
@@ -1102,6 +1101,127 @@ mod tests {
             "{first_bad}"
         );
         assert!(first_bad.contains(&bad_row1_line), "{first_bad}");
+    }
+
+    #[tokio::test]
+    async fn check_anchors_reports_absent_id_in_middle_in_file_order() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let mut snapshots = Vec::new();
+        for _ in 0..3 {
+            let row = append(&pool, "login").await;
+            snapshots.push((row.id, read_anchor_snapshot(&pool).await.unwrap()));
+        }
+        let lines: Vec<String> = snapshots
+            .iter()
+            .map(|(_, snapshot)| snapshot.format_line(fixed_time()))
+            .collect();
+        sqlx::query("DELETE FROM audit_log WHERE id = $1")
+            .bind(snapshots[1].0)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let text = format!("{}\n{}\n{}\n", lines[0], lines[1], lines[2]);
+        let CheckAnchorsOutcome::Report(report) = check_anchors_text(&pool, &text).await.unwrap()
+        else {
+            panic!("expected report");
+        };
+        assert_eq!(report.exit_code(), 1);
+        let first_bad = report.first_bad.expect("first bad anchor");
+        assert!(
+            first_bad.contains(&format!("last_id {} not found", snapshots[1].0)),
+            "{first_bad}"
+        );
+        assert!(first_bad.contains(&lines[1]), "{first_bad}");
+    }
+
+    #[tokio::test]
+    async fn check_anchors_detects_deleted_row_before_anchor() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        append(&pool, "login").await;
+        let deleted = append(&pool, "login").await;
+        let last = append(&pool, "login").await;
+        let snapshot = read_anchor_snapshot(&pool).await.unwrap();
+        let anchor_line = snapshot.format_line(fixed_time());
+        sqlx::query("DELETE FROM audit_log WHERE id = $1")
+            .bind(deleted.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let CheckAnchorsOutcome::Report(report) =
+            check_anchors_text(&pool, &anchor_line).await.unwrap()
+        else {
+            panic!("expected report");
+        };
+        assert_eq!(report.exit_code(), 1);
+        let first_bad = report.first_bad.expect("first bad anchor");
+        assert!(
+            first_bad.contains(&format!(
+                "rows 3 does not match 2 rows up to id {}",
+                last.id
+            )),
+            "{first_bad}"
+        );
+    }
+
+    #[tokio::test]
+    async fn check_anchors_reads_anchors_in_a_single_query() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let mut snapshots = Vec::new();
+        for _ in 0..4 {
+            append(&pool, "login").await;
+            snapshots.push(read_anchor_snapshot(&pool).await.unwrap());
+        }
+        let text = snapshots
+            .iter()
+            .map(|snapshot| snapshot.format_line(fixed_time()))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        sqlx::query("ALTER TABLE audit_log RENAME TO audit_log_base")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE VIEW audit_log AS SELECT * FROM audit_log_base \
+             WHERE (SELECT set_config('huginn.test_query_count', \
+               (coalesce(current_setting('huginn.test_query_count', true), '0')::int + 1)::text, \
+               false)) IS NOT NULL",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let url = std::env::var("HUGINN_TEST_DATABASE_URL").unwrap();
+        let counted_pool = crate::db::connect(&url, 1).await.unwrap();
+        sqlx::query("SELECT set_config('huginn.test_query_count', '0', false)")
+            .execute(&counted_pool)
+            .await
+            .unwrap();
+
+        let CheckAnchorsOutcome::Report(report) =
+            check_anchors_text(&counted_pool, &text).await.unwrap()
+        else {
+            panic!("expected report");
+        };
+        assert_eq!(report.exit_code(), 0, "{report:?}");
+
+        let (queries,): (i32,) =
+            sqlx::query_as("SELECT current_setting('huginn.test_query_count', true)::int")
+                .fetch_one(&counted_pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            queries, 2,
+            "expected one anchor query plus one chain verification query, got {queries}"
+        );
     }
 
     #[tokio::test]

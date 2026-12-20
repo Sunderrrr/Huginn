@@ -137,6 +137,17 @@ impl Default for Config {
     }
 }
 
+/// Resolve the database URL from `HUGINN_DATABASE_URL`; an unset or blank
+/// value uses the server default. `DATABASE_URL` is deliberately ignored so
+/// the server and the CLI always target the same database.
+pub fn resolve_database_url(env: &HashMap<String, String>) -> String {
+    env.get("HUGINN_DATABASE_URL")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| Config::default().database_url)
+}
+
 #[allow(dead_code)] // API surface: consumed by the router assembly/CORS layer
 /// Extract the password from a PostgreSQL connection URL
 /// (`postgresql://user:pass@host/db`), if any.
@@ -169,9 +180,7 @@ impl Config {
         if let Some(v) = get("HUGINN_LOG_LEVEL") {
             c.log_level = v;
         }
-        if let Some(v) = get("HUGINN_DATABASE_URL") {
-            c.database_url = v;
-        }
+        c.database_url = resolve_database_url(&envs);
         if let Some(v) = get("HUGINN_DB_POOL_SIZE") {
             c.db_pool_size = v.parse().unwrap_or(c.db_pool_size);
         }
@@ -408,6 +417,50 @@ mod tests {
         assert!(!Config::is_placeholder_secret(
             "b09d3355e656680956f1ce0eb145eccb280b50e1a55d7b40c5a4f4d841314324"
         ));
+    }
+
+    #[test]
+    fn database_url_resolution_matches_the_server_rule() {
+        let default = Config::default().database_url;
+        let present = HashMap::from([(
+            "HUGINN_DATABASE_URL".to_string(),
+            "postgresql://u:pw@db:5432/huginn".to_string(),
+        )]);
+        assert_eq!(
+            resolve_database_url(&present),
+            "postgresql://u:pw@db:5432/huginn"
+        );
+        assert_eq!(resolve_database_url(&HashMap::new()), default);
+
+        let empty = HashMap::from([("HUGINN_DATABASE_URL".to_string(), String::new())]);
+        assert_eq!(resolve_database_url(&empty), default);
+        let blank = HashMap::from([("HUGINN_DATABASE_URL".to_string(), "   ".to_string())]);
+        assert_eq!(resolve_database_url(&blank), default);
+
+        let legacy_only = HashMap::from([(
+            "DATABASE_URL".to_string(),
+            "postgresql://other:other@other:5432/other".to_string(),
+        )]);
+        assert_eq!(
+            resolve_database_url(&legacy_only),
+            default,
+            "DATABASE_URL alone must be ignored"
+        );
+
+        let both = HashMap::from([
+            (
+                "DATABASE_URL".to_string(),
+                "postgresql://other:other@other:5432/other".to_string(),
+            ),
+            (
+                "HUGINN_DATABASE_URL".to_string(),
+                "postgresql://u:pw@db:5432/huginn".to_string(),
+            ),
+        ]);
+        assert_eq!(
+            resolve_database_url(&both),
+            "postgresql://u:pw@db:5432/huginn"
+        );
     }
 
     #[test]

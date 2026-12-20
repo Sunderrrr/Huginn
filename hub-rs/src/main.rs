@@ -34,14 +34,43 @@ use routes::worker::WorkerState;
 use services::metrics::Metrics;
 use services::task_events::TaskEvents;
 
-fn cli_database_url() -> Option<String> {
-    ["HUGINN_DATABASE_URL", "DATABASE_URL"]
-        .into_iter()
-        .find_map(|name| {
-            std::env::var(name)
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-        })
+/// Safe host/database label for the CLI: never echoes credentials or the full
+/// URL, even when the URL is malformed.
+fn format_database_target(url: &str) -> String {
+    let unknown = || "host=? db=?".to_owned();
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return unknown();
+    };
+    let scheme_base = scheme.split('+').next().unwrap_or("");
+    if !scheme_base.eq_ignore_ascii_case("postgres")
+        && !scheme_base.eq_ignore_ascii_case("postgresql")
+    {
+        return unknown();
+    }
+    // Strip userinfo before splitting the path so an unescaped `/` inside an
+    // invalid password can never be treated as the database name.
+    let rest = rest.rsplit_once('@').map(|(_, tail)| tail).unwrap_or(rest);
+    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+    let (authority, db) = rest.split_once('/').unwrap_or((rest, ""));
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let db = db.split('/').next().unwrap_or("");
+
+    let safe_part = |value: &str, extra: &str| -> String {
+        if value.is_empty()
+            || !value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-%".contains(c) || extra.contains(c))
+        {
+            "?".to_owned()
+        } else {
+            value.to_owned()
+        }
+    };
+    format!("host={} db={}", safe_part(host, ":"), safe_part(db, ""))
 }
 
 /// `audit check-anchors <file>`: read-only verification against PostgreSQL.
@@ -61,10 +90,12 @@ async fn run_check_anchors(file: &str) -> i32 {
     if parsed.malformed > 0 {
         println!("malformed anchors: {}", parsed.malformed);
     }
-    let Some(url) = cli_database_url() else {
-        eprintln!("huginn-hub: HUGINN_DATABASE_URL is not set");
-        return 2;
-    };
+    let env: std::collections::HashMap<String, String> = std::env::vars().collect();
+    let url = config::resolve_database_url(&env);
+    eprintln!(
+        "huginn-hub: checking database {}",
+        format_database_target(&url)
+    );
     let pool = match db::connect(&url, 2).await {
         Ok(pool) => pool,
         Err(e) => {
@@ -676,6 +707,35 @@ mod tests {
     use models::enums::{ExecMode, VMState, WorkerArch};
     use models::scheduled_command::ScheduledCommand;
     use uuid::Uuid;
+
+    #[test]
+    fn database_target_display_shows_host_and_db_without_password() {
+        let shown = format_database_target("postgresql://huginn:s3cret@db.internal:5432/huginn");
+        assert_eq!(shown, "host=db.internal db=huginn");
+        let default_url = config::Config::default().database_url;
+        assert_eq!(
+            format_database_target(&default_url),
+            "host=localhost db=huginn"
+        );
+
+        for url in [
+            "postgresql://huginn:s3cret@db.internal:5432/huginn",
+            "postgres://u:p%40ss@db/h",
+            "postgresql://user:s3cret@db:notaport/huginn",
+            "postgresql://user:s3cret@",
+            "postgresql://user:s3cret@host",
+            "not a url with s3cret",
+            "mysql://user:s3cret@host/db",
+        ] {
+            let shown = format_database_target(url);
+            assert!(!shown.contains("s3cret"), "{url} -> {shown}");
+            assert!(!shown.contains("p%40ss"), "{url} -> {shown}");
+            assert!(
+                !shown.contains("://"),
+                "must not print the full URL: {url} -> {shown}"
+            );
+        }
+    }
 
     fn vm_with(mode: ExecMode) -> models::vm::VM {
         models::vm::VM {
