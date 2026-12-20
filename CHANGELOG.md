@@ -63,6 +63,19 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   sends the request twice.
 - **Tag colours must be `#rgb` or `#rrggbb`** in the dashboard too. Any other
   stored value shows the default colour.
+- **A crafted link can no longer log you in to someone else's account
+  through OIDC.** The dashboard no longer takes a token from the URL. After
+  the identity provider, the hub gives a one-time code that lasts 60 seconds
+  and works only in the browser that started the login. The dashboard
+  exchanges it on `POST /api/auth/oidc/exchange`. Deploy the hub and the
+  dashboard together. The login also uses PKCE, checks `azp` and `nbf`, and
+  requires the issuer of the discovery document to be the configured one and
+  to use HTTPS in production. A token without `kid` is accepted only when one
+  key fits. An empty username falls back to the subject, an email with
+  `email_verified: false` is ignored, the login cookies are cleared in every
+  case and token responses are `no-store`. An account already linked to an
+  OIDC subject or an LDAP DN is never linked to another one. The callback URL
+  does not change.
 - **Login limits and account checks hold under concurrent requests.** Each
   login attempt takes its place in the per-address and per-account limits
   before the password check, and gives it back only if the login succeeds.

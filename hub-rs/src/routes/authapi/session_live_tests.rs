@@ -900,7 +900,10 @@ async fn oidc_disabled_in_settings_ignores_env_config_and_blocks_network() {
 
     let callback = axum::http::Request::builder()
         .uri("/api/auth/oidc/callback?code=abc&state=st-1")
-        .header("cookie", "huginn_oidc_state=st-1; huginn_oidc_nonce=n-1")
+        .header(
+            "cookie",
+            "huginn_oidc_state=st-1; huginn_oidc_nonce=n-1; huginn_oidc_verifier=verifier-1; huginn_oidc_binding=binding-1",
+        )
         .body(Body::empty())
         .unwrap();
     let callback =
@@ -1054,7 +1057,7 @@ async fn oidc_callback_ignores_env_post_login_redirect_when_settings_empty() {
         .uri("/api/auth/oidc/callback?code=the-code&state=st-1")
         .header(
             "cookie",
-            "huginn_oidc_state=st-1; huginn_oidc_nonce=nonce-1",
+            "huginn_oidc_state=st-1; huginn_oidc_nonce=nonce-1; huginn_oidc_verifier=verifier-1; huginn_oidc_binding=binding-1",
         )
         .body(Body::empty())
         .unwrap();
@@ -1138,7 +1141,7 @@ async fn oidc_callback_refuses_a_deactivated_account_and_audits_the_failure() {
         .uri("/api/auth/oidc/callback?code=the-code&state=st-1")
         .header(
             "cookie",
-            "huginn_oidc_state=st-1; huginn_oidc_nonce=nonce-1",
+            "huginn_oidc_state=st-1; huginn_oidc_nonce=nonce-1; huginn_oidc_verifier=verifier-1; huginn_oidc_binding=binding-1",
         )
         .body(Body::empty())
         .unwrap();
@@ -1164,4 +1167,303 @@ async fn oidc_callback_refuses_a_deactivated_account_and_audits_the_failure() {
         .await
         .unwrap();
     assert_eq!(login.0, 0);
+}
+
+#[derive(Clone)]
+struct DynamicIdp {
+    discovery: serde_json::Value,
+    jwks: Arc<tokio::sync::Mutex<serde_json::Value>>,
+    token: Arc<tokio::sync::Mutex<serde_json::Value>>,
+    captured_form: Arc<tokio::sync::Mutex<String>>,
+}
+
+async fn dynamic_discovery(
+    axum::extract::State(idp): axum::extract::State<DynamicIdp>,
+) -> axum::Json<serde_json::Value> {
+    axum::Json(idp.discovery)
+}
+
+async fn dynamic_jwks(
+    axum::extract::State(idp): axum::extract::State<DynamicIdp>,
+) -> axum::Json<serde_json::Value> {
+    axum::Json(idp.jwks.lock().await.clone())
+}
+
+async fn dynamic_token(
+    axum::extract::State(idp): axum::extract::State<DynamicIdp>,
+    body: String,
+) -> axum::Json<serde_json::Value> {
+    *idp.captured_form.lock().await = body;
+    axum::Json(idp.token.lock().await.clone())
+}
+
+fn set_cookie_header(response: &axum::response::Response, name: &str) -> Option<String> {
+    response
+        .headers()
+        .get_all(axum::http::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|v| {
+            let first = v.split(';').next()?;
+            let (k, value) = first.split_once('=')?;
+            (k == name).then(|| value.to_owned())
+        })
+}
+
+fn query_param(url: &str, name: &str) -> Option<String> {
+    let query = url.split_once('?')?.1.split('#').next()?;
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == name).then(|| v.to_owned())
+    })
+}
+
+#[tokio::test]
+async fn oidc_pkce_exchange_code_is_single_use_and_bound_to_cookie() {
+    use axum::routing::{get, post};
+    use base64::Engine;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let issuer = format!("http://{addr}");
+    let idp = DynamicIdp {
+        discovery: json!({
+            "issuer": issuer,
+            "authorization_endpoint": format!("{issuer}/auth"),
+            "token_endpoint": format!("{issuer}/token"),
+            "jwks_uri": format!("{issuer}/jwks"),
+        }),
+        jwks: Arc::new(tokio::sync::Mutex::new(json!({"keys": []}))),
+        token: Arc::new(tokio::sync::Mutex::new(json!({}))),
+        captured_form: Arc::new(tokio::sync::Mutex::new(String::new())),
+    };
+    let app = axum::Router::new()
+        .route("/.well-known/openid-configuration", get(dynamic_discovery))
+        .route("/jwks", get(dynamic_jwks))
+        .route("/token", post(dynamic_token))
+        .with_state(idp.clone());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let Some((state, _guard)) = fresh_state().await else {
+        return;
+    };
+    crate::models::setting::upsert(
+        &state.pool,
+        SettingValues {
+            oidc_enabled: true,
+            oidc_issuer: issuer.clone(),
+            oidc_client_id: "client-1".into(),
+            oidc_client_secret: Some("secret".into()),
+            oidc_redirect_url: "http://localhost:8000/api/auth/oidc/callback".into(),
+            oidc_post_login_redirect: "http://localhost:5173/login".into(),
+            ..SettingValues::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let login = axum::http::Request::builder()
+        .uri("/api/auth/oidc/login")
+        .body(Body::empty())
+        .unwrap();
+    let response = tower::ServiceExt::oneshot(crate::routes::authapi::router(state.clone()), login)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let set_state = set_cookie_header(&response, "huginn_oidc_state").unwrap();
+    let nonce = set_cookie_header(&response, "huginn_oidc_nonce").unwrap();
+    let verifier = set_cookie_header(&response, "huginn_oidc_verifier").unwrap();
+    let binding = set_cookie_header(&response, "huginn_oidc_binding").unwrap();
+    let verifier_cookie = response
+        .headers()
+        .get_all(axum::http::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|v| v.starts_with("huginn_oidc_verifier="))
+        .unwrap()
+        .to_owned();
+    assert!(verifier_cookie.contains("HttpOnly"), "{verifier_cookie}");
+    assert!(
+        verifier_cookie.contains("SameSite=Lax"),
+        "{verifier_cookie}"
+    );
+    let body = response_json(response).await;
+    let url = body["authorization_url"].as_str().unwrap();
+    assert_eq!(
+        query_param(url, "code_challenge_method").as_deref(),
+        Some("S256"),
+        "{url}"
+    );
+    let expected_challenge = {
+        use sha2::Digest;
+        let digest = sha2::Sha256::digest(verifier.as_bytes());
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
+    };
+    assert_eq!(
+        query_param(url, "code_challenge").as_deref(),
+        Some(expected_challenge.as_str()),
+        "{url}"
+    );
+
+    let (id_token, jwk) = crate::services::oidc::test_signed_id_token(&issuer, "client-1", &nonce);
+    *idp.jwks.lock().await = json!({"keys": [jwk]});
+    *idp.token.lock().await = json!({
+        "id_token": id_token,
+        "access_token": "at",
+        "token_type": "Bearer",
+    });
+
+    let callback = axum::http::Request::builder()
+        .uri(format!(
+            "/api/auth/oidc/callback?code=the-code&state={set_state}"
+        ))
+        .header(
+            "cookie",
+            format!(
+                "huginn_oidc_state={set_state}; huginn_oidc_nonce={nonce}; huginn_oidc_verifier={verifier}; huginn_oidc_binding={binding}"
+            ),
+        )
+        .body(Body::empty())
+        .unwrap();
+    let response =
+        tower::ServiceExt::oneshot(crate::routes::authapi::router(state.clone()), callback)
+            .await
+            .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        response
+            .headers()
+            .get(axum::http::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let location = response
+        .headers()
+        .get(axum::http::header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        !location.contains("access_token"),
+        "the token must never travel in the URL: {location}"
+    );
+    assert!(location.starts_with("http://localhost:5173/login?code="));
+    let exchange_code = query_param(&location, "code").expect("one-time code in redirect");
+    assert!(
+        exchange_code.len() >= 43,
+        "32 random bytes encode to at least 43 chars: {exchange_code}"
+    );
+    let form = idp.captured_form.lock().await.clone();
+    assert!(
+        form.contains(&format!("code_verifier={verifier}")),
+        "PKCE verifier must be sent to the token endpoint: {form}"
+    );
+
+    // Wrong binding cookie → 401 and the code is not consumed for the browser.
+    let wrong = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/auth/oidc/exchange")
+        .header("content-type", "application/json")
+        .header("cookie", "huginn_oidc_binding=wrong-browser")
+        .body(Body::from(json!({"code": exchange_code}).to_string()))
+        .unwrap();
+    let response = tower::ServiceExt::oneshot(crate::routes::authapi::router(state.clone()), wrong)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    // Correct browser exchanges the code once for the access token.
+    let exchange = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/auth/oidc/exchange")
+        .header("content-type", "application/json")
+        .header("cookie", format!("huginn_oidc_binding={binding}"))
+        .body(Body::from(json!({"code": exchange_code}).to_string()))
+        .unwrap();
+    let response =
+        tower::ServiceExt::oneshot(crate::routes::authapi::router(state.clone()), exchange)
+            .await
+            .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(axum::http::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let body = response_json(response).await;
+    assert!(body["access_token"].is_string(), "{body}");
+
+    // The same code can never be used a second time.
+    let replay = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/auth/oidc/exchange")
+        .header("content-type", "application/json")
+        .header("cookie", format!("huginn_oidc_binding={binding}"))
+        .body(Body::from(json!({"code": exchange_code}).to_string()))
+        .unwrap();
+    let response =
+        tower::ServiceExt::oneshot(crate::routes::authapi::router(state.clone()), replay)
+            .await
+            .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn oidc_production_refuses_plain_http_issuer() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let issuer = format!("http://{addr}");
+    spawn_mock_idp(
+        listener,
+        MockIdp {
+            discovery: json!({
+                "issuer": issuer,
+                "authorization_endpoint": format!("{issuer}/auth"),
+                "token_endpoint": format!("{issuer}/token"),
+                "jwks_uri": format!("{issuer}/jwks"),
+            }),
+            jwks: json!({"keys": []}),
+            token: json!({}),
+        },
+    );
+
+    let Some((state, _guard)) = fresh_state_with(Config {
+        env: "prod".into(),
+        ..Config::default()
+    })
+    .await
+    else {
+        return;
+    };
+    crate::models::setting::upsert(
+        &state.pool,
+        SettingValues {
+            oidc_enabled: true,
+            oidc_issuer: issuer,
+            oidc_client_id: "client-1".into(),
+            oidc_client_secret: Some("secret".into()),
+            oidc_redirect_url: "http://localhost:8000/api/auth/oidc/callback".into(),
+            ..SettingValues::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let login = axum::http::Request::builder()
+        .uri("/api/auth/oidc/login")
+        .body(Body::empty())
+        .unwrap();
+    let response = tower::ServiceExt::oneshot(crate::routes::authapi::router(state), login)
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "production must refuse a plain http issuer"
+    );
 }

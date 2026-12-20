@@ -73,17 +73,18 @@ function writeStoredToken(value: string | null): void {
 
 let token: string | null = readStoredToken();
 
-// Complete an OIDC login: the hub redirects back with #access_token=… in the
-// fragment. Capture it, persist it, and strip it from the URL.
-(function captureOidcToken() {
-  if (typeof window === "undefined" || !window.location.hash) return;
-  const params = new URLSearchParams(window.location.hash.slice(1));
-  const fromHash = params.get("access_token");
-  if (fromHash) {
-    setToken(fromHash);
-    history.replaceState(null, "", window.location.pathname + window.location.search);
-  }
-})();
+// Remove the OIDC one-time code from the URL immediately, before any request.
+function takeOidcCodeFromUrl(): string | null {
+  if (typeof window === "undefined") return null;
+  const url = new URL(window.location.href);
+  const code = url.searchParams.get("code");
+  if (!code) return null;
+  url.searchParams.delete("code");
+  history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
+  return code;
+}
+
+let pendingOidcExchange: Promise<void> | null = null;
 
 export function setToken(value: string | null): void {
   token = value;
@@ -115,7 +116,29 @@ export class ApiError extends Error {
   }
 }
 
+export async function exchangeOidcCode(code: string): Promise<void> {
+  const resp = await fetch(`${HUB_URL}/api/auth/oidc/exchange`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ code }),
+  });
+  if (!resp.ok) {
+    let detail = `${resp.status} ${resp.statusText}`;
+    try {
+      const data = await resp.json();
+      if (data?.detail) detail = typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail);
+    } catch {
+      /* ignore */
+    }
+    throw new ApiError(resp.status, detail);
+  }
+  const data = (await resp.json()) as { access_token: string };
+  setToken(data.access_token);
+}
+
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  if (pendingOidcExchange) await pendingOidcExchange;
   const sentToken = token;
   const headers: Record<string, string> = {};
   if (body !== undefined) headers["Content-Type"] = "application/json";
@@ -176,3 +199,10 @@ export const api = {
   del: <T>(path: string) => request<T>("DELETE", path),
   postWithToken,
 };
+
+const initialOidcCode = takeOidcCodeFromUrl();
+if (initialOidcCode) {
+  pendingOidcExchange = exchangeOidcCode(initialOidcCode).catch(() => {
+    // The code is gone from the URL either way; the user stays signed out.
+  });
+}

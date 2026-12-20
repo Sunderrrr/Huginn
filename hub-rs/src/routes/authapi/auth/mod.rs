@@ -31,7 +31,8 @@ use super::{
 mod oidc;
 mod schemas;
 
-use self::oidc::{oidc_callback, oidc_login};
+pub(crate) use self::oidc::OidcExchangeStore;
+use self::oidc::{oidc_callback, oidc_exchange, oidc_login};
 use self::schemas::{LoginChallengeResponse, LoginRequest, UpdateProfileRequest};
 
 pub fn router() -> Router<AuthState> {
@@ -42,6 +43,7 @@ pub fn router() -> Router<AuthState> {
         .route("/api/auth/logout", post(logout))
         .route("/api/auth/oidc/login", get(oidc_login))
         .route("/api/auth/oidc/callback", get(oidc_callback))
+        .route("/api/auth/oidc/exchange", post(oidc_exchange))
 }
 
 // ---------------------------------------------------------------------------

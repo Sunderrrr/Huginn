@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError, api, getToken, setToken } from "./client";
 
 describe("token storage", () => {
@@ -15,6 +15,62 @@ describe("token storage", () => {
     setToken(null);
     expect(getToken()).toBeNull();
     expect(sessionStorage.getItem("huginn.token")).toBeNull();
+  });
+});
+
+describe("OIDC login callback", () => {
+  beforeEach(() => {
+    sessionStorage.clear();
+    window.history.replaceState(null, "", "/login");
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    window.history.replaceState(null, "", "/");
+  });
+
+  it("ignores an access_token carried in the URL fragment", async () => {
+    window.history.replaceState(null, "", "/login#access_token=attacker-token");
+    vi.resetModules();
+    const mod = await import("./client");
+    expect(mod.getToken()).toBeNull();
+    expect(sessionStorage.getItem("huginn.token")).toBeNull();
+  });
+
+  it("removes the one-time code from the URL before exchanging it", async () => {
+    window.history.replaceState(null, "", "/login?code=one-time-code&keep=me");
+    let searchDuringFirstCall = "";
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      void init;
+      if (searchDuringFirstCall === "") searchDuringFirstCall = window.location.search;
+      const url = String(input);
+      if (url.includes("/api/auth/oidc/exchange")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ access_token: "fresh-token", token_type: "bearer", expires_in: 3600 }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.resolve(new Response("", { status: 404 }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    vi.resetModules();
+    const mod = await import("./client");
+
+    await vi.waitFor(() => expect(mod.getToken()).toBe("fresh-token"));
+    expect(searchDuringFirstCall).not.toContain("code=");
+    expect(window.location.search).toBe("?keep=me");
+    const exchangeCall = fetchMock.mock.calls.find((c) =>
+      String(c[0]).includes("/api/auth/oidc/exchange"),
+    );
+    expect(exchangeCall).toBeDefined();
+    const init = exchangeCall?.[1];
+    if (!init) throw new Error("exchange request init missing");
+    expect(init.method).toBe("POST");
+    expect(init.credentials).toBe("include");
+    const body = JSON.parse(String(init.body)) as { code: string };
+    expect(body.code).toBe("one-time-code");
   });
 });
 

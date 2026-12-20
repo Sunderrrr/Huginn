@@ -73,6 +73,8 @@ pub struct OidcConfig {
     pub client_secret: String,
     pub redirect_url: String,
     pub post_login_redirect: String,
+    /// Production requires HTTPS for the issuer and every discovered endpoint.
+    pub is_prod: bool,
 }
 
 /// Hand-written `Debug` that redacts `client_secret` so it can never leak into
@@ -86,6 +88,7 @@ impl std::fmt::Debug for OidcConfig {
             .field("client_secret", &"[redacted]")
             .field("redirect_url", &self.redirect_url)
             .field("post_login_redirect", &self.post_login_redirect)
+            .field("is_prod", &self.is_prod)
             .finish()
     }
 }
@@ -99,6 +102,7 @@ impl OidcConfig {
             client_secret: s.oidc_client_secret.clone().unwrap_or_default(),
             redirect_url: s.oidc_redirect_url.clone(),
             post_login_redirect: s.oidc_post_login_redirect.clone(),
+            is_prod: false,
         }
     }
 
@@ -205,6 +209,17 @@ impl OidcClient {
         random_token()
     }
 
+    /// PKCE verifier: 32 random bytes, base64url (43 characters).
+    pub fn new_pkce_verifier() -> String {
+        random_bytes_token(32)
+    }
+
+    /// PKCE S256 challenge: base64url(SHA-256(verifier)).
+    pub fn pkce_challenge(verifier: &str) -> String {
+        use sha2::Digest;
+        URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(verifier.as_bytes()))
+    }
+
     /// Fetch (and cache) `/.well-known/openid-configuration`.
     async fn get_discovery(&self) -> Result<serde_json::Value, OidcError> {
         if let Some(d) = self
@@ -214,6 +229,9 @@ impl OidcClient {
             .clone()
         {
             return Ok(d);
+        }
+        if !url_is_allowed(&self.config.issuer, self.config.is_prod) {
+            return Err(OidcError::Discovery("insecure issuer URL".into()));
         }
         let url = format!(
             "{}/.well-known/openid-configuration",
@@ -235,12 +253,34 @@ impl OidcClient {
             .json()
             .await
             .map_err(|e| OidcError::Discovery(e.to_string()))?;
+        let discovered_issuer = doc
+            .get("issuer")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| OidcError::Discovery("missing issuer".into()))?;
+        if !url_is_allowed(discovered_issuer, self.config.is_prod) {
+            return Err(OidcError::Discovery("insecure issuer URL".into()));
+        }
+        if normalize_issuer(discovered_issuer) != normalize_issuer(&self.config.issuer) {
+            return Err(OidcError::Discovery("issuer mismatch".into()));
+        }
+        for key in ["authorization_endpoint", "token_endpoint", "jwks_uri"] {
+            if let Some(value) = doc.get(key).and_then(serde_json::Value::as_str) {
+                if !url_is_allowed(value, self.config.is_prod) {
+                    return Err(OidcError::Discovery(format!("insecure {key}")));
+                }
+            }
+        }
         *self.discovery.lock().unwrap_or_else(|e| e.into_inner()) = Some(doc.clone());
         Ok(doc)
     }
 
     /// Build the authorization URL (`OIDCClient.authorization_url`).
-    pub async fn authorization_url(&self, state: &str, nonce: &str) -> Result<String, OidcError> {
+    pub async fn authorization_url(
+        &self,
+        state: &str,
+        nonce: &str,
+        code_challenge: &str,
+    ) -> Result<String, OidcError> {
         self.require_enabled()?;
         let discovery = self.get_discovery().await?;
         let endpoint = discovery
@@ -254,6 +294,8 @@ impl OidcClient {
             ("scope", "openid profile email"),
             ("state", state),
             ("nonce", nonce),
+            ("code_challenge", code_challenge),
+            ("code_challenge_method", "S256"),
         ];
         Ok(format!("{endpoint}?{}", form_encode(&params)))
     }
@@ -264,6 +306,7 @@ impl OidcClient {
         &self,
         code: &str,
         nonce: Option<&str>,
+        code_verifier: &str,
     ) -> Result<OidcClaims, OidcError> {
         self.require_enabled()?;
         let discovery = self.get_discovery().await?;
@@ -291,6 +334,7 @@ impl OidcClient {
                 ("redirect_uri", self.config.redirect_url.as_str()),
                 ("client_id", self.config.client_id.as_str()),
                 ("client_secret", self.config.client_secret.as_str()),
+                ("code_verifier", code_verifier),
             ])
             .send()
             .await
@@ -383,7 +427,10 @@ pub(crate) fn decide_reconcile(
 /// matching on username alone must never adopt it, or anyone controlling a
 /// directory username could take over the local account.
 pub(crate) fn auto_link_allowed(existing: &User) -> bool {
-    existing.role == crate::models::enums::UserRole::Readonly && existing.password_hash.is_none()
+    existing.role == crate::models::enums::UserRole::Readonly
+        && existing.password_hash.is_none()
+        && existing.oidc_subject.is_none()
+        && existing.ldap_dn.is_none()
 }
 
 /// Find or create a user from OIDC claims (`upsert_oidc_user`): match on
@@ -423,7 +470,7 @@ pub async fn upsert_oidc_user(
             }
             user::set_oidc_subject(pool, existing.id, subject)
                 .await?
-                .unwrap_or(existing)
+                .ok_or(ReconcileError::UsernameTaken)?
         }
         Reconcile::Create => {
             user::create(
@@ -451,10 +498,40 @@ pub async fn upsert_oidc_user(
 
 /// `secrets.token_urlsafe(24)`: 24 random bytes as unpadded base64url.
 fn random_token() -> String {
+    random_bytes_token(24)
+}
+
+fn random_bytes_token(len: usize) -> String {
     use rand::RngCore;
-    let mut bytes = [0u8; 24];
+    let mut bytes = vec![0u8; len];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
     URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn normalize_issuer(issuer: &str) -> &str {
+    issuer.trim_end_matches('/')
+}
+
+/// HTTPS is mandatory in production. In development, plain HTTP is tolerated
+/// only for a loopback host.
+fn url_is_allowed(raw: &str, is_prod: bool) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    match url.scheme() {
+        "https" => true,
+        "http" if !is_prod => match url.host_str() {
+            Some(host) => {
+                let host = host.trim_matches(['[', ']']);
+                host.eq_ignore_ascii_case("localhost")
+                    || host
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback())
+            }
+            None => false,
+        },
+        _ => false,
+    }
 }
 
 /// Percent-encode a query string like Python's `urlencode` (quote_plus): space
@@ -563,11 +640,12 @@ mod tests {
             client_secret: "secret".into(),
             redirect_url: "http://localhost:8000/api/auth/oidc/callback".into(),
             post_login_redirect: String::new(),
+            is_prod: false,
         });
 
         // Happy path: discovery -> token exchange -> JWKS -> verified claims.
         let claims = client
-            .exchange_code("the-code", Some("nonce-1"))
+            .exchange_code("the-code", Some("nonce-1"), "verifier-1")
             .await
             .expect("exchange_code succeeds");
         assert_eq!(claims.subject, "subject-1");
@@ -576,7 +654,7 @@ mod tests {
 
         // A wrong nonce is rejected (replay protection).
         let err = client
-            .exchange_code("the-code", Some("wrong-nonce"))
+            .exchange_code("the-code", Some("wrong-nonce"), "verifier-1")
             .await
             .unwrap_err();
         assert!(matches!(err, OidcError::NonceMismatch));
@@ -637,13 +715,14 @@ mod tests {
             client_secret: "secret".into(),
             redirect_url: "http://localhost:8000/api/auth/oidc/callback".into(),
             post_login_redirect: String::new(),
+            is_prod: false,
         });
 
         // The 302 surfaces as the typed token-endpoint error — it is NOT
         // followed to /token (where the exchange would otherwise succeed and
         // the client_secret would have been re-sent).
         let err = client
-            .exchange_code("the-code", Some("nonce-1"))
+            .exchange_code("the-code", Some("nonce-1"), "verifier-1")
             .await
             .unwrap_err();
         assert!(
@@ -700,6 +779,27 @@ mod tests {
         assert_eq!(
             ReconcileError::UsernameTaken.to_string(),
             "an account with this username already exists; ask an admin to link it manually"
+        );
+    }
+
+    #[test]
+    fn auto_link_refuses_accounts_already_bound_to_another_identity() {
+        let mut existing = sample();
+        existing.oidc_subject = Some("other-subject".into());
+        assert!(
+            !auto_link_allowed(&existing),
+            "an account already linked to another OIDC identity must not auto-link"
+        );
+        existing.oidc_subject = None;
+        existing.ldap_dn = Some("uid=other,dc=x".into());
+        assert!(
+            !auto_link_allowed(&existing),
+            "an account already linked to an LDAP identity must not auto-link"
+        );
+        existing.ldap_dn = None;
+        assert!(
+            auto_link_allowed(&existing),
+            "fully unbound account is fine"
         );
     }
 
@@ -815,17 +915,190 @@ mod tests {
                 .unwrap_err(),
             ReconcileError::UsernameTaken
         ));
-        let linked =
+        // `carol` is already linked to an OIDC identity: a different LDAP
+        // identity with the same username must never be adopted (N4).
+        assert!(matches!(
             crate::services::ldap::upsert_ldap_user(&pool, "uid=carol,dc=x", "carol", None)
                 .await
-                .unwrap();
-        assert_eq!(linked.id, bare.id);
-        assert_eq!(linked.ldap_dn.as_deref(), Some("uid=carol,dc=x"));
+                .unwrap_err(),
+            ReconcileError::UsernameTaken
+        ));
+        let still_carol = user::get_by_id(&pool, bare.id).await.unwrap().unwrap();
+        assert_eq!(still_carol.oidc_subject.as_deref(), Some("sub-carol"));
+        assert!(still_carol.ldap_dn.is_none());
+
+        // An account that already carries another subject or DN is never
+        // adopted by a new OIDC/LDAP identity with the same username.
+        let bound = user::create(
+            &pool,
+            UserNew {
+                username: "dave".into(),
+                password_hash: None,
+                role: UserRole::Readonly,
+                is_active: true,
+                oidc_subject: Some("sub-old".into()),
+                ..UserNew::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            upsert_oidc_user(&pool, "sub-new", "dave", None)
+                .await
+                .unwrap_err(),
+            ReconcileError::UsernameTaken
+        ));
+        let still_dave = user::get_by_id(&pool, bound.id).await.unwrap().unwrap();
+        assert_eq!(still_dave.oidc_subject.as_deref(), Some("sub-old"));
+
+        let ldap_bound = user::create(
+            &pool,
+            UserNew {
+                username: "erin".into(),
+                password_hash: None,
+                role: UserRole::Readonly,
+                is_active: true,
+                ldap_dn: Some("uid=old,dc=x".into()),
+                ..UserNew::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            upsert_oidc_user(&pool, "sub-erin", "erin", None)
+                .await
+                .unwrap_err(),
+            ReconcileError::UsernameTaken
+        ));
+        assert!(matches!(
+            crate::services::ldap::upsert_ldap_user(&pool, "uid=new,dc=x", "erin", None)
+                .await
+                .unwrap_err(),
+            ReconcileError::UsernameTaken
+        ));
+        let still_erin = user::get_by_id(&pool, ldap_bound.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(still_erin.ldap_dn.as_deref(), Some("uid=old,dc=x"));
+        assert!(still_erin.oidc_subject.is_none());
+
+        // The SQL guard itself refuses to overwrite an existing link.
+        let fresh = user::create(
+            &pool,
+            UserNew {
+                username: "frank".into(),
+                password_hash: None,
+                role: UserRole::Readonly,
+                is_active: true,
+                ..UserNew::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(user::set_oidc_subject(&pool, fresh.id, "sub-a")
+            .await
+            .unwrap()
+            .is_some());
+        assert!(
+            user::set_oidc_subject(&pool, fresh.id, "sub-b")
+                .await
+                .unwrap()
+                .is_none(),
+            "UPDATE must be guarded by oidc_subject IS NULL"
+        );
+        assert!(
+            user::set_ldap_dn(&pool, fresh.id, "uid=a,dc=x")
+                .await
+                .unwrap()
+                .is_none(),
+            "a linked OIDC account must not also be bound to an LDAP DN"
+        );
 
         drop(guard);
     }
 
     // ---- encoding --------------------------------------------------------
+
+    #[tokio::test]
+    async fn discovery_issuer_must_match_configured_issuer() {
+        use axum::routing::get;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let issuer = format!("http://{addr}");
+        let state = MockIdp {
+            discovery: serde_json::json!({
+                "issuer": "https://evil.example",
+                "authorization_endpoint": format!("{issuer}/auth"),
+                "token_endpoint": format!("{issuer}/token"),
+                "jwks_uri": format!("{issuer}/jwks"),
+            }),
+            jwks: serde_json::json!({"keys": []}),
+            token: serde_json::json!({}),
+        };
+        let app = axum::Router::new()
+            .route("/.well-known/openid-configuration", get(mock_discovery))
+            .with_state(state);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = OidcClient::new(OidcConfig {
+            enabled: true,
+            issuer,
+            client_id: "client-1".into(),
+            client_secret: "secret".into(),
+            redirect_url: "http://localhost:8000/api/auth/oidc/callback".into(),
+            post_login_redirect: String::new(),
+            is_prod: false,
+        });
+        assert!(
+            matches!(
+                client.authorization_url("st", "nonce", "challenge").await,
+                Err(OidcError::Discovery(_))
+            ),
+            "a discovery issuer different from the configured one must be refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_issuer_trailing_slash_is_ignored() {
+        use axum::routing::get;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let issuer = format!("http://{addr}");
+        let state = MockIdp {
+            discovery: serde_json::json!({
+                "issuer": format!("{issuer}/"),
+                "authorization_endpoint": format!("{issuer}/auth"),
+                "token_endpoint": format!("{issuer}/token"),
+                "jwks_uri": format!("{issuer}/jwks"),
+            }),
+            jwks: serde_json::json!({"keys": []}),
+            token: serde_json::json!({}),
+        };
+        let app = axum::Router::new()
+            .route("/.well-known/openid-configuration", get(mock_discovery))
+            .with_state(state);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = OidcClient::new(OidcConfig {
+            enabled: true,
+            issuer,
+            client_id: "client-1".into(),
+            client_secret: "secret".into(),
+            redirect_url: "http://localhost:8000/api/auth/oidc/callback".into(),
+            post_login_redirect: String::new(),
+            is_prod: false,
+        });
+        let url = client
+            .authorization_url("st", "nonce", "challenge")
+            .await
+            .expect("trailing slash mismatch is ignored");
+        assert!(url.contains("/auth?"), "{url}");
+    }
 
     #[test]
     fn quote_plus_matches_python_urlencode() {
@@ -866,6 +1139,29 @@ mod tests {
         assert!(!cfg.is_enabled(), "missing client id");
         cfg.client_id = "cid".into();
         assert!(cfg.is_enabled());
+    }
+
+    #[test]
+    fn production_requires_https_and_dev_only_allows_loopback() {
+        assert!(url_is_allowed("https://idp.example", true));
+        assert!(!url_is_allowed("http://idp.example", true));
+        assert!(!url_is_allowed("http://127.0.0.1:8080", true));
+        assert!(!url_is_allowed("http://localhost:8080", true));
+        assert!(url_is_allowed("https://idp.example", false));
+        assert!(url_is_allowed("http://127.0.0.1:8080", false));
+        assert!(url_is_allowed("http://localhost:8080", false));
+        assert!(url_is_allowed("http://[::1]:8080", false));
+        assert!(!url_is_allowed("http://idp.example", false));
+    }
+
+    #[test]
+    fn pkce_challenge_is_s256_of_the_verifier() {
+        use base64::Engine;
+        use sha2::Digest;
+        let verifier = OidcClient::new_pkce_verifier();
+        assert_eq!(verifier.len(), 43);
+        let expected = URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(verifier.as_bytes()));
+        assert_eq!(OidcClient::pkce_challenge(&verifier), expected);
     }
 
     #[test]
