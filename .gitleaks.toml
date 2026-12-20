@@ -22,16 +22,13 @@ paths = [
   # Security + signature test vectors (fake JWTs, AWS example keys).
   '''hub-rs/security_vectors\.json''',
   '''hub-rs/src/services/backup/sigv4_vectors\.json''',
-  # The CI parity job boots a throwaway hub with obvious placeholders.
-  '''\.github/workflows/ci-rust\.yml''',
-  '''\.github/workflows/ci-scheduled\.yml''',
   # Legacy (untracked) Python implementation kept locally for reference.
   '''hub/tests/''',
 ]
 
 # The parity job's placeholder secrets are literally named "parity-…".
 regexes = [
-  '''parity-(jwt-secret|hmac-key|mcp-token|mfa-key)-[0-9a-f]{32}''',
+  '''parity-(jwt-secret|hmac-key|mcp-token|mfa-key)-[0-9a-f]{20,32}''',
   # Dummy secret in the worker longpoll test next_task_returns_without_waiting_for_the_audit_lock.
   '''^s3cret-no-wait$''',
 ]

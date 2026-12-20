@@ -279,7 +279,7 @@ longer match. This is normal. Keep the old file and start a new one.**
   `checksums.txt.minisig`).
 - `cargo audit` and `npm audit` run on every pull request, and a Trivy scan
   covers the container images and the deployment manifests. The only advisory
-  ignored is documented in `audit.toml` with the reason it does not apply.
+  ignored is documented in `.cargo/audit.toml` with the reason it does not apply.
 - The workflows themselves are linted (`actionlint`), so a broken gate is
   caught before it silently stops running.
 - `main` is protected: a pull request is required, the CI checks are required

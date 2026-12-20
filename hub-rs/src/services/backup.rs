@@ -192,6 +192,30 @@ pub fn is_valid_object_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
+/// True for the exact object names Huginn creates (timestamped `.sql.gz` or
+/// `.sql.gz.age`), so retention never deletes an unrelated object under the
+/// same prefix.
+pub fn is_huginn_backup_name(name: &str) -> bool {
+    let Some(stamp) = name
+        .strip_suffix(".sql.gz.age")
+        .or_else(|| name.strip_suffix(".sql.gz"))
+        .and_then(|rest| rest.strip_prefix("huginn-db-"))
+    else {
+        return false;
+    };
+    if stamp.len() != 16 {
+        return false;
+    }
+    let bytes = stamp.as_bytes();
+    if bytes[8] != b'T' || bytes[15] != b'Z' {
+        return false;
+    }
+    if !bytes[..8].iter().all(u8::is_ascii_digit) || !bytes[9..15].iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%dT%H%M%SZ").is_ok()
+}
+
 /// True when `value` is a syntactically valid age public key (`age1…`).
 #[allow(deprecated)]
 pub fn is_valid_age_recipient(value: &str) -> bool {
@@ -332,7 +356,7 @@ pub fn select_expired(
     let cutoff = now - chrono::Duration::days(i64::from(retention_days));
     objects
         .iter()
-        .filter(|object| object.last_modified < cutoff)
+        .filter(|object| is_huginn_backup_name(&object.name) && object.last_modified < cutoff)
         .cloned()
         .collect()
 }
@@ -631,6 +655,39 @@ mod tests {
         assert_eq!(
             expired,
             vec!["huginn-db-20260201T030000Z.sql.gz.age".to_owned()]
+        );
+    }
+
+    #[test]
+    fn retention_only_deletes_huginn_generated_backups() {
+        let now = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 3, 10, 0, 0, 0)
+            .single()
+            .unwrap();
+        let old = now - chrono::Duration::days(60);
+        let object = |name: &str| BackupObject {
+            name: name.to_owned(),
+            size: 1,
+            last_modified: old,
+        };
+        let objects = vec![
+            object("huginn-db-20260101T030000Z.sql.gz"),
+            object("huginn-db-20260102T030000Z.sql.gz.age"),
+            object("other.sql.gz"),
+            object("huginn-db-not-a-timestamp.sql.gz"),
+            object("huginn-db-20260101T030000Z.sql.gz.bak"),
+            object("huginn-db-20261332T259999Z.sql.gz"),
+        ];
+        let mut expired: Vec<String> = select_expired(&objects, 30, now)
+            .into_iter()
+            .map(|o| o.name)
+            .collect();
+        expired.sort();
+        assert_eq!(
+            expired,
+            vec![
+                "huginn-db-20260101T030000Z.sql.gz".to_owned(),
+                "huginn-db-20260102T030000Z.sql.gz.age".to_owned(),
+            ]
         );
     }
 

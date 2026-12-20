@@ -5,8 +5,7 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 # A release is never cancelled: a half-published tag is worse than a slow one.
 concurrency:
@@ -73,6 +72,8 @@ jobs:
     needs: release-key
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: write
     defaults:
       run:
         working-directory: worker-rs
@@ -84,6 +85,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
+          components: clippy
           targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,x86_64-pc-windows-gnu
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
@@ -98,6 +100,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
+      - name: Test and lint the worker
+        run: |
+          cargo test --release --locked
+          cargo clippy --release --locked --all-targets -- -D warnings
       - name: Cross-compile the worker binaries
         env:
           VERSION: ${{ github.ref_name }}
@@ -137,9 +143,13 @@ jobs:
     needs: [release-key, build-worker-rs]
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          fetch-depth: 0
           # No token left in .git/config — a build script must not be able
           # to exfiltrate the job's GITHUB_TOKEN.
           persist-credentials: false
@@ -153,26 +163,58 @@ jobs:
           cargo build --release --locked
           cargo test --release --locked
           cargo clippy --release --locked --all-targets -- -D warnings
+      - name: Build huginn-mcp image
+        env:
+          OWNER: ${{ github.repository_owner }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          owner="${OWNER,,}"   # GHCR requires lowercase repository names
+          docker build -t "ghcr.io/${owner}/huginn-mcp:${VERSION}" mcp-rs
+      - name: Boot smoke (stdio initialize)
+        env:
+          OWNER: ${{ github.repository_owner }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          owner="${OWNER,,}"
+          response="$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}' | \
+            docker run --rm -i \
+              -e HUGINN_MCP_SERVICE_TOKEN="smoke-service-token-0123456789abcdef0123456789abcdef" \
+              -e HUGINN_MCP_USER_TOKEN="smoke-user-token" \
+              "ghcr.io/${owner}/huginn-mcp:${VERSION}")"
+          echo "$response"
+          case "$response" in
+            *'"serverInfo"'*'"Huginn"'*) ;;
+            *)
+              echo "MCP did not answer initialize" >&2
+              exit 1
+              ;;
+          esac
+        shell: bash
       - name: Login to GHCR
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build + push huginn-mcp
+      - name: Push huginn-mcp
         env:
           OWNER: ${{ github.repository_owner }}
           VERSION: ${{ github.ref_name }}
         run: |
           owner="${OWNER,,}"   # GHCR requires lowercase repository names
-          docker build -t "ghcr.io/${owner}/huginn-mcp:${VERSION}" -t "ghcr.io/${owner}/huginn-mcp:latest" mcp-rs
           docker push "ghcr.io/${owner}/huginn-mcp:${VERSION}"
-          docker push "ghcr.io/${owner}/huginn-mcp:latest"
+          if git tag --list 'v*' | bash scripts/is-latest-tag.sh "$VERSION"; then
+            docker tag "ghcr.io/${owner}/huginn-mcp:${VERSION}" "ghcr.io/${owner}/huginn-mcp:latest"
+            docker push "ghcr.io/${owner}/huginn-mcp:latest"
+          fi
 
   build-hub-rs:
     needs: [release-key, build-worker-rs]
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
     services:
       postgres:
         image: postgres:16-alpine
@@ -190,6 +232,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          fetch-depth: 0
           # No token left in .git/config — a build script must not be able
           # to exfiltrate the job's GITHUB_TOKEN.
           persist-credentials: false
@@ -210,21 +253,13 @@ jobs:
           cargo build --release --locked
           cargo test --release --locked
           cargo clippy --release --locked --all-targets -- -D warnings
-      - name: Login to GHCR
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build + push huginn-hub
+      - name: Build huginn-hub image
         env:
           OWNER: ${{ github.repository_owner }}
           VERSION: ${{ github.ref_name }}
         run: |
           owner="${OWNER,,}"   # GHCR requires lowercase repository names
-          docker build -t "ghcr.io/${owner}/huginn-hub:${VERSION}" -t "ghcr.io/${owner}/huginn-hub:latest" hub-rs
-          docker push "ghcr.io/${owner}/huginn-hub:${VERSION}"
-          docker push "ghcr.io/${owner}/huginn-hub:latest"
+          docker build -t "ghcr.io/${owner}/huginn-hub:${VERSION}" hub-rs
       - name: Boot smoke (migrations + /healthz)
         env:
           OWNER: ${{ github.repository_owner }}
@@ -250,3 +285,20 @@ jobs:
           docker rm -f hub
           exit 1
         shell: bash
+      - name: Login to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push huginn-hub
+        env:
+          OWNER: ${{ github.repository_owner }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          owner="${OWNER,,}"   # GHCR requires lowercase repository names
+          docker push "ghcr.io/${owner}/huginn-hub:${VERSION}"
+          if git tag --list 'v*' | bash scripts/is-latest-tag.sh "$VERSION"; then
+            docker tag "ghcr.io/${owner}/huginn-hub:${VERSION}" "ghcr.io/${owner}/huginn-hub:latest"
+            docker push "ghcr.io/${owner}/huginn-hub:latest"
+          fi

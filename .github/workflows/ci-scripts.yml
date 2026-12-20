@@ -73,6 +73,9 @@ jobs:
       - name: Run ops scripts test
         run: |
           bash scripts/tests/ops-scripts.test.sh
+      - name: Run latest tag test
+        run: |
+          bash scripts/tests/is-latest-tag.test.sh
       - name: Parse the PowerShell scripts
         # The Windows scripts are parsed with the real PowerShell parser
         # (pwsh is preinstalled on the runner): a syntax error is caught here
