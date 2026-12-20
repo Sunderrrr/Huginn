@@ -177,6 +177,9 @@ async fn main() {
              set HUGINN_RATE_LIMIT_GLOBAL_PER_MINUTE and use MCP token rate profiles"
         );
     }
+    if std::env::var_os("HUGINN_DB_MAX_OVERFLOW").is_some() {
+        tracing::warn!("HUGINN_DB_MAX_OVERFLOW is ignored; the hub uses a fixed database pool");
+    }
     if let Err(e) = config.validate_for_prod() {
         eprintln!("huginn-hub: {e}");
         std::process::exit(1);

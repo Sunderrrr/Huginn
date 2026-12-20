@@ -14,6 +14,17 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   maintainer's approval.
 - **The hub builds `sqlx` with only the features it uses**, so `bigdecimal`
   and the other unused default features are no longer compiled.
+- **The hub refuses an inconsistent production configuration at startup.**
+  `HUGINN_ENV` accepts `prod`, `production`, `dev`, `development` or `test`,
+  in any case, and any other value stops the hub. Before, `PROD` or
+  `production` started the hub without the production checks.
+  `HUGINN_JWT_ALGORITHM` must be `HS256`. In production each of the four
+  secrets must be different from the others and have at least 8 different
+  characters. If you reused a key, generate separate ones with
+  `openssl rand -hex 32` before upgrading. `HUGINN_DB_MAX_OVERFLOW` is ignored
+  and now logs a warning. `X-Forwarded-Proto` counts for `HUGINN_REQUIRE_TLS`
+  only when `HUGINN_TRUST_FORWARDED_FOR` is on, as in the production compose
+  file.
 - **Caddy no longer asks Let's Encrypt for a certificate it does not need.**
   With the certificate files of `deploy/certs/`, it still sent requests for
   `HUGINN_DOMAIN`, failed and retried for 30 days. To use Let's Encrypt, remove

@@ -2,7 +2,7 @@
 //! Mirrors hub/app/config.py, including `validate_for_prod` fail-closed rules.
 
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Minimum length for the human-typed bootstrap admin password.
 const BOOTSTRAP_ADMIN_PASSWORD_MIN_LEN: usize = 12;
@@ -193,7 +193,7 @@ impl Config {
         let get = |name: &str| envs.get(name).cloned();
 
         if let Some(v) = get("HUGINN_ENV") {
-            c.env = v;
+            c.env = normalize_env(&v)?;
         }
         if let Some(v) = get("HUGINN_LOG_LEVEL") {
             c.log_level = v;
@@ -209,7 +209,7 @@ impl Config {
             c.jwt_secret = v;
         }
         if let Some(v) = get("HUGINN_JWT_ALGORITHM") {
-            c.jwt_algorithm = v;
+            c.jwt_algorithm = validate_jwt_algorithm(&v)?;
         }
         if let Some(v) = get("HUGINN_ACCESS_TOKEN_TTL_MINUTES") {
             c.access_token_ttl_minutes = v.parse().unwrap_or(c.access_token_ttl_minutes);
@@ -320,7 +320,10 @@ impl Config {
     }
 
     pub fn is_prod(&self) -> bool {
-        self.env == "prod"
+        matches!(
+            self.env.trim().to_ascii_lowercase().as_str(),
+            "prod" | "production"
+        )
     }
 
     pub fn allowed_release_domains(&self) -> Vec<String> {
@@ -344,9 +347,15 @@ impl Config {
             || v.starts_with("your_")
     }
 
-    /// Fail closed if deployed to prod with placeholder/weak secrets.
+    fn has_enough_distinct_chars(value: &str) -> bool {
+        value.chars().collect::<HashSet<_>>().len() >= 8
+    }
+
+    /// Fail closed if deployed to prod with placeholder/weak/duplicate secrets.
     /// Mirrors Settings.validate_for_prod (raises RuntimeError in Python).
     pub fn validate_for_prod(&self) -> Result<(), String> {
+        normalize_env(&self.env)?;
+        validate_jwt_algorithm(&self.jwt_algorithm)?;
         if !self.is_prod() {
             return Ok(());
         }
@@ -358,9 +367,24 @@ impl Config {
         ];
         let mut weak: Vec<&str> = checks
             .iter()
-            .filter(|(_, v)| Self::is_placeholder_secret(v) || v.len() < 32)
+            .filter(|(_, v)| {
+                Self::is_placeholder_secret(v)
+                    || v.len() < 32
+                    || !Self::has_enough_distinct_chars(v)
+            })
             .map(|(name, _)| *name)
             .collect();
+        for i in 0..checks.len() {
+            for j in (i + 1)..checks.len() {
+                if checks[i].1 == checks[j].1 {
+                    for name in [checks[i].0, checks[j].0] {
+                        if !weak.contains(&name) {
+                            weak.push(name);
+                        }
+                    }
+                }
+            }
+        }
         // The database password lives inside the connection URL and is just as
         // sensitive: refuse the shipped placeholders there too (no length
         // rule — a short password can be legitimate for an internal DB).
@@ -383,11 +407,31 @@ impl Config {
             let mut names: Vec<&str> = weak.clone();
             names.sort_unstable();
             return Err(format!(
-                "refusing to start in prod with placeholder/weak secrets: {} (generate with: openssl rand -hex 32)",
+                "refusing to start in prod with placeholder, weak or duplicate secrets: {} (each secret must be distinct and contain at least 8 different characters; generate them separately with: openssl rand -hex 32)",
                 names.join(", ")
             ));
         }
         Ok(())
+    }
+}
+
+fn normalize_env(raw: &str) -> Result<String, String> {
+    let value = raw.trim().to_ascii_lowercase();
+    match value.as_str() {
+        "prod" | "production" | "dev" | "development" | "test" => Ok(value),
+        _ => Err(format!(
+            "HUGINN_ENV={raw:?} is not supported; expected one of prod, production, dev, development, test"
+        )),
+    }
+}
+
+fn validate_jwt_algorithm(raw: &str) -> Result<String, String> {
+    if raw.trim().eq_ignore_ascii_case("HS256") {
+        Ok("HS256".to_owned())
+    } else {
+        Err(format!(
+            "HUGINN_JWT_ALGORITHM={raw:?} is not supported; only HS256 is implemented"
+        ))
     }
 }
 
@@ -562,14 +606,99 @@ mod tests {
         assert_eq!(database_password("postgresql://db:5432/huginn"), None);
     }
 
+    fn strong_secret(prefix: &str) -> String {
+        format!("{prefix}-0123456789abcdefghijklmnopqrstuvwxyz")
+    }
+
+    #[test]
+    fn is_prod_accepts_prod_and_production_case_and_whitespace_insensitively() {
+        for value in [
+            "prod",
+            "PROD",
+            " prod ",
+            "production",
+            "Production",
+            " PRODUCTION\t",
+        ] {
+            let config = Config {
+                env: value.into(),
+                ..Default::default()
+            };
+            assert!(config.is_prod(), "env {value:?} must be prod");
+        }
+        for value in ["dev", "development", "test", "DEV", " test "] {
+            let config = Config {
+                env: value.into(),
+                ..Default::default()
+            };
+            assert!(!config.is_prod(), "env {value:?} is not prod");
+        }
+    }
+
+    struct EnvGuard {
+        name: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(name: &'static str, value: &str) -> Self {
+            let previous = std::env::var_os(name);
+            std::env::set_var(name, value);
+            Self { name, previous }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var(self.name, value),
+                None => std::env::remove_var(self.name),
+            }
+        }
+    }
+
+    #[test]
+    fn from_env_validates_env_and_jwt_algorithm() {
+        for (raw, expect_prod) in [
+            ("prod", true),
+            ("PRODUCTION", true),
+            (" dev ", false),
+            ("development", false),
+            ("TEST", false),
+        ] {
+            let _env = EnvGuard::set("HUGINN_ENV", raw);
+            let config = Config::from_env().expect("supported HUGINN_ENV must load");
+            assert_eq!(config.is_prod(), expect_prod, "HUGINN_ENV={raw:?}");
+        }
+
+        {
+            let _env = EnvGuard::set("HUGINN_ENV", "staging");
+            let err = Config::from_env().expect_err("unsupported HUGINN_ENV must refuse startup");
+            assert!(
+                err.contains("HUGINN_ENV"),
+                "error must name the variable: {err}"
+            );
+        }
+
+        {
+            let _env = EnvGuard::set("HUGINN_ENV", "dev");
+            let _alg = EnvGuard::set("HUGINN_JWT_ALGORITHM", "RS256");
+            let err = Config::from_env().expect_err("non-HS256 jwt algorithm must refuse startup");
+            assert!(
+                err.contains("HUGINN_JWT_ALGORITHM"),
+                "error must name the variable: {err}"
+            );
+        }
+    }
+
     #[test]
     fn validate_for_prod_rejects_a_placeholder_database_password() {
         let mut c = Config {
             env: "prod".into(),
-            jwt_secret: "a".repeat(40),
-            secret_hash_key: "b".repeat(40),
-            mcp_service_token: "c".repeat(40),
-            mfa_encryption_key: "d".repeat(40),
+            jwt_secret: strong_secret("jwt"),
+            secret_hash_key: strong_secret("hash"),
+            mcp_service_token: strong_secret("mcp"),
+            mfa_encryption_key: strong_secret("mfa"),
             database_url: "postgresql://huginn:CHANGE_ME_strong_db_password@db/huginn".into(),
             ..Default::default()
         };
@@ -590,11 +719,50 @@ mod tests {
         assert!(err.contains("HUGINN_JWT_SECRET"));
         assert!(err.contains("change-me") || err.contains("openssl"));
 
-        c.jwt_secret = "x".repeat(32);
-        c.secret_hash_key = "y".repeat(32);
-        c.mcp_service_token = "z".repeat(32);
-        c.mfa_encryption_key = "k".repeat(32);
+        c.jwt_secret = strong_secret("jwt");
+        c.secret_hash_key = strong_secret("hash");
+        c.mcp_service_token = strong_secret("mcp");
+        c.mfa_encryption_key = strong_secret("mfa");
         assert!(c.validate_for_prod().is_ok());
+    }
+
+    #[test]
+    fn validate_for_prod_rejects_duplicate_secrets_and_names_only_variables() {
+        let mut c = prod_with_strong_secrets();
+        c.secret_hash_key = c.jwt_secret.clone();
+        let shared = c.jwt_secret.clone();
+        let err = c
+            .validate_for_prod()
+            .expect_err("duplicate secrets must be refused");
+        assert!(err.contains("HUGINN_JWT_SECRET"), "{err}");
+        assert!(err.contains("HUGINN_SECRET_HASH_KEY"), "{err}");
+        assert!(
+            !err.contains(&shared),
+            "error must not leak the secret value: {err}"
+        );
+        assert!(
+            err.contains("openssl") || err.contains("distinct"),
+            "error must say what to do: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_for_prod_rejects_secrets_with_few_distinct_characters() {
+        let mut c = prod_with_strong_secrets();
+        c.jwt_secret = "a".repeat(40);
+        let repeated = c.jwt_secret.clone();
+        let err = c
+            .validate_for_prod()
+            .expect_err("low-diversity secret must be refused");
+        assert!(err.contains("HUGINN_JWT_SECRET"), "{err}");
+        assert!(
+            !err.contains(&repeated),
+            "error must not leak the secret value: {err}"
+        );
+        assert!(
+            err.contains("openssl") || err.contains("distinct") || err.contains("different"),
+            "error must say what to do: {err}"
+        );
     }
 
     #[test]
@@ -613,10 +781,10 @@ mod tests {
     fn prod_with_strong_secrets() -> Config {
         Config {
             env: "prod".into(),
-            jwt_secret: "a".repeat(40),
-            secret_hash_key: "b".repeat(40),
-            mcp_service_token: "c".repeat(40),
-            mfa_encryption_key: "d".repeat(40),
+            jwt_secret: strong_secret("jwt"),
+            secret_hash_key: strong_secret("hash"),
+            mcp_service_token: strong_secret("mcp"),
+            mfa_encryption_key: strong_secret("mfa"),
             database_url: "postgresql://huginn:strong_db_password@db/huginn".into(),
             ..Default::default()
         }
