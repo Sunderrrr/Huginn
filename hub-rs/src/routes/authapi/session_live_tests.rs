@@ -1079,3 +1079,89 @@ async fn oidc_callback_ignores_env_post_login_redirect_when_settings_empty() {
         "callback returns the access token: {body}"
     );
 }
+
+#[tokio::test]
+async fn oidc_callback_refuses_a_deactivated_account_and_audits_the_failure() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let issuer = format!("http://{addr}");
+    let (id_token, jwk) =
+        crate::services::oidc::test_signed_id_token(&issuer, "client-1", "nonce-1");
+    spawn_mock_idp(
+        listener,
+        MockIdp {
+            discovery: json!({
+                "issuer": issuer,
+                "authorization_endpoint": format!("{issuer}/auth"),
+                "token_endpoint": format!("{issuer}/token"),
+                "jwks_uri": format!("{issuer}/jwks"),
+            }),
+            jwks: json!({"keys": [jwk]}),
+            token: json!({
+                "id_token": id_token,
+                "access_token": "at",
+                "token_type": "Bearer",
+            }),
+        },
+    );
+
+    let Some((state, _guard)) = fresh_state().await else {
+        return;
+    };
+    crate::models::setting::upsert(
+        &state.pool,
+        SettingValues {
+            oidc_enabled: true,
+            oidc_issuer: issuer,
+            oidc_client_id: "client-1".into(),
+            oidc_client_secret: Some("secret".into()),
+            oidc_redirect_url: "http://localhost:8000/api/auth/oidc/callback".into(),
+            ..SettingValues::default()
+        },
+    )
+    .await
+    .unwrap();
+    let user = crate::models::user::create(
+        &state.pool,
+        UserNew {
+            username: "alice".into(),
+            oidc_subject: Some("subject-1".into()),
+            role: UserRole::Readonly,
+            is_active: false,
+            ..UserNew::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let request = axum::http::Request::builder()
+        .uri("/api/auth/oidc/callback?code=the-code&state=st-1")
+        .header(
+            "cookie",
+            "huginn_oidc_state=st-1; huginn_oidc_nonce=nonce-1",
+        )
+        .body(Body::empty())
+        .unwrap();
+    let response =
+        tower::ServiceExt::oneshot(crate::routes::authapi::router(state.clone()), request)
+            .await
+            .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let after = crate::models::user::get_by_id(&state.pool, user.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(after.last_login_at.is_none());
+    let failed: (i64,) =
+        sqlx::query_as("SELECT count(*) FROM audit_log WHERE event_type = 'login_failed'")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(failed.0, 1);
+    let login: (i64,) = sqlx::query_as("SELECT count(*) FROM audit_log WHERE event_type = 'login'")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(login.0, 0);
+}

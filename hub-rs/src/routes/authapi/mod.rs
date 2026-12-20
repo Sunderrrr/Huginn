@@ -239,6 +239,38 @@ mod live_tests {
         .id
     }
 
+    async fn make_fast_user(
+        state: &AuthState,
+        username: &str,
+        password: &str,
+        role: UserRole,
+    ) -> Uuid {
+        let password_hash = crate::security::hash_password_with(
+            password,
+            crate::security::PasswordParams {
+                time_cost: 1,
+                memory_cost: 4096,
+                parallelism: 1,
+                hash_len: 32,
+                salt_len: 16,
+            },
+        )
+        .unwrap();
+        crate::models::user::create(
+            &state.pool,
+            UserNew {
+                username: username.into(),
+                password_hash: Some(password_hash),
+                role,
+                is_active: true,
+                ..UserNew::default()
+            },
+        )
+        .await
+        .unwrap()
+        .id
+    }
+
     fn request(
         method: &str,
         uri: &str,
@@ -594,6 +626,192 @@ mod live_tests {
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     }
 
+    /// Concurrent failed logins share one per-account budget: only the
+    /// attempts that reserved a slot may reach the password check.
+    #[tokio::test]
+    async fn concurrent_failed_logins_never_exceed_the_account_limit() {
+        let Some((mut state, _guard)) = fresh_state().await else {
+            return;
+        };
+        state.config.trust_forwarded_for = true;
+        make_fast_user(
+            &state,
+            "victim",
+            "correct horse battery",
+            UserRole::Readonly,
+        )
+        .await;
+        let limit = crate::routes::authapi::LOGIN_ACCOUNT_MAX_FAILURES as usize;
+        let mut handles = Vec::new();
+        for i in 0..30u16 {
+            let state = state.clone();
+            let ip = format!("203.0.113.{}", i + 1);
+            handles.push(tokio::spawn(async move {
+                let req = request_from(
+                    "POST",
+                    "/api/auth/login",
+                    json!({"username": "victim", "password": "wrong"}),
+                    None,
+                    Some(&ip),
+                );
+                send(&state, req).await.0
+            }));
+        }
+        let mut statuses = Vec::new();
+        for handle in handles {
+            statuses.push(handle.await.unwrap());
+        }
+        let unauthorized = statuses
+            .iter()
+            .filter(|s| **s == StatusCode::UNAUTHORIZED)
+            .count();
+        let throttled = statuses
+            .iter()
+            .filter(|s| **s == StatusCode::TOO_MANY_REQUESTS)
+            .count();
+        assert_eq!(
+            unauthorized, limit,
+            "only the account budget may reach the password check"
+        );
+        assert_eq!(throttled, 30 - limit);
+        let (audits,): (i64,) =
+            sqlx::query_as("SELECT count(*) FROM audit_log WHERE event_type = 'login_failed'")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(audits as usize, limit);
+    }
+
+    /// A legitimate login gives its reserved slot back.
+    #[tokio::test]
+    async fn a_successful_login_releases_its_rate_limit_slot() {
+        let Some((mut state, _guard)) = fresh_state().await else {
+            return;
+        };
+        state.config.trust_forwarded_for = true;
+        make_fast_user(
+            &state,
+            "victim",
+            "correct horse battery",
+            UserRole::Readonly,
+        )
+        .await;
+        let limit = crate::routes::authapi::LOGIN_ACCOUNT_MAX_FAILURES as usize;
+        for i in 0..(limit - 1) {
+            let (status, _) = send(
+                &state,
+                request_from(
+                    "POST",
+                    "/api/auth/login",
+                    json!({"username": "victim", "password": "wrong"}),
+                    None,
+                    Some(&format!("203.0.113.{}", i + 1)),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        let (status, resp) = send(
+            &state,
+            request_from(
+                "POST",
+                "/api/auth/login",
+                json!({"username": "victim", "password": "correct horse battery"}),
+                None,
+                Some("198.51.100.200"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        let (status, _) = send(
+            &state,
+            request_from(
+                "POST",
+                "/api/auth/login",
+                json!({"username": "victim", "password": "wrong"}),
+                None,
+                Some("198.51.100.201"),
+            ),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "the successful login must release its slot"
+        );
+        let (status, _) = send(
+            &state,
+            request_from(
+                "POST",
+                "/api/auth/login",
+                json!({"username": "victim", "password": "wrong"}),
+                None,
+                Some("198.51.100.202"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn deactivated_directory_accounts_are_refused_before_touch_last_login() {
+        let Some((state, _guard)) = fresh_state().await else {
+            return;
+        };
+        let ldap_user = crate::models::user::create(
+            &state.pool,
+            UserNew {
+                username: "ldap-old".into(),
+                ldap_dn: Some("uid=old,dc=example,dc=test".into()),
+                role: UserRole::Readonly,
+                is_active: false,
+                ..UserNew::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            crate::services::ldap::upsert_ldap_user(
+                &state.pool,
+                "uid=old,dc=example,dc=test",
+                "ldap-old",
+                None,
+            )
+            .await
+            .is_err(),
+            "a deactivated LDAP account must not log in"
+        );
+        let after = crate::models::user::get_by_id(&state.pool, ldap_user.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(after.last_login_at.is_none());
+
+        let oidc_user = crate::models::user::create(
+            &state.pool,
+            UserNew {
+                username: "oidc-old".into(),
+                oidc_subject: Some("sub-old".into()),
+                role: UserRole::Readonly,
+                is_active: false,
+                ..UserNew::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            crate::services::oidc::upsert_oidc_user(&state.pool, "sub-old", "oidc-old", None)
+                .await
+                .is_err(),
+            "a deactivated OIDC account must not log in"
+        );
+        let after = crate::models::user::get_by_id(&state.pool, oidc_user.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(after.last_login_at.is_none());
+    }
+
     #[tokio::test]
     async fn users_crud_password_and_rbac_flows() {
         let Some((mut state, _guard)) = fresh_state().await else {
@@ -626,13 +844,31 @@ mod live_tests {
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(resp, json!({"detail": "admin role required"}));
 
+        // A username carrying a control character is a 422, never a DB 500.
+        let (status, _) = send(
+            &state,
+            request(
+                "POST",
+                "/api/users",
+                json!({"username": "bad\u{0000}name", "password": "valid password here"}),
+                Some(&admin_token),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
         // Create (201) and duplicate (409) and validation (422).
         let (status, resp) = send(
             &state,
             request(
                 "POST",
                 "/api/users",
-                json!({"username": "eve", "password": "eve-eve-eve-eve", "role": "operator"}),
+                json!({
+                    "username": "eve",
+                    "password": "eve-eve-eve-eve",
+                    "role": "operator",
+                    "email": "old-eve@example.com"
+                }),
                 Some(&admin_token),
             ),
         )
@@ -710,6 +946,29 @@ mod live_tests {
             audit[0].detail["role"],
             json!({"old": "operator", "new": "readonly"})
         );
+
+        // Changing the email is audited without either address.
+        let (status, resp) = send(
+            &state,
+            request(
+                "PUT",
+                &format!("/api/users/{eve_id}"),
+                json!({"email": "new-eve@example.com"}),
+                Some(&admin_token),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        assert_eq!(resp["email"], json!("new-eve@example.com"));
+        let audit =
+            crate::models::audit::list_filtered(&state.pool, None, Some("user_updated"), 10)
+                .await
+                .unwrap();
+        assert_eq!(audit.len(), 2);
+        assert_eq!(audit[0].detail["fields"], json!(["email"]));
+        let detail = audit[0].detail.to_string();
+        assert!(!detail.contains("old-eve@example.com"), "{detail}");
+        assert!(!detail.contains("new-eve@example.com"), "{detail}");
 
         // Self password change: old password required and checked.
         let (status, _) = send(

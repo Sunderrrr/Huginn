@@ -167,19 +167,31 @@ pub(super) async fn oidc_callback(
             ApiError::unauthorized("OIDC authentication failed")
         })?;
 
-    let user = oidc::upsert_oidc_user(
+    let user = match oidc::upsert_oidc_user(
         &state.pool,
         &claims.subject,
         &claims.username,
         claims.email.as_deref(),
     )
     .await
-    .map_err(|e| match e {
+    {
+        Ok(user) => user,
+        Err(oidc::ReconcileError::AccountDisabled) => {
+            record_audit(
+                &state,
+                AuditNew::new(ActorType::System, claims.username.clone(), "login_failed"),
+                client_ip(&headers, &state.config, peer_addr(peer)),
+            )
+            .await?;
+            return Err(ApiError::unauthorized("OIDC authentication failed"));
+        }
         // H-2: the SSO username matches a local account that must not be
         // auto-adopted → explicit 403, not a 500.
-        oidc::ReconcileError::UsernameTaken => ApiError::forbidden(e.to_string()),
-        oidc::ReconcileError::Db(err) => db_err(err),
-    })?;
+        Err(e @ oidc::ReconcileError::UsernameTaken) => {
+            return Err(ApiError::forbidden(e.to_string()))
+        }
+        Err(oidc::ReconcileError::Db(err)) => return Err(db_err(err)),
+    };
     record_audit(
         &state,
         {

@@ -271,9 +271,18 @@ pub async fn upsert_ldap_user(
         None
     };
     let user = match decide_reconcile(by_dn.as_ref(), by_username.as_ref()) {
-        Reconcile::Reuse => by_dn.expect("reuse implies a dn match"),
+        Reconcile::Reuse => {
+            let existing = by_dn.expect("reuse implies a dn match");
+            if !existing.is_active {
+                return Err(super::oidc::ReconcileError::AccountDisabled);
+            }
+            existing
+        }
         Reconcile::Link => {
             let existing = by_username.expect("link implies a username match");
+            if !existing.is_active {
+                return Err(super::oidc::ReconcileError::AccountDisabled);
+            }
             if !auto_link_allowed(&existing) {
                 return Err(super::oidc::ReconcileError::UsernameTaken);
             }

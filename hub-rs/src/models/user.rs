@@ -136,12 +136,48 @@ pub async fn list_users(pool: &PgPool) -> Result<Vec<User>, DbError> {
     Ok(rows)
 }
 
-/// Number of admin accounts (guards demoting/removing the last admin).
+/// Number of active admin accounts (guards demoting/removing the last admin).
 pub async fn count_admins(pool: &PgPool) -> Result<i64, DbError> {
+    let (n,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM users WHERE role = 'admin'::user_role AND is_active")
+            .fetch_one(pool)
+            .await?;
+    Ok(n)
+}
+
+/// Number of admin accounts including deactivated rows. Startup uses this so a
+/// restart never bootstraps another admin once an admin row exists at all.
+pub async fn count_all_admins(pool: &PgPool) -> Result<i64, DbError> {
     let (n,): (i64,) = sqlx::query_as("SELECT count(*) FROM users WHERE role = 'admin'::user_role")
         .fetch_one(pool)
         .await?;
     Ok(n)
+}
+
+/// Lock the active admin rows in a fixed order (by id) inside `tx`. The last
+/// admin guard runs on the same transaction as the modification.
+pub async fn lock_active_admin_ids(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<Vec<Uuid>, DbError> {
+    let rows: Vec<(Uuid,)> = sqlx::query_as(
+        "SELECT id FROM users WHERE role = 'admin'::user_role AND is_active \
+         ORDER BY id FOR UPDATE",
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.into_iter().map(|(id,)| id).collect())
+}
+
+/// Read a user inside an open transaction.
+pub async fn get_by_id_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: Uuid,
+) -> Result<Option<User>, DbError> {
+    let row = sqlx::query_as::<_, User>(&format!("SELECT {COLUMNS} FROM users WHERE id = $1"))
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(row)
 }
 
 /// Create a user. `password_hash` is provided by the security layer — hashing
@@ -171,6 +207,26 @@ pub async fn create(pool: &PgPool, new: UserNew) -> Result<User, DbError> {
 
 /// Partial profile update (role / is_active / email).
 pub async fn update(pool: &PgPool, id: Uuid, patch: UserPatch) -> Result<Option<User>, DbError> {
+    update_with_executor(pool, id, patch).await
+}
+
+/// Partial profile update inside an open transaction.
+pub async fn update_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: Uuid,
+    patch: UserPatch,
+) -> Result<Option<User>, DbError> {
+    update_with_executor(&mut **tx, id, patch).await
+}
+
+async fn update_with_executor<'e, E>(
+    executor: E,
+    id: Uuid,
+    patch: UserPatch,
+) -> Result<Option<User>, DbError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
     let row = sqlx::query_as::<_, User>(&format!(
         "UPDATE users SET \
          email = COALESCE($2, email), \
@@ -186,7 +242,7 @@ pub async fn update(pool: &PgPool, id: Uuid, patch: UserPatch) -> Result<Option<
     .bind(patch.role)
     .bind(patch.is_active)
     .bind(Utc::now())
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await?;
     Ok(row)
 }

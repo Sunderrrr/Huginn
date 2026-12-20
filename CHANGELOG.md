@@ -63,6 +63,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   sends the request twice.
 - **Tag colours must be `#rgb` or `#rrggbb`** in the dashboard too. Any other
   stored value shows the default colour.
+- **Login limits and account checks hold under concurrent requests.** Each
+  login attempt takes its place in the per-address and per-account limits
+  before the password check, and gives it back only if the login succeeds.
+  Simultaneous attempts can no longer go over the limit. A deactivated account
+  no longer gets a token through LDAP or OIDC: it gets the same 401 as a bad
+  password and a `login_failed` audit. Only active administrators count as the
+  last admin, and two simultaneous removals cannot remove both. A username
+  with a control character gets 422 instead of a server error. Changing an
+  email is audited, with the field name and without the addresses.
 - **The dashboard keeps its security headers when nginx serves it alone.**
   nginx dropped every `server` security header on the pages that also set a
   cache header (`/index.html` and `/assets/`), so the main page had no CSP
