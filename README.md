@@ -48,6 +48,9 @@ PENDING and cannot receive tasks until you approve it. If the hub serves a
 private CA, the installer validates the hub against the pinned CA fingerprint
 and keeps the CA in the worker state directory.
 
+Worker release signing, key creation, rotation and rollback are documented in
+[docs/releases.md](docs/releases.md).
+
 ## Repository layout
 
 | Path | What it does |

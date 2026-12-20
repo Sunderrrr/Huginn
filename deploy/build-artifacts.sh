@@ -7,23 +7,44 @@
 #
 #   ./build-artifacts.sh [VERSION]
 #
+# Without VERSION, uses the latest git tag (fails when there is none).
+#
 # Builds worker-rs (Rust) for linux/amd64 + linux/arm64, statically linked
 # (musl), cross-compiled with cargo-zigbuild (requires: rustup,
 # `pip install ziglang`, `cargo install cargo-zigbuild`).
 #
 set -euo pipefail
 
-VERSION="v1.4.0"
+VERSION=""
 for arg in "$@"; do
   case "$arg" in
     --*) echo "unknown flag: $arg" >&2; exit 2 ;;
     *) VERSION="$arg" ;;
   esac
 done
+if [ -z "$VERSION" ]; then
+  if ! VERSION="$(git -C "$(dirname "$0")" describe --tags --abbrev=0 2>/dev/null)"; then
+    echo "no version given and no git tag found (pass vX.Y.Z or create a tag)" >&2
+    exit 1
+  fi
+  echo "==> no version given, using latest tag ${VERSION}"
+fi
+
+if command -v sha256sum >/dev/null 2>&1; then
+  SHA256_CMD=(sha256sum)
+elif command -v shasum >/dev/null 2>&1; then
+  SHA256_CMD=(shasum -a 256)
+else
+  echo "error: sha256sum or shasum is required" >&2
+  exit 1
+fi
 
 here="$(cd "$(dirname "$0")" && pwd)"
 out="${here}/artifacts"
 rust_dir="$(cd "${here}/../worker-rs" 2>/dev/null && pwd || true)"
+mkdir -p "$out"
+# A signature from a previous build does not cover the new checksums.
+rm -f "${out}/checksums.txt.minisig"
 
 build_rust() {
   [ -n "$rust_dir" ] || { echo "worker-rs/ not found" >&2; exit 1; }
@@ -60,8 +81,16 @@ build_rust
 # included. A glob limited to the Linux assets produced a checksums.txt that
 # the Windows installer could not match against, and the install failed with
 # "no checksum entry" on a file that had been downloaded correctly.
-( cd "$out" && sha256sum huginn-worker-* > checksums.txt )
+( cd "$out" && "${SHA256_CMD[@]}" huginn-worker-* > checksums.txt )
 
 echo "==> artifacts in ${out}:"
 ls -1 "$out"
 cat "$out/checksums.txt"
+echo
+echo "==> sign checksums.txt on your workstation. The private key is never on the hub."
+echo "    Best: build on the workstation, sign there, then copy deploy/artifacts/ to the hub:"
+echo "      scripts/sign-release.sh --file deploy/artifacts/checksums.txt --version ${VERSION}"
+echo "    Built on the hub (you then sign what the hub gives you): copy, sign, send back the signature:"
+echo "      scp -r user@hub:/path/to/deploy/artifacts deploy/"
+echo "      scripts/sign-release.sh --file deploy/artifacts/checksums.txt --version ${VERSION}"
+echo "      scp deploy/artifacts/checksums.txt.minisig user@hub:/path/to/deploy/artifacts/"

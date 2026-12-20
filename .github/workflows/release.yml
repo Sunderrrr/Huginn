@@ -13,7 +13,24 @@ concurrency:
   group: release-${{ github.ref }}
 
 jobs:
+  release-key:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # No token left in .git/config — a build script must not be able
+          # to exfiltrate the job's GITHUB_TOKEN.
+          persist-credentials: false
+      - name: Require a worker release public key
+        run: |
+          if ! grep -Eq '^RW[A-Za-z0-9+/]{54}$' worker-rs/release-keys/current.pub; then
+            echo "::error file=worker-rs/release-keys/current.pub::no worker release signing key is provisioned; add the minisign public key (a 56-character base64 line starting with RW) - see docs/releases.md" >&2
+            exit 1
+          fi
+
   build-worker-rs:
+    needs: release-key
     runs-on: ubuntu-latest
     timeout-minutes: 45
     defaults:
@@ -67,15 +84,17 @@ jobs:
           cd dist
           sha256sum huginn-worker-* > checksums.txt
           cat checksums.txt
-      - name: Publish GitHub Release
+      - name: Create draft GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
+          draft: true
           files: |
             dist/huginn-worker-*
             dist/checksums.txt
           generate_release_notes: true
 
   build-mcp-rs:
+    needs: [release-key, build-worker-rs]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -111,6 +130,7 @@ jobs:
           docker push "ghcr.io/${owner}/huginn-mcp:latest"
 
   build-hub-rs:
+    needs: [release-key, build-worker-rs]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     services:
