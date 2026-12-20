@@ -37,6 +37,7 @@ pub fn compute_row_hash(prev_hash: &str, fields: &Value) -> String {
 }
 
 /// Recompute every row hash and confirm the chain is intact.
+#[cfg(test)]
 pub fn verify_chain(entries: &[AuditEntry]) -> bool {
     let mut prev = GENESIS_HASH.to_string();
     for entry in entries {

@@ -207,12 +207,7 @@ pub(crate) async fn record_audit(
     source_ip: Option<String>,
 ) -> Result<(), ApiError> {
     new.source_ip = source_ip;
-    append_chained(&state.pool, new, |entry, head| {
-        let row_hash = crate::security::compute_row_hash(head, &entry.hash_fields());
-        (head.to_owned(), row_hash)
-    })
-    .await
-    .map_err(db_err)?;
+    append_chained(&state.pool, new).await.map_err(db_err)?;
     Ok(())
 }
 

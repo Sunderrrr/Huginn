@@ -185,6 +185,19 @@ export interface AuditEntry {
   source_ip: string | null;
 }
 
+// Result of GET /api/audit/verify.
+export type AuditVerifyReason = "broken_link" | "truncated" | "head_mismatch" | "bad_version";
+
+export interface AuditVerifyResult {
+  intact: boolean;
+  rows: number;
+  legacy_rows: number;
+  head_hash: string;
+  last_id: number;
+  reason?: AuditVerifyReason;
+  at_id?: number;
+}
+
 // One backup archive object in the S3 bucket.
 export interface BackupFile {
   name: string;

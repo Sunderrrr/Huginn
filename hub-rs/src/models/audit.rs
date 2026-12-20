@@ -1,13 +1,12 @@
 //! `audit_log` — append-only, tamper-evident audit trail.
 //!
 //! Each row stores `row_hash = H(prev_hash || canonical(fields))`, forming a
-//! hash chain; rows are only ever inserted. The hash itself is computed by the
-//! security module (`src/security/`) — this module owns the row shape
-//! (`AuditNew`), the exact field map the hash must commit to (`hash_fields`,
-//! byte-for-byte the dict hashed by `app/core/audit.py`), and the serialized
-//! append (transaction-level advisory lock, like the Python writer).
+//! hash chain; rows are only ever inserted. Version 1 rows commit to the
+//! original field map; version 2 rows also commit to `ts` and `hash_version`.
+//! `audit_chain_head` stores the expected row count, last id and last hash in
+//! the same transaction as each append so truncation is detectable.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -17,7 +16,14 @@ use crate::db::DbError;
 use super::enums::ActorType;
 
 const COLUMNS: &str = "id, ts, actor_type, actor_id, event_type, vm_id, action_name, command, \
-                      result_status, exit_code, detail, source_ip, prev_hash, row_hash";
+                      result_status, exit_code, detail, source_ip, prev_hash, row_hash, \
+                      hash_version";
+
+/// Legacy rows (before migration 0013) use the original field map.
+pub const HASH_VERSION_LEGACY: i16 = 1;
+/// New rows also commit to `ts` and `hash_version`.
+pub const HASH_VERSION_CHAINED: i16 = 2;
+const VERIFY_BATCH: i64 = 1000;
 
 /// Chain root: 64 zeros (parity with `app.core.audit.GENESIS_HASH`).
 pub const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -43,6 +49,7 @@ pub struct AuditLog {
     pub source_ip: Option<String>,
     pub prev_hash: String,
     pub row_hash: String,
+    pub hash_version: i16,
 }
 
 /// A new audit entry *before* hashing: exactly the fields `record()` commits
@@ -98,12 +105,59 @@ impl AuditNew {
             "source_ip": self.source_ip,
         })
     }
+
+    /// Field map for the row's hash version. Version 1 is the original map
+    /// (byte-for-byte the Python writer's dict); version 2 adds `ts` and
+    /// `hash_version`.
+    pub fn hash_fields_versioned(&self, ts: DateTime<Utc>, hash_version: i16) -> serde_json::Value {
+        let mut fields = self.hash_fields();
+        if hash_version == HASH_VERSION_CHAINED {
+            if let Some(map) = fields.as_object_mut() {
+                map.insert("ts".into(), serde_json::Value::String(format_ts(ts)));
+                map.insert(
+                    "hash_version".into(),
+                    serde_json::Value::from(HASH_VERSION_CHAINED),
+                );
+            }
+        }
+        fields
+    }
 }
 
-/// Hash chain head (`row_hash` of the newest row, or GENESIS when empty).
+impl AuditLog {
+    /// The exact dict this persisted row commits to, selected by its version.
+    pub fn hash_fields(&self) -> serde_json::Value {
+        AuditNew {
+            actor_type: self.actor_type,
+            actor_id: self.actor_id.clone(),
+            event_type: self.event_type.clone(),
+            vm_id: self.vm_id,
+            action_name: self.action_name.clone(),
+            command: self.command.clone(),
+            result_status: self.result_status.clone(),
+            exit_code: self.exit_code,
+            detail: self.detail.clone(),
+            source_ip: self.source_ip.clone(),
+        }
+        .hash_fields_versioned(self.ts, self.hash_version)
+    }
+}
+
+/// RFC 3339 UTC with exactly six fractional digits, as stored and hashed.
+fn format_ts(ts: DateTime<Utc>) -> String {
+    ts.to_rfc3339_opts(SecondsFormat::Micros, true)
+}
+
+fn truncate_to_micros(ts: DateTime<Utc>) -> DateTime<Utc> {
+    ts.with_nanosecond((ts.nanosecond() / 1_000) * 1_000)
+        .expect("microsecond truncation is valid")
+}
+
+/// Hash chain head (`last_hash` of the newest row, or GENESIS when empty).
+#[cfg(test)]
 pub async fn chain_head(pool: &PgPool) -> Result<String, DbError> {
     let head: Option<(String,)> =
-        sqlx::query_as("SELECT row_hash FROM audit_log ORDER BY id DESC LIMIT 1")
+        sqlx::query_as("SELECT last_hash FROM audit_chain_head WHERE id = 1")
             .fetch_optional(pool)
             .await?;
     Ok(head
@@ -111,77 +165,55 @@ pub async fn chain_head(pool: &PgPool) -> Result<String, DbError> {
         .unwrap_or_else(|| GENESIS_HASH.to_string()))
 }
 
-/// Append one entry with caller-computed hashes.
-///
-/// When appending back-to-back, prefer [`append_chained`]: it holds the
-/// advisory lock while the hash is computed, so concurrent writers cannot fork
-/// the chain. L-5: crate-visible only — production writers must go through
-/// the chained appends, never assemble a raw (non-locked) audit row.
-pub(crate) async fn append(
-    pool: &PgPool,
-    new: AuditNew,
-    prev_hash: String,
-    row_hash: String,
-) -> Result<AuditLog, DbError> {
-    let row = sqlx::query_as::<_, AuditLog>(&format!(
-        "INSERT INTO audit_log (id, ts, actor_type, actor_id, event_type, vm_id, action_name, \
-         command, result_status, exit_code, detail, source_ip, prev_hash, row_hash) \
-         VALUES (DEFAULT, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
-         RETURNING {COLUMNS}"
-    ))
-    .bind(Utc::now())
-    .bind(new.actor_type)
-    .bind(&new.actor_id)
-    .bind(&new.event_type)
-    .bind(new.vm_id)
-    .bind(&new.action_name)
-    .bind(&new.command)
-    .bind(&new.result_status)
-    .bind(new.exit_code)
-    .bind(&new.detail)
-    .bind(&new.source_ip)
-    .bind(prev_hash)
-    .bind(row_hash)
-    .fetch_one(pool)
-    .await?;
-    Ok(row)
-}
-
 /// Append one entry, computing the hash chain link while holding the
 /// transaction-level advisory lock (so concurrent appends serialize exactly
-/// like `app.core.audit.record`).
-///
-/// `compute` receives the entry and the current chain head and returns
-/// `(prev_hash, row_hash)` — hashing stays in the security module.
-pub async fn append_chained<F>(
-    pool: &PgPool,
-    new: AuditNew,
-    compute: F,
-) -> Result<AuditLog, DbError>
-where
-    F: FnOnce(&AuditNew, &str) -> (String, String),
-{
+/// like `app.core.audit.record`). The entry timestamp and the chain head are
+/// committed in the same transaction as the row.
+pub async fn append_chained(pool: &PgPool, mut new: AuditNew) -> Result<AuditLog, DbError> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(AUDIT_LOCK_KEY)
         .execute(&mut *tx)
         .await?;
+    let ts = truncate_to_micros(Utc::now());
+
+    // Hash the detail exactly as PostgreSQL JSONB will return it.
+    let detail: serde_json::Value = sqlx::query_scalar("SELECT ($1::text)::jsonb")
+        .bind(new.detail.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+    new.detail = detail;
+
     let head: Option<(String,)> =
-        sqlx::query_as("SELECT row_hash FROM audit_log ORDER BY id DESC LIMIT 1")
+        sqlx::query_as("SELECT last_hash FROM audit_chain_head WHERE id = 1")
             .fetch_optional(&mut *tx)
             .await?;
-    let head = head
-        .map(|(h,)| h)
-        .unwrap_or_else(|| GENESIS_HASH.to_string());
-    let (prev_hash, row_hash) = compute(&new, &head);
+    let head = match head {
+        Some((hash,)) => hash,
+        None => {
+            let last: Option<(String,)> =
+                sqlx::query_as("SELECT row_hash FROM audit_log ORDER BY id DESC LIMIT 1")
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            tracing::error!(
+                "audit_chain_head row is missing; chaining new audit entries to the last \
+                 audit_log row without recreating the head"
+            );
+            last.map(|(hash,)| hash)
+                .unwrap_or_else(|| GENESIS_HASH.to_owned())
+        }
+    };
+    let fields = new.hash_fields_versioned(ts, HASH_VERSION_CHAINED);
+    let row_hash = crate::security::audit::compute_row_hash(&head, &fields);
 
     let row = sqlx::query_as::<_, AuditLog>(&format!(
         "INSERT INTO audit_log (id, ts, actor_type, actor_id, event_type, vm_id, action_name, \
-         command, result_status, exit_code, detail, source_ip, prev_hash, row_hash) \
-         VALUES (DEFAULT, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
+         command, result_status, exit_code, detail, source_ip, prev_hash, row_hash, \
+         hash_version) \
+         VALUES (DEFAULT, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
          RETURNING {COLUMNS}"
     ))
-    .bind(Utc::now())
+    .bind(ts)
     .bind(new.actor_type)
     .bind(&new.actor_id)
     .bind(&new.event_type)
@@ -192,12 +224,141 @@ where
     .bind(new.exit_code)
     .bind(&new.detail)
     .bind(&new.source_ip)
-    .bind(prev_hash)
-    .bind(row_hash)
+    .bind(&head)
+    .bind(&row_hash)
+    .bind(HASH_VERSION_CHAINED)
     .fetch_one(&mut *tx)
     .await?;
+
+    sqlx::query(
+        "UPDATE audit_chain_head \
+         SET row_count = row_count + 1, last_id = $1, last_hash = $2, updated_at = $3 \
+         WHERE id = 1",
+    )
+    .bind(row.id)
+    .bind(&row_hash)
+    .bind(ts)
+    .execute(&mut *tx)
+    .await?;
+
     tx.commit().await?;
     Ok(row)
+}
+
+/// Result of verifying the persisted audit chain.
+#[derive(Debug, Clone, Serialize)]
+pub struct VerifyReport {
+    pub intact: bool,
+    pub rows: i64,
+    pub legacy_rows: i64,
+    pub head_hash: String,
+    pub last_id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at_id: Option<i64>,
+}
+
+/// Verify the whole persisted chain in batches from a single REPEATABLE READ
+/// snapshot so a concurrent append can never cause a false alarm.
+pub async fn verify_chain_report(pool: &PgPool) -> Result<VerifyReport, DbError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+
+    let head: Option<(i64, i64, String, i64)> = sqlx::query_as(
+        "SELECT row_count, last_id, last_hash, legacy_last_id \
+         FROM audit_chain_head WHERE id = 1",
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((head_row_count, head_last_id, head_last_hash, legacy_last_id)) = head else {
+        tx.commit().await?;
+        return Ok(VerifyReport {
+            intact: false,
+            rows: 0,
+            legacy_rows: 0,
+            head_hash: GENESIS_HASH.to_owned(),
+            last_id: 0,
+            reason: Some("head_mismatch".to_owned()),
+            at_id: Some(0),
+        });
+    };
+
+    let mut prev_hash = GENESIS_HASH.to_owned();
+    let mut rows = 0i64;
+    let mut legacy_rows = 0i64;
+    let mut last_id = 0i64;
+    let mut last_hash = GENESIS_HASH.to_owned();
+    let mut cursor = 0i64;
+    let mut failure: Option<(&'static str, i64)> = None;
+
+    loop {
+        let batch = sqlx::query_as::<_, AuditLog>(&format!(
+            "SELECT {COLUMNS} FROM audit_log \
+             WHERE id > $1 ORDER BY id ASC LIMIT $2"
+        ))
+        .bind(cursor)
+        .bind(VERIFY_BATCH)
+        .fetch_all(&mut *tx)
+        .await?;
+        if batch.is_empty() {
+            break;
+        }
+        let batch_len = batch.len();
+        for row in &batch {
+            rows += 1;
+            if row.hash_version == HASH_VERSION_LEGACY {
+                legacy_rows += 1;
+            }
+            let version_ok = match row.hash_version {
+                HASH_VERSION_LEGACY => row.id <= legacy_last_id,
+                HASH_VERSION_CHAINED => row.id > legacy_last_id,
+                _ => false,
+            };
+            if !version_ok {
+                failure = Some(("bad_version", row.id));
+                break;
+            }
+            let expected = crate::security::audit::compute_row_hash(&prev_hash, &row.hash_fields());
+            if row.prev_hash != prev_hash || row.row_hash != expected {
+                failure = Some(("broken_link", row.id));
+                break;
+            }
+            prev_hash = row.row_hash.clone();
+            last_id = row.id;
+            last_hash = row.row_hash.clone();
+            cursor = row.id;
+        }
+        if failure.is_some() || batch_len < VERIFY_BATCH as usize {
+            break;
+        }
+    }
+
+    if failure.is_none() {
+        if rows < head_row_count {
+            failure = Some(("truncated", head_last_id));
+        } else if rows > head_row_count || last_id != head_last_id || last_hash != head_last_hash {
+            failure = Some(("head_mismatch", head_last_id));
+        }
+    }
+    tx.commit().await?;
+
+    let intact = failure.is_none();
+    let (reason, at_id) = match failure {
+        Some((reason, id)) => (Some(reason.to_owned()), Some(id)),
+        None => (None, None),
+    };
+    Ok(VerifyReport {
+        intact,
+        rows,
+        legacy_rows,
+        head_hash: head_last_hash,
+        last_id: head_last_id,
+        reason,
+        at_id,
+    })
 }
 
 /// Filtered listing, newest first (parity with `api/routes/audit.py`).
@@ -270,6 +431,7 @@ pub async fn list_filtered_scoped(
 }
 
 /// The whole chain in insertion order (for `verify_chain`).
+#[cfg(test)]
 pub async fn get_all_ordered(pool: &PgPool) -> Result<Vec<AuditLog>, DbError> {
     let rows =
         sqlx::query_as::<_, AuditLog>(&format!("SELECT {COLUMNS} FROM audit_log ORDER BY id ASC"))
@@ -329,10 +491,26 @@ mod tests {
             source_ip: None,
             prev_hash: GENESIS_HASH.into(),
             row_hash: "abc".into(),
+            hash_version: 1,
         };
         let v = serde_json::to_value(&row).unwrap();
         assert_eq!(v["id"], 42);
         assert_eq!(v["actor_type"], "agent");
         assert_eq!(v["result_status"], "succeeded");
+    }
+
+    #[test]
+    fn hash_v2_commits_to_microsecond_ts_and_version() {
+        let new = AuditNew::new(ActorType::User, "alice", "login");
+        let ts = DateTime::parse_from_rfc3339("2026-12-20T12:34:56.123456789Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let ts = truncate_to_micros(ts);
+        let fields = new.hash_fields_versioned(ts, HASH_VERSION_CHAINED);
+        assert_eq!(fields["ts"], "2026-12-20T12:34:56.123456Z");
+        assert_eq!(fields["hash_version"], 2);
+        let legacy = new.hash_fields_versioned(ts, HASH_VERSION_LEGACY);
+        assert!(legacy.get("ts").is_none());
+        assert!(legacy.get("hash_version").is_none());
     }
 }

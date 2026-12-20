@@ -419,14 +419,9 @@ impl AdminStore for PgStore {
         Box::pin(async move {
             // Hash-chain append: `row_hash = sha256(prev_hash + canonical(fields))`
             // while holding the advisory lock (models::audit).
-            crate::models::audit::append_chained(&self.pool, entry, |entry, prev| {
-                (
-                    prev.to_owned(),
-                    crate::security::compute_row_hash(prev, &entry.hash_fields()),
-                )
-            })
-            .await
-            .map(|_| ())
+            crate::models::audit::append_chained(&self.pool, entry)
+                .await
+                .map(|_| ())
         })
     }
 }

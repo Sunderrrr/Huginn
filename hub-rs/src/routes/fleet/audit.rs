@@ -23,7 +23,6 @@ use crate::db::DbError;
 use crate::error::ApiError;
 use crate::models::audit::{self, AuditLog, AuditNew};
 use crate::models::enums::ActorType;
-use crate::security::audit::{compute_row_hash, verify_chain as verify_entries, AuditEntry};
 
 use super::{
     client_ip, db_err, map_path_rejection, require_admin, require_operator, ts, FleetState,
@@ -32,50 +31,16 @@ use super::{
 
 /// Append one audit entry, extending the hash chain.
 ///
-/// The hash is computed inside `models::audit::append_chained`'s advisory-lock
+/// Hashing happens inside `models::audit::append_chained`'s advisory-lock
 /// transaction, so concurrent appends cannot fork the chain (parity with
 /// `app/core/audit.record`).
 pub async fn record(pool: &sqlx::PgPool, new: AuditNew) -> Result<AuditLog, DbError> {
-    audit::append_chained(pool, new, |entry, prev_hash| {
-        (
-            prev_hash.to_owned(),
-            compute_row_hash(prev_hash, &entry.hash_fields()),
-        )
-    })
-    .await
+    audit::append_chained(pool, new).await
 }
 
-/// Recompute every row hash over the persisted chain and report whether it is
-/// intact (`audit_core.verify_chain`).
+/// Verify the persisted chain and report whether it is intact.
 pub async fn verify_chain(pool: &sqlx::PgPool) -> Result<bool, DbError> {
-    let rows = audit::get_all_ordered(pool).await?;
-    let entries: Vec<AuditEntry> = rows
-        .iter()
-        .map(|row| AuditEntry {
-            prev_hash: row.prev_hash.clone(),
-            row_hash: row.row_hash.clone(),
-            fields: hash_fields_of(row),
-        })
-        .collect();
-    Ok(verify_entries(&entries))
-}
-
-/// The exact dict a row commits to — the same fields `AuditNew::hash_fields`
-/// hashes at write time.
-fn hash_fields_of(row: &AuditLog) -> serde_json::Value {
-    AuditNew {
-        actor_type: row.actor_type,
-        actor_id: row.actor_id.clone(),
-        event_type: row.event_type.clone(),
-        vm_id: row.vm_id,
-        action_name: row.action_name.clone(),
-        command: row.command.clone(),
-        result_status: row.result_status.clone(),
-        exit_code: row.exit_code,
-        detail: row.detail.clone(),
-        source_ip: row.source_ip.clone(),
-    }
-    .hash_fields()
+    Ok(audit::verify_chain_report(pool).await?.intact)
 }
 
 // ---------------------------------------------------------------------------
@@ -242,8 +207,10 @@ async fn verify_audit(
 ) -> Result<impl IntoResponse, RouteError> {
     let ip = client_ip(&headers, &state.config, super::peer_addr(peer));
     let _principal = require_admin(&state, &headers, ip.as_deref()).await?;
-    let intact = verify_chain(&state.pool).await.map_err(db_err)?;
-    Ok(Json(serde_json::json!({ "intact": intact })))
+    let report = audit::verify_chain_report(&state.pool)
+        .await
+        .map_err(db_err)?;
+    Ok(Json(report))
 }
 
 /// Convenience builder used by the audited fleet actions.
@@ -254,7 +221,7 @@ pub fn entry(actor_type: ActorType, actor_id: &str, event_type: &str) -> AuditNe
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::security::audit::verify_chain;
+    use crate::security::audit::{compute_row_hash, verify_chain as verify_entries, AuditEntry};
 
     fn sample_row(event_type: &str) -> AuditNew {
         let mut new = entry(
@@ -578,7 +545,7 @@ mod tests {
     #[test]
     fn written_chain_verifies() {
         let entries = chain(&[sample_row("approve"), sample_row("execute_action")]);
-        assert!(verify_chain(&entries));
+        assert!(verify_entries(&entries));
     }
 
     #[test]
@@ -587,16 +554,16 @@ mod tests {
 
         let mut rewritten = entries.clone();
         rewritten[1].fields["event_type"] = serde_json::json!("tampered");
-        assert!(!verify_chain(&rewritten), "edited detail breaks the hash");
+        assert!(!verify_entries(&rewritten), "edited detail breaks the hash");
 
         let mut relinked = entries.clone();
         relinked[1].prev_hash = "1".repeat(64);
-        assert!(!verify_chain(&relinked), "unlinked rows break the chain");
+        assert!(!verify_entries(&relinked), "unlinked rows break the chain");
 
         let mut dropped = entries.clone();
         dropped.remove(0);
         assert!(
-            !verify_chain(&dropped),
+            !verify_entries(&dropped),
             "dropping the head breaks the chain"
         );
     }
@@ -621,8 +588,9 @@ mod tests {
             source_ip: new.source_ip.clone(),
             prev_hash: crate::security::audit::GENESIS_HASH.into(),
             row_hash: String::new(),
+            hash_version: audit::HASH_VERSION_LEGACY,
         };
-        row.row_hash = compute_row_hash(&row.prev_hash, &hash_fields_of(&row));
+        row.row_hash = compute_row_hash(&row.prev_hash, &row.hash_fields());
         assert_eq!(
             row.row_hash,
             compute_row_hash(crate::security::audit::GENESIS_HASH, &new.hash_fields())
@@ -647,6 +615,7 @@ mod tests {
             source_ip: new.source_ip.clone(),
             prev_hash: crate::security::audit::GENESIS_HASH.into(),
             row_hash: "f".repeat(64),
+            hash_version: audit::HASH_VERSION_LEGACY,
         };
         let mut usernames = HashMap::new();
         usernames.insert(Uuid::parse_str(&row.actor_id).unwrap(), "admin".to_owned());
@@ -699,6 +668,7 @@ mod tests {
             source_ip: None,
             prev_hash: String::new(),
             row_hash: String::new(),
+            hash_version: audit::HASH_VERSION_LEGACY,
         };
         assert_eq!(label_for(&row, &usernames), "alice");
 
@@ -719,5 +689,533 @@ mod tests {
             "someone",
             "unknown user keeps the id"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Live chain verification (skipped unless HUGINN_TEST_DATABASE_URL is set)
+    // -----------------------------------------------------------------------
+
+    async fn audit_app(pool: &sqlx::PgPool) -> (axum::Router, String) {
+        let state = FleetState::new(
+            pool.clone(),
+            crate::config::Config {
+                mcp_service_token: "mcp-service-token".into(),
+                ..crate::config::Config::default()
+            },
+        );
+        let app = crate::routes::fleet::router(state.clone());
+        let admin = crate::models::user::create(
+            pool,
+            crate::models::user::UserNew {
+                username: "audit-admin".into(),
+                password_hash: Some("h".into()),
+                role: crate::models::UserRole::Admin,
+                is_active: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let token = state
+            .security
+            .jwt()
+            .create_access_token(
+                &admin.id.to_string(),
+                admin.role.as_str(),
+                60,
+                admin.session_epoch,
+            )
+            .unwrap();
+        (app, token)
+    }
+
+    async fn fresh_live_db(url: &str) -> sqlx::PgPool {
+        let pool = crate::db::connect(url, 8).await.expect("connect");
+        sqlx::query("DROP SCHEMA public CASCADE")
+            .execute(&pool)
+            .await
+            .expect("drop schema");
+        sqlx::query("CREATE SCHEMA public")
+            .execute(&pool)
+            .await
+            .expect("create schema");
+        crate::db::run_migrations(&pool).await.expect("migrations");
+        pool
+    }
+
+    async fn verify_json(app: &axum::Router, token: &str) -> serde_json::Value {
+        use axum::body::Body;
+        use axum::http::StatusCode;
+
+        let request = axum::http::Request::builder()
+            .uri("/api/audit/verify")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = tower::ServiceExt::oneshot(app.clone(), request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        super::super::testing::body_json(response).await
+    }
+
+    async fn record_event(
+        pool: &sqlx::PgPool,
+        event_type: &str,
+        detail: serde_json::Value,
+    ) -> AuditLog {
+        let mut new = entry(
+            ActorType::User,
+            "00000000-0000-0000-0000-0000000000aa",
+            event_type,
+        );
+        new.detail = detail;
+        record(pool, new).await.unwrap()
+    }
+
+    async fn apply_migrations_through_12(pool: &sqlx::PgPool) {
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS _sqlx_migrations ( \
+                 version BIGINT PRIMARY KEY, \
+                 description TEXT NOT NULL, \
+                 installed_on TIMESTAMPTZ NOT NULL DEFAULT now(), \
+                 success BOOLEAN NOT NULL, \
+                 checksum BYTEA NOT NULL, \
+                 execution_time BIGINT NOT NULL)",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        for migration in crate::db::MIGRATIONS
+            .migrations
+            .iter()
+            .filter(|m| m.version <= 12)
+        {
+            sqlx::raw_sql(&migration.sql).execute(pool).await.unwrap();
+            sqlx::query(
+                "INSERT INTO _sqlx_migrations \
+                     (version, description, installed_on, success, checksum, execution_time) \
+                 VALUES ($1, $2, now(), true, $3, 0) \
+                 ON CONFLICT (version) DO NOTHING",
+            )
+            .bind(migration.version)
+            .bind(&*migration.description)
+            .bind(&*migration.checksum)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    }
+
+    async fn insert_legacy_row(
+        pool: &sqlx::PgPool,
+        new: &AuditNew,
+        prev_hash: &str,
+    ) -> (i64, String) {
+        let row_hash = compute_row_hash(prev_hash, &new.hash_fields());
+        let (id,): (i64,) = sqlx::query_as(
+            "INSERT INTO audit_log \
+                 (ts, actor_type, actor_id, event_type, vm_id, action_name, command, \
+                  result_status, exit_code, detail, source_ip, prev_hash, row_hash) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
+             RETURNING id",
+        )
+        .bind(Utc::now())
+        .bind(new.actor_type)
+        .bind(&new.actor_id)
+        .bind(&new.event_type)
+        .bind(new.vm_id)
+        .bind(&new.action_name)
+        .bind(&new.command)
+        .bind(&new.result_status)
+        .bind(new.exit_code)
+        .bind(&new.detail)
+        .bind(&new.source_ip)
+        .bind(prev_hash)
+        .bind(&row_hash)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        (id, row_hash)
+    }
+
+    #[tokio::test]
+    async fn live_verify_detects_changed_ts() {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let _guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = fresh_live_db(&url).await;
+        let (app, token) = audit_app(&pool).await;
+        let first = record_event(&pool, "first", serde_json::json!({})).await;
+        let second = record_event(&pool, "second", serde_json::json!({})).await;
+
+        let ok = verify_json(&app, &token).await;
+        assert_eq!(ok["intact"], serde_json::json!(true), "{ok}");
+
+        sqlx::query("UPDATE audit_log SET ts = ts + interval '1 second' WHERE id = $1")
+            .bind(first.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let bad = verify_json(&app, &token).await;
+        assert_eq!(
+            bad["intact"],
+            serde_json::json!(false),
+            "a changed ts must break the chain: {bad}"
+        );
+        assert_eq!(bad["reason"], serde_json::json!("broken_link"), "{bad}");
+        assert_eq!(bad["at_id"], serde_json::json!(first.id), "{bad}");
+
+        assert_eq!(ok["rows"], serde_json::json!(2), "{ok}");
+        assert_eq!(ok["legacy_rows"], serde_json::json!(0), "{ok}");
+        assert_eq!(ok["head_hash"], serde_json::json!(second.row_hash), "{ok}");
+        assert_eq!(ok["last_id"], serde_json::json!(second.id), "{ok}");
+    }
+
+    #[tokio::test]
+    async fn live_verify_detects_deleted_last_row() {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let _guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = fresh_live_db(&url).await;
+        let (app, token) = audit_app(&pool).await;
+        record_event(&pool, "one", serde_json::json!({})).await;
+        let second = record_event(&pool, "two", serde_json::json!({})).await;
+        let third = record_event(&pool, "three", serde_json::json!({})).await;
+        assert_eq!(verify_json(&app, &token).await["intact"], true);
+
+        sqlx::query("DELETE FROM audit_log WHERE id = $1")
+            .bind(third.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let bad = verify_json(&app, &token).await;
+        assert_eq!(
+            bad["intact"],
+            serde_json::json!(false),
+            "deleting the last row must be detected: {bad}"
+        );
+        assert_eq!(bad["reason"], serde_json::json!("truncated"), "{bad}");
+        assert_eq!(bad["at_id"], serde_json::json!(third.id), "{bad}");
+        assert_eq!(bad["rows"], serde_json::json!(2), "{bad}");
+        assert_eq!(bad["last_id"], serde_json::json!(third.id), "{bad}");
+        assert_eq!(bad["head_hash"], serde_json::json!(third.row_hash), "{bad}");
+        let _ = second;
+    }
+
+    #[tokio::test]
+    async fn live_verify_detects_all_rows_deleted() {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let _guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = fresh_live_db(&url).await;
+        let (app, token) = audit_app(&pool).await;
+
+        let empty = verify_json(&app, &token).await;
+        assert_eq!(empty["intact"], serde_json::json!(true), "{empty}");
+
+        record_event(&pool, "one", serde_json::json!({})).await;
+        let second = record_event(&pool, "two", serde_json::json!({})).await;
+        sqlx::query("DELETE FROM audit_log")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let bad = verify_json(&app, &token).await;
+        assert_eq!(
+            bad["intact"],
+            serde_json::json!(false),
+            "an emptied chain must not verify while the head says it had rows: {bad}"
+        );
+        assert_eq!(bad["reason"], serde_json::json!("truncated"), "{bad}");
+        assert_eq!(bad["at_id"], serde_json::json!(second.id), "{bad}");
+        assert_eq!(bad["rows"], serde_json::json!(0), "{bad}");
+
+        assert_eq!(empty["rows"], serde_json::json!(0), "{empty}");
+        assert_eq!(empty["legacy_rows"], serde_json::json!(0), "{empty}");
+        assert_eq!(
+            empty["head_hash"],
+            serde_json::json!(crate::security::audit::GENESIS_HASH),
+            "{empty}"
+        );
+        assert_eq!(empty["last_id"], serde_json::json!(0), "{empty}");
+    }
+
+    #[tokio::test]
+    async fn live_verify_detects_deleted_middle_row() {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let _guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = fresh_live_db(&url).await;
+        let (app, token) = audit_app(&pool).await;
+        record_event(&pool, "one", serde_json::json!({})).await;
+        let middle = record_event(&pool, "two", serde_json::json!({})).await;
+        let last = record_event(&pool, "three", serde_json::json!({})).await;
+        assert_eq!(verify_json(&app, &token).await["intact"], true);
+
+        sqlx::query("DELETE FROM audit_log WHERE id = $1")
+            .bind(middle.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let bad = verify_json(&app, &token).await;
+        assert_eq!(bad["intact"], serde_json::json!(false), "{bad}");
+        assert_eq!(bad["reason"], serde_json::json!("broken_link"), "{bad}");
+        assert_eq!(bad["at_id"], serde_json::json!(last.id), "{bad}");
+    }
+
+    #[tokio::test]
+    async fn live_verify_detects_downgraded_hash_version() {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let _guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = fresh_live_db(&url).await;
+        let (app, token) = audit_app(&pool).await;
+        record_event(&pool, "one", serde_json::json!({})).await;
+        let second = record_event(&pool, "two", serde_json::json!({})).await;
+        assert_eq!(verify_json(&app, &token).await["intact"], true);
+
+        sqlx::query("UPDATE audit_log SET hash_version = 1 WHERE id = $1")
+            .bind(second.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let bad = verify_json(&app, &token).await;
+        assert_eq!(bad["intact"], serde_json::json!(false), "{bad}");
+        assert_eq!(bad["reason"], serde_json::json!("bad_version"), "{bad}");
+        assert_eq!(bad["at_id"], serde_json::json!(second.id), "{bad}");
+    }
+
+    #[tokio::test]
+    async fn live_legacy_rows_then_new_rows_verify_after_migration() {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let _guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = crate::db::connect(&url, 8).await.expect("connect");
+        sqlx::query("DROP SCHEMA public CASCADE")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("CREATE SCHEMA public")
+            .execute(&pool)
+            .await
+            .unwrap();
+        apply_migrations_through_12(&pool).await;
+
+        let legacy_one = entry(ActorType::System, "legacy", "vm.approve");
+        let (_, legacy_hash_1) =
+            insert_legacy_row(&pool, &legacy_one, crate::security::audit::GENESIS_HASH).await;
+        let legacy_two = entry(ActorType::System, "legacy", "vm.revoke");
+        let (legacy_last_id, legacy_hash_2) =
+            insert_legacy_row(&pool, &legacy_two, &legacy_hash_1).await;
+        assert_eq!(legacy_last_id, 2);
+
+        crate::db::run_migrations(&pool)
+            .await
+            .expect("migrate to 0013");
+        let (row_count, last_id, last_hash, legacy_last_id): (i64, i64, String, i64) =
+            sqlx::query_as(
+                "SELECT row_count, last_id, last_hash, legacy_last_id \
+                 FROM audit_chain_head WHERE id = 1",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(row_count, 2);
+        assert_eq!(last_id, legacy_last_id);
+        assert_eq!(last_hash, legacy_hash_2);
+        assert_eq!(legacy_last_id, 2);
+
+        let (app, token) = audit_app(&pool).await;
+        let new_row = record_event(&pool, "after_migration", serde_json::json!({})).await;
+        let ok = verify_json(&app, &token).await;
+        assert_eq!(ok["intact"], serde_json::json!(true), "{ok}");
+        assert_eq!(ok["rows"], serde_json::json!(3), "{ok}");
+        assert_eq!(ok["legacy_rows"], serde_json::json!(2), "{ok}");
+        assert_eq!(ok["last_id"], serde_json::json!(new_row.id), "{ok}");
+        assert_eq!(ok["head_hash"], serde_json::json!(new_row.row_hash), "{ok}");
+    }
+
+    #[tokio::test]
+    async fn live_verify_accepts_jsonb_normalized_details() {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let _guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = fresh_live_db(&url).await;
+        let (app, token) = audit_app(&pool).await;
+        let detail = serde_json::json!({
+            "big": 1e16_f64,
+            "negative": -123456789,
+            "unicode": "café 中文 😀",
+            "nested": {"float": 1e16_f64, "arr": [-1, "é"]}
+        });
+        let row = record_event(&pool, "tricky", detail).await;
+        let ok = verify_json(&app, &token).await;
+        assert_eq!(ok["intact"], serde_json::json!(true), "{ok}");
+        assert_eq!(ok["rows"], serde_json::json!(1), "{ok}");
+        assert_eq!(ok["head_hash"], serde_json::json!(row.row_hash), "{ok}");
+    }
+
+    #[tokio::test]
+    async fn live_twenty_concurrent_appends_verify() {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let _guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = fresh_live_db(&url).await;
+        let (app, token) = audit_app(&pool).await;
+
+        let mut tasks = Vec::new();
+        for i in 0..20 {
+            let pool = pool.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut new = AuditNew::new(ActorType::System, "sweeper", "concurrent");
+                new.detail = serde_json::json!({"n": i});
+                record(&pool, new).await.unwrap()
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        let ok = verify_json(&app, &token).await;
+        assert_eq!(ok["intact"], serde_json::json!(true), "{ok}");
+        assert_eq!(ok["rows"], serde_json::json!(20), "{ok}");
+        assert_eq!(ok["legacy_rows"], serde_json::json!(0), "{ok}");
+        assert_eq!(ok["last_id"], serde_json::json!(20), "{ok}");
+    }
+
+    #[tokio::test]
+    async fn live_verify_during_appends_never_raises_a_false_alarm() {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let _guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = fresh_live_db(&url).await;
+        let (app, token) = audit_app(&pool).await;
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let pool = pool.clone();
+            let done = done.clone();
+            tokio::spawn(async move {
+                for i in 0..20 {
+                    let mut new = AuditNew::new(ActorType::System, "sweeper", "during_verify");
+                    new.detail = serde_json::json!({"n": i});
+                    record(&pool, new).await.unwrap();
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                }
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+
+        let mut checks = 0;
+        while !done.load(std::sync::atomic::Ordering::SeqCst) {
+            let body = verify_json(&app, &token).await;
+            assert_eq!(
+                body["intact"],
+                serde_json::json!(true),
+                "verification raced an append: {body}"
+            );
+            checks += 1;
+        }
+        writer.await.unwrap();
+        assert!(
+            checks > 0,
+            "verification must run while appends are in flight"
+        );
+        let final_report = verify_json(&app, &token).await;
+        assert_eq!(final_report["intact"], true, "{final_report}");
+        assert_eq!(
+            final_report["rows"],
+            serde_json::json!(20),
+            "{final_report}"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_deleting_a_vm_keeps_the_audit_chain_intact() {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let _guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = fresh_live_db(&url).await;
+        let (app, token) = audit_app(&pool).await;
+        let vm = crate::models::vm::create(
+            &pool,
+            crate::models::vm::VmNew::new("vm-to-delete", crate::models::WorkerArch::Amd64),
+        )
+        .await
+        .unwrap();
+        let mut new = entry(ActorType::User, "audit-admin", "vm_deleted");
+        new.vm_id = Some(vm.id);
+        new.action_name = Some("delete_vm".into());
+        let row = record(&pool, new).await.unwrap();
+
+        sqlx::query("UPDATE vms SET state = 'revoked' WHERE id = $1")
+            .bind(vm.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        crate::models::vm::delete(&pool, vm.id).await.unwrap();
+
+        let rows: (i64,) = sqlx::query_as("SELECT count(*) FROM audit_log WHERE vm_id = $1")
+            .bind(vm.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows.0, 1, "audit history is kept when the VM is deleted");
+        let ok = verify_json(&app, &token).await;
+        assert_eq!(ok["intact"], serde_json::json!(true), "{ok}");
+        assert_eq!(ok["rows"], serde_json::json!(1), "{ok}");
+        assert_eq!(ok["last_id"], serde_json::json!(row.id), "{ok}");
+    }
+
+    #[tokio::test]
+    async fn live_missing_head_falls_back_to_last_row_and_is_not_recreated() {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let _guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = fresh_live_db(&url).await;
+        let (app, token) = audit_app(&pool).await;
+        let first = record_event(&pool, "before_head_loss", serde_json::json!({})).await;
+        sqlx::query("DELETE FROM audit_chain_head WHERE id = 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let second = record_event(&pool, "after_head_loss_one", serde_json::json!({})).await;
+        let third = record_event(&pool, "after_head_loss_two", serde_json::json!({})).await;
+        assert_eq!(second.prev_hash, first.row_hash, "links to the last row");
+        assert_eq!(
+            third.prev_hash, second.row_hash,
+            "consecutive appends stay chained"
+        );
+
+        let (heads,): (i64,) = sqlx::query_as("SELECT count(*) FROM audit_chain_head")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(heads, 0, "appends must not recreate the head row");
+
+        let bad = verify_json(&app, &token).await;
+        assert_eq!(bad["intact"], serde_json::json!(false), "{bad}");
+        assert_eq!(bad["reason"], serde_json::json!("head_mismatch"), "{bad}");
     }
 }

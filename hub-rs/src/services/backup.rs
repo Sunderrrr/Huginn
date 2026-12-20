@@ -995,11 +995,24 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
 
-        // Same schema, same rows, same sequence values.
+        // Same schema, same rows, same sequence values, and the restored
+        // audit chain still verifies against its restored head.
         let restore = crate::db::connect(&restore_url, 2)
             .await
             .expect("connect restore");
         assert_same_contents(&pool, &restore).await;
+        assert!(
+            crate::routes::fleet::audit::verify_chain(&pool)
+                .await
+                .expect("verify source chain"),
+            "the source audit chain verifies"
+        );
+        assert!(
+            crate::routes::fleet::audit::verify_chain(&restore)
+                .await
+                .expect("verify restored chain"),
+            "the restored audit chain verifies"
+        );
 
         drop(restore);
         let _ = std::fs::remove_file(&dump_path);
@@ -1431,14 +1444,9 @@ mod tests {
             "backup_created".to_owned(),
         );
         audit.detail = serde_json::json!({"note": "héllo\nworld\t!", "n": null});
-        crate::models::audit::append_chained(pool, audit, |entry, prev| {
-            (
-                prev.to_owned(),
-                crate::security::compute_row_hash(prev, &entry.hash_fields()),
-            )
-        })
-        .await
-        .expect("audit");
+        crate::models::audit::append_chained(pool, audit)
+            .await
+            .expect("audit");
     }
 
     async fn create_restore_database(source_url: &str) -> String {

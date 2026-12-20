@@ -689,20 +689,16 @@ mod live_tests {
         assert_eq!(head0, audit::GENESIS_HASH);
         let mut entry = audit::AuditNew::new(ActorType::User, "admin", "vm.approve");
         entry.vm_id = Some(v.id);
-        let row =
-            audit::append_chained(&pool, entry, |_e, prev| (prev.to_string(), "d".repeat(64)))
-                .await
-                .unwrap();
+        let row = audit::append_chained(&pool, entry).await.unwrap();
         assert_eq!(row.prev_hash, audit::GENESIS_HASH);
-        assert_eq!(audit::chain_head(&pool).await.unwrap(), "d".repeat(64));
-        audit::append(
+        assert_eq!(audit::chain_head(&pool).await.unwrap(), row.row_hash);
+        let row2 = audit::append_chained(
             &pool,
             audit::AuditNew::new(ActorType::System, "sweeper", "task.sweep"),
-            "h0".into(),
-            "h1".into(),
         )
         .await
         .unwrap();
+        assert_eq!(row2.prev_hash, row.row_hash);
         assert_eq!(audit::get_all_ordered(&pool).await.unwrap().len(), 2);
         assert_eq!(
             audit::list_filtered(&pool, Some(v.id), None, 10)

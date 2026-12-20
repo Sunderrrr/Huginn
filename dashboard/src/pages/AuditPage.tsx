@@ -2,6 +2,7 @@ import { motion } from "framer-motion";
 import { useState } from "react";
 import { api } from "../api/client";
 import { useAudit } from "../api/hooks";
+import type { AuditVerifyResult } from "../api/types";
 import { useAuth } from "../auth/AuthContext";
 import { useToast } from "../components/Toast";
 import { fmtTime } from "../lib/format";
@@ -38,8 +39,14 @@ export function AuditPage() {
 
   async function verify() {
     try {
-      const res = await api.get<{ intact: boolean }>("/api/audit/verify");
-      toast(res.intact ? "ok" : "err", res.intact ? "audit chain intact ✓" : "CHAIN TAMPER DETECTED");
+      const res = await api.get<AuditVerifyResult>("/api/audit/verify");
+      if (res.intact) {
+        toast("ok", "audit chain intact ✓");
+      } else {
+        const reason = res.reason ?? "unknown";
+        const at = res.at_id != null ? ` at id ${res.at_id}` : "";
+        toast("err", `CHAIN TAMPER DETECTED · ${reason}${at}`);
+      }
     } catch {
       toast("err", "verification failed");
     }

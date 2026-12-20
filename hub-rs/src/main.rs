@@ -371,13 +371,7 @@ async fn run_due_schedules(
                 detail: json!({"schedule_id": sched.id.to_string(), "task_id": task.id.to_string()}),
                 source_ip: None,
             };
-            let hash = |new: &AuditNew, head: &str| {
-                (
-                    head.to_string(),
-                    security::audit::compute_row_hash(head, &new.hash_fields()),
-                )
-            };
-            if let Err(e) = models::audit::append_chained(pool, audit, hash).await {
+            if let Err(e) = models::audit::append_chained(pool, audit).await {
                 tracing::warn!("schedule audit append failed: {e}");
             }
             // The task is committed → this VM's parked long-poll may claim it.
