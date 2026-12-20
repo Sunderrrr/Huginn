@@ -174,7 +174,7 @@ infrastructure: lock down the hub, use TLS, and keep the audit log.
   task runs the engine in a transient systemd unit under a dynamic unprivileged
   user, with `NoNewPrivileges`, no capabilities, `ProtectSystem=strict`,
   `ProtectHome`, `PrivateTmp`, `PrivateDevices`, a `@system-service` syscall
-  filter, memory, task and time limits, and no access to `/etc/huginn` or the
+  filter, limits on memory, tasks and run time, and no access to `/etc/huginn` or the
   worker state. Systemd, cgroup v2 and the BPF network filter are required; a
   worker without them fails the task and never runs the engine as root. The
   kernel blocks private, link-local, CGNAT (`100.64.0.0/10`), cloud metadata and

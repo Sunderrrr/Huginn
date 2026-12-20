@@ -42,13 +42,13 @@ in), then run on the machine as root or inside `sudo bash`:
 ```
 
 The command checks the installer's SHA-256 before running it and never executes
-it on a mismatch; omit `CA_SHA256` when the hub uses a public certificate. The
+it on a mismatch. Omit `CA_SHA256` when the hub uses a public certificate. The
 installer downloads the worker binary from the hub itself, verifies its
 SHA-256, installs a systemd unit and registers the machine. The VM appears as
 PENDING and cannot receive tasks until you approve it. If the hub serves a
 private CA, the installer validates the hub against the pinned CA fingerprint
 and keeps the CA in the worker state directory. It never changes the system
-trust store; the trust comes from the admin's browser session and the
+trust store. The trust comes from the admin's browser session and the
 fingerprints shown in the dashboard.
 
 Worker release signing, key creation, rotation and rollback are documented in
@@ -94,7 +94,7 @@ vectors run without a shell.
 Linux workers can drive a headless browser. Two things must be true on a node:
 
 1. the **capability** is enabled for it by an admin
-   (`PUT /api/vms/{id}/browser-enabled`, or the dashboard toggle);
+   (`PUT /api/vms/{id}/browser-enabled`, or the dashboard toggle).
 2. the **Obscura engine** is installed on the worker from the dashboard or the
    admin-only `POST /api/vms/{id}/browser-install` route. This is a ~70 MB
    download, pinned by version *and* per-arch SHA-256 after an admin approves
@@ -172,8 +172,8 @@ deletions are refused. See [CONTRIBUTING.md](CONTRIBUTING.md).
   (Ubuntu 22.04+, Debian 12+, RHEL 9+, Fedora 36+) — not Alpine/musl.
 - Error `422` bodies are a single `{"detail": "..."}` string, not the field
   array FastAPI produced.
-- The parity suite covers the endpoints the reference implementation exposed;
-  behavior added afterwards is covered by unit tests only.
+- The parity suite covers the endpoints the reference implementation exposed.
+  Behavior added afterwards is covered by unit tests only.
 
 ## Links
 

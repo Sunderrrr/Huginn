@@ -111,7 +111,7 @@ token cannot hit the hub directly.
 
 > **stdio** sends the per-user token from `HUGINN_MCP_USER_TOKEN` with every
 > call, exactly like HTTP. There is no anonymous mode. Startup is refused when
-> the variable is missing or empty; the token is never logged or rendered by
+> the variable is missing or empty. The token is never logged or rendered by
 > `Debug`. In **streamable-http** the variable is ignored and each client
 > presents its own Bearer token.
 
