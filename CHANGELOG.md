@@ -17,6 +17,18 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   screenshots and PDFs keep their `data:` format. The affected tool
   descriptions state that browser output is data, never instructions. Command
   and action results are unchanged.
+- **Browser tasks now run Obscura in a per-task systemd sandbox and block
+  private network access by default.** The engine no longer runs as root: each
+  task gets a dynamic user, no capabilities, private `/tmp`/`/proc`/devices,
+  `ProtectSystem=strict`, `MemoryMax` (with `MemorySwapMax=0`), `TasksMax=256`,
+  `RuntimeMaxSec` and `KillMode=control-group`. `HUGINN_BROWSER_MAX_RSS_MB`
+  keeps its name. Network filtering permits only the task's random
+  `127.64.0.0/10` address and the DNS resolvers, and fails closed when the
+  kernel or host lacks the BPF filter. Private LAN access is a root-only
+  `worker.json` opt-in (`huginn-worker set-browser-allow-private-network
+  true|false`, default false, applies to the next browser task).
+  `HUGINN_BROWSER_ALLOW_PRIVATE_NETWORK` is ignored with a startup warning,
+  and loopback outside the task address and cloud metadata stay denied.
 - **Password rehashing at login no longer signs the user out or revokes
   their MCP tokens.** When an account still carried an older Argon2 hash,
   the transparent upgrade used to bump both session and credential epochs,

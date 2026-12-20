@@ -9,14 +9,17 @@
 //! ```text
 //! run_browser_task
 //!   ├─ ensure Obscura is installed (<root>/<version>/obscura)
-//!   ├─ spawn `obscura serve --port <ephemeral> --workers 2
-//!   │        --worker-max-rss <MB>`   (pure argv, own process group,
-//!   │        kill_on_drop, 127.0.0.1 only, random bearer token)
-//!   ├─ CDP WebSocket → ws://127.0.0.1:<port>/devtools/browser
+//!   ├─ spawn one transient systemd unit `huginn-obscura-<task-id>`:
+//!   │    `obscura serve --host <random 127.64.0.0/10 address> --port
+//!   │     <ephemeral> --workers 1 --max-connections 4` (DynamicUser, no
+//!   │     capabilities, strict filesystem/network sandbox, MemoryMax,
+//!   │     token in a 0600 EnvironmentFile removed after launch)
+//!   ├─ CDP WebSocket → ws://<task-address>:<port>/devtools/browser
+//!   │     (worker also binds its source to the task address)
 //!   ├─ Target.createTarget → attachToTarget → Page.enable
 //!   ├─ steps: navigate/click/type/eval/screenshot/get_text/get_html/wait_for
 //!   ├─ Target.closeTarget
-//!   └─ kill the whole process group (SIGTERM → 5s → SIGKILL)
+//!   └─ systemctl stop of the unit (seen on success, error, timeout and Drop)
 //!
 //! run_browser_install_task (admin-triggered, hub-pinned coordinates)
 //!   ├─ payload: {"version": "v0.2.4", "sha256": {"amd64": "…", "arm64": "…"}}
@@ -34,13 +37,19 @@
 //! - Obscura is spawned with pure argv — never a shell. The port and the
 //!   memory cap are the only interpolation points and are worker-generated.
 //! - The CDP bearer token is random (32 bytes from `/dev/urandom`, 64 hex
-//!   chars) and NEVER appears in a log line, error message, or Debug output
-//!   (`ObscuraProcess` implements Debug by hand, redacting it).
-//! - The listening port is ephemeral and bound to 127.0.0.1 only; no port
-//!   is ever exposed on another interface.
-//! - The process (and its whole group) is killed on completion, on step
-//!   failure, on global timeout, and on drop — a panic mid-task still reaps
-//!   it (`kill_on_drop` plus a synchronous group kill in `Drop`).
+//!   chars) and NEVER appears in argv, `--setenv`, a log line, error message,
+//!   or Debug output (`ObscuraProcess` implements Debug by hand, redacting it).
+//! - The engine runs in a transient systemd unit as a dynamic user with no
+//!   capabilities, private `/tmp`/devices/proc and `ProtectSystem=strict`; the
+//!   worker state is inaccessible and only the installed version directory is
+//!   bind-mounted read-only. Without systemd/systemd-run/cgroup v2 the task
+//!   fails — there is no direct-spawn fallback.
+//! - Network access is filtered by systemd (`IPAddressAllow`/`IPAddressDeny`):
+//!   the task's own random loopback address and DNS resolvers are allowed,
+//!   private/loopback/metadata ranges are denied by default.
+//! - The unit is stopped on completion, on step failure, on global timeout,
+//!   and on drop — a panic mid-task still tears it down from a detached
+//!   thread (`systemctl stop`). No orphan browser process survives a task.
 //! - Step payloads are re-validated here even though the hub already checked
 //!   them: URL scheme/length, script size, selector size, typed-text size,
 //!   step count and global timeout. A hostile hub must not be able to
@@ -56,7 +65,7 @@ mod steps;
 
 pub use cdp::CdpClient;
 pub use install::{run_browser_install_task, uninstall_cleanup};
-pub use process::{spawn_obscura, ObscuraProcess, ObscuraSpawn};
+pub use process::{cleanup_stale_units, spawn_obscura, ObscuraProcess, ObscuraSpawn};
 pub use steps::parse_steps;
 
 use steps::{BrowserStep, ScreenshotFormat};
@@ -223,15 +232,25 @@ pub(crate) fn truncate_chars(text: &str, max: usize) -> String {
 
 /// Run one `browser` task end to end. `state_dir` widens the Obscura install
 /// search (a state-local `<state_dir>/obscura/<version>/obscura` is accepted
-/// for non-root workers). The Obscura process is killed on every path —
-/// success, step failure, validation failure, and timeout; `kill_on_drop`
-/// plus the `Drop` group-kill cover panics and cancellations.
+/// for non-root workers) and supplies the root-only
+/// `browser_allow_private_network` setting. The transient unit is stopped on
+/// every path — success, step failure, validation failure, timeout, panic or
+/// cancellation (Drop is the backstop).
 pub async fn run_browser_task(task: &Task, state_dir: &str) -> TaskResult {
     let (steps, timeout) = match parse_steps(&task.payload) {
         Ok(parsed) => parsed,
         Err(e) => return failed(&e),
     };
-    let obscura = match spawn_obscura(ObscuraSpawn::default(), state_dir).await {
+    let allow_private_network = crate::config::load(&crate::config::state_path(state_dir))
+        .map(|state| state.browser_allow_private_network)
+        .unwrap_or(false);
+    let spawn = ObscuraSpawn {
+        allow_private_network,
+        timeout,
+        task_id: task.id.clone(),
+        ..ObscuraSpawn::default()
+    };
+    let obscura = match spawn_obscura(spawn, state_dir).await {
         Ok(obscura) => obscura,
         Err(e) => return failed(&e),
     };
@@ -251,8 +270,8 @@ pub async fn run_browser_task(task: &Task, state_dir: &str) -> TaskResult {
         ),
     };
 
-    // The process dies here on every path — result, error, timeout, panic
-    // (Drop backstop) — never outliving the task.
+    // The unit is stopped here on every path — result, error, timeout,
+    // panic/cancellation (Drop backstop) — never outliving the task.
     obscura.kill().await;
 
     TaskResult {
@@ -283,7 +302,7 @@ async fn execute_steps(
     steps: &[BrowserStep],
     stdout: &mut String,
 ) -> Result<(), String> {
-    let mut client = CdpClient::connect(&obscura.ws_url(), obscura.token())
+    let mut client = CdpClient::connect(&obscura.ws_url(), obscura.token(), obscura.address())
         .await
         .map_err(|e| format!("cdp connect: {e}"))?;
     let result = drive_steps(&mut client, steps, stdout).await;

@@ -14,9 +14,11 @@
 use super::install::run_browser_install_task;
 use super::{uninstall_cleanup, ObscuraSpawn, ENV_MUTEX};
 
+use crate::config;
 use crate::hubclient::Task;
 use base64::Engine as _;
 use serde_json::json;
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -36,8 +38,8 @@ fn e2e_enabled() -> bool {
         .is_some_and(|v| v == "1")
 }
 
-/// Any live process whose argv[0] is `needle` (an absolute path).
-fn obscura_pids(needle: &str) -> Vec<u32> {
+/// Any live process executing the engine from the unit's neutral bind path.
+fn obscura_pids() -> Vec<u32> {
     let mut found = Vec::new();
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return found;
@@ -50,12 +52,84 @@ fn obscura_pids(needle: &str) -> Vec<u32> {
         };
         if let Ok(cmdline) = std::fs::read_to_string(entry.path().join("cmdline")) {
             let argv0 = cmdline.split('\0').next().unwrap_or_default();
-            if argv0 == needle {
+            if argv0.starts_with("/run/huginn-obscura-engine/") {
                 found.push(pid);
             }
         }
     }
     found
+}
+
+fn obscura_units() -> Vec<String> {
+    let out = std::process::Command::new("systemctl")
+        .args([
+            "list-units",
+            "--type=service",
+            "--all",
+            "--no-legend",
+            "--plain",
+            "huginn-obscura-*.service",
+        ])
+        .output()
+        .expect("systemctl list-units");
+    assert!(
+        out.status.success(),
+        "systemctl list-units failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|unit| unit.starts_with("huginn-obscura-") && unit.ends_with(".service"))
+        .map(str::to_owned)
+        .collect()
+}
+
+async fn assert_no_obscura_units(context: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let units = obscura_units();
+        if units.is_empty() {
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("{context}: leftover browser units: {units:?}");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+async fn wait_no_obscura_pids(context: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let pids = obscura_pids();
+        if pids.is_empty() {
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("{context}: leftover engine processes: {pids:?}");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// A private (RFC1918) address of this machine, via the default route.
+fn private_machine_ipv4() -> Result<Ipv4Addr, String> {
+    for target in ["192.0.2.1:9", "8.8.8.8:443", "10.255.255.1:9"] {
+        let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") else {
+            continue;
+        };
+        if socket.connect(target).is_err() {
+            continue;
+        }
+        if let Ok(std::net::SocketAddr::V4(addr)) = socket.local_addr() {
+            let ip = *addr.ip();
+            if ip.is_private() && !ip.is_loopback() && !ip.is_link_local() {
+                return Ok(ip);
+            }
+        }
+    }
+    Err("no private RFC1918 address found on this machine".into())
 }
 
 /// A `browser_install` task payload exactly as the hub queues it: the pinned
@@ -79,8 +153,8 @@ fn install_task(version: &str) -> Task {
 }
 
 /// A tiny one-shot HTTP server serving `html` (the test fixture page).
-async fn spawn_fixture_server(html: Arc<String>) -> Result<u16, String> {
-    let listener = TcpListener::bind(("127.0.0.1", 0))
+async fn spawn_fixture_server(address: Ipv4Addr, html: Arc<String>) -> Result<u16, String> {
+    let listener = TcpListener::bind((address, 0))
         .await
         .map_err(|e| e.to_string())?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
@@ -169,9 +243,6 @@ async fn e2e_install_drives_every_step_and_cleans_up() {
     let state_dir = state_dir.to_str().unwrap().to_owned();
     let _env_guard = ENV_MUTEX.lock().await;
     std::env::set_var("HUGINN_OBSCURA_DIR", &root);
-    // The fixture page is served on 127.0.0.1 — the documented escape hatch
-    // for Obscura's SSRF guard (production never sets it).
-    std::env::set_var("HUGINN_BROWSER_ALLOW_PRIVATE_NETWORK", "1");
 
     // ---- install via the real task handler --------------------------
     let install = run_browser_install_task(&install_task(OBSCURA_VERSION), &state_dir).await;
@@ -205,10 +276,59 @@ async fn e2e_install_drives_every_step_and_cleans_up() {
     );
     assert!(!root.join(".staging-v0.0.0-nope").exists());
 
-    let port = spawn_fixture_server(Arc::new(FIXTURE_HTML.to_owned()))
+    let private_ip = private_machine_ipv4().expect("a private machine address");
+    let port = spawn_fixture_server(private_ip, Arc::new(FIXTURE_HTML.to_owned()))
         .await
         .expect("fixture server");
-    let page_url = format!("http://127.0.0.1:{port}/");
+    let page_url = format!("http://{private_ip}:{port}/");
+    let loopback_port =
+        spawn_fixture_server(Ipv4Addr::LOCALHOST, Arc::new(FIXTURE_HTML.to_owned()))
+            .await
+            .expect("loopback fixture server");
+    let loopback_url = format!("http://127.0.0.1:{loopback_port}/");
+
+    let state_path = config::state_path(&state_dir);
+    let write_state = |allow_private_network: bool| {
+        config::save(
+            &state_path,
+            &config::State {
+                hub_url: "https://e2e.invalid".into(),
+                worker_id: "e2e".into(),
+                worker_secret: "e2e-secret".into(),
+                browser_allow_private_network: allow_private_network,
+                ..Default::default()
+            },
+        )
+        .expect("write worker state");
+    };
+
+    // ---- default mode: private and loopback services are unreachable ----
+    write_state(false);
+    let blocked_private = json!([{ "action": "navigate", "url": page_url }]);
+    let result = super::run_browser_task(&browser_task(blocked_private, 15), &state_dir).await;
+    assert_ne!(
+        result.status, "succeeded",
+        "private address must be unreachable by default: {result:?}"
+    );
+    let blocked_loopback = json!([{ "action": "navigate", "url": loopback_url }]);
+    let result = super::run_browser_task(&browser_task(blocked_loopback, 15), &state_dir).await;
+    assert_ne!(
+        result.status, "succeeded",
+        "127.0.0.1 must be unreachable by default: {result:?}"
+    );
+    assert_no_obscura_units("after default-mode blocked navigations").await;
+    wait_no_obscura_pids("after default-mode blocked navigations").await;
+
+    // ---- private network allowed: the private fixture is reachable ------
+    write_state(true);
+    let allowed_loopback = json!([{ "action": "navigate", "url": loopback_url }]);
+    let result = super::run_browser_task(&browser_task(allowed_loopback, 5), &state_dir).await;
+    assert_ne!(
+        result.status, "succeeded",
+        "127.0.0.1 must stay unreachable even when private networking is allowed: {result:?}"
+    );
+    assert_no_obscura_units("after loopback blocked navigation").await;
+    wait_no_obscura_pids("after loopback blocked navigation").await;
 
     // ---- happy path: EVERY step action, in one tab ----------------------
     let steps = json!([
@@ -257,6 +377,8 @@ async fn e2e_install_drives_every_step_and_cleans_up() {
         "error: {} | stdout: {}",
         result.error, result.stdout
     );
+    assert_no_obscura_units("after happy path").await;
+    wait_no_obscura_pids("after happy path").await;
 
     // Typed text reached the field (step 4).
     assert_eq!(
@@ -395,8 +517,8 @@ async fn e2e_install_drives_every_step_and_cleans_up() {
     );
 
     // ---- failure paths: still no leftover process ------------------------
-    // Unreachable page.
-    let bad = json!([{ "action": "navigate", "url": "http://127.0.0.1:1/" }]);
+    // Unreachable page (the private address is reachable, port 1 is closed).
+    let bad = json!([{ "action": "navigate", "url": format!("http://{private_ip}:1/") }]);
     let result = super::run_browser_task(&browser_task(bad, 60), &state_dir).await;
     assert_eq!(result.status, "failed", "error: {}", result.error);
     assert!(result.error.contains("navigate"), "{}", result.error);
@@ -448,42 +570,67 @@ async fn e2e_install_drives_every_step_and_cleans_up() {
     let result = super::run_browser_task(&browser_task(bad, 2), &state_dir).await;
     assert_eq!(result.status, "timeout", "error: {}", result.error);
     assert!(result.error.contains("timeout"), "{}", result.error);
+    assert_no_obscura_units("after timeout path").await;
+    wait_no_obscura_pids("after timeout path").await;
 
-    // ---- panic path: dropping a spawn mid-flight kills the process ----
+    // ---- sandbox inspection + panic path: Drop stops the unit ------------
     let spawned = super::spawn_obscura(
         ObscuraSpawn {
             allow_private_network: true,
             max_rss_mb: 512,
+            timeout: std::time::Duration::from_secs(120),
+            task_id: String::new(),
         },
         &state_dir,
     )
     .await
     .expect("spawn for panic path");
-    let bin_str = bin.display().to_string();
+    let pid_seen = obscura_pids();
     assert!(
-        !obscura_pids(&bin_str).is_empty(),
-        "obscura must be running"
+        !pid_seen.is_empty(),
+        "obscura must be running inside its transient unit"
     );
-    let pid_seen = obscura_pids(&bin_str);
+    let main_pid = spawned.main_pid().await.expect("unit MainPID");
+    let status = std::fs::read_to_string(format!("/proc/{main_pid}/status"))
+        .expect("read engine /proc status");
+    let uid = status
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))
+        .and_then(|v| v.split_whitespace().next())
+        .and_then(|v| v.parse::<u32>().ok())
+        .expect("Uid field");
+    assert_ne!(uid, 0, "the obscura engine must not run as root");
+    let cap_eff = status
+        .lines()
+        .find_map(|l| l.strip_prefix("CapEff:"))
+        .map(str::trim)
+        .and_then(|v| u64::from_str_radix(v, 16).ok())
+        .expect("CapEff field");
+    assert_eq!(cap_eff, 0, "the obscura engine must have CapEff 0");
+    assert!(state_path.is_file(), "worker.json must exist on the host");
+    let config_in_unit_ns = format!("/proc/{main_pid}/root{}", state_path.display());
+    assert!(
+        std::fs::read(&config_in_unit_ns).is_err(),
+        "worker.json must be unreadable from the engine namespace ({config_in_unit_ns})"
+    );
+
     let panicked = std::panic::AssertUnwindSafe(async move {
         // Simulate a mid-task panic: the future is dropped while the
-        // process is live (cancellation/panic → Drop → group kill).
+        // process is live (cancellation/panic → Drop → systemctl stop).
         let _held = spawned;
         panic!("mid-task failure");
     });
     use futures::FutureExt;
     let _ = panicked.catch_unwind().await;
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    assert!(
-        obscura_pids(&bin_str).is_empty(),
-        "obscura must die with the task, even on panic (saw {pid_seen:?})"
-    );
+    wait_no_obscura_pids("after panic drop").await;
+    assert_no_obscura_units("after panic drop").await;
 
     // ---- nothing survives the whole suite -------------------------------
     assert!(
-        obscura_pids(&bin_str).is_empty(),
+        obscura_pids().is_empty(),
         "no obscura process may outlive its task"
     );
+    assert_no_obscura_units("after the suite").await;
 
     // ---- uninstall cleanup removes the engine ----------------------------
     let removed = uninstall_cleanup(&state_dir);
@@ -494,5 +641,4 @@ async fn e2e_install_drives_every_step_and_cleans_up() {
     assert!(!root.exists(), "{} must be gone", root.display());
 
     std::env::remove_var("HUGINN_OBSCURA_DIR");
-    std::env::remove_var("HUGINN_BROWSER_ALLOW_PRIVATE_NETWORK");
 }
