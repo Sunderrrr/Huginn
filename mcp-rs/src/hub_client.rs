@@ -46,6 +46,7 @@ impl HubClient {
             service_token: settings.service_token.clone(),
             http: reqwest::Client::builder()
                 .timeout(crate::config::HUB_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .expect("reqwest client"),
         }
@@ -87,7 +88,8 @@ impl HubClient {
     }
 
     pub async fn get_vm(&self, ctx: &CallCtx, vm_id: &str) -> Result<Value, HubError> {
-        self.get(ctx, &format!("/api/vms/{vm_id}")).await
+        self.get(ctx, &format!("/api/vms/{}", encode_segment(vm_id)))
+            .await
     }
 
     pub async fn execute_action(
@@ -101,8 +103,12 @@ impl HubClient {
         // request for the hub's 30 s window, which is exactly the client's
         // own timeout); the MCP waits on the task itself — see `wait_task`.
         let body = serde_json::json!({"action": action, "params": params});
-        self.post(ctx, &format!("/api/vms/{vm_id}/actions"), &body)
-            .await
+        self.post(
+            ctx,
+            &format!("/api/vms/{}/actions", encode_segment(vm_id)),
+            &body,
+        )
+        .await
     }
 
     pub async fn bulk_action(
@@ -127,8 +133,12 @@ impl HubClient {
         command: &str,
     ) -> Result<Value, HubError> {
         let body = serde_json::json!({"command": command});
-        self.post(ctx, &format!("/api/vms/{vm_id}/commands"), &body)
-            .await
+        self.post(
+            ctx,
+            &format!("/api/vms/{}/commands", encode_segment(vm_id)),
+            &body,
+        )
+        .await
     }
 
     /// `POST /api/vms/{vm_id}/browser` — run a headless-browser step sequence
@@ -148,7 +158,7 @@ impl HubClient {
         let headers = ctx_headers(ctx);
         self.request_with_timeout(
             Method::POST,
-            &format!("/api/vms/{vm_id}/browser"),
+            &format!("/api/vms/{}/browser", encode_segment(vm_id)),
             Some(&body),
             &headers,
             true,
@@ -158,8 +168,12 @@ impl HubClient {
     }
 
     pub async fn trigger_update(&self, ctx: &CallCtx, vm_id: &str) -> Result<Value, HubError> {
-        self.post(ctx, &format!("/api/vms/{vm_id}/update"), &Value::Null)
-            .await
+        self.post(
+            ctx,
+            &format!("/api/vms/{}/update", encode_segment(vm_id)),
+            &Value::Null,
+        )
+        .await
     }
 
     pub async fn list_actions(&self, ctx: &CallCtx) -> Result<Value, HubError> {
@@ -167,7 +181,8 @@ impl HubClient {
     }
 
     pub async fn get_task(&self, ctx: &CallCtx, task_id: &str) -> Result<Value, HubError> {
-        self.get(ctx, &format!("/api/tasks/{task_id}")).await
+        self.get(ctx, &format!("/api/tasks/{}", encode_segment(task_id)))
+            .await
     }
 
     pub async fn wait_task(
@@ -180,7 +195,10 @@ impl HubClient {
         // client timeout cut the wait with a transport error and pushed agents
         // back to busy-polling. Allow the full server-side window + slack.
         let timeout = timeout.min(300);
-        let path = format!("/api/tasks/{task_id}/wait?timeout={timeout}");
+        let path = format!(
+            "/api/tasks/{}/wait?timeout={timeout}",
+            encode_segment(task_id)
+        );
         let headers = ctx_headers(ctx);
         self.request_with_timeout(
             Method::GET,
@@ -271,6 +289,25 @@ impl HubClient {
             retry_after_seconds: None,
         })?;
         let status = resp.status().as_u16();
+        if (300..400).contains(&status) {
+            let location = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let detail = if location.is_empty() {
+                format!("hub returned a redirect (HTTP {status}); redirects are disabled")
+            } else {
+                format!(
+                    "hub returned a redirect (HTTP {status}) to {location}; redirects are disabled"
+                )
+            };
+            return Err(HubError {
+                status_code: status,
+                detail,
+                retry_after_seconds: None,
+            });
+        }
         if status >= 400 {
             let retry_after_seconds = (status == 429).then(|| parse_retry_after(&resp));
             let text = resp.text().await.unwrap_or_default();
@@ -299,6 +336,20 @@ impl HubClient {
     }
 }
 
+/// Percent-encode one URL path segment (unreserved characters are kept).
+fn encode_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
 fn parse_retry_after(resp: &reqwest::Response) -> u64 {
     resp.headers()
         .get(reqwest::header::RETRY_AFTER)
@@ -317,4 +368,74 @@ fn ctx_headers(ctx: &CallCtx) -> Vec<(String, String)> {
         h.push(("X-Forwarded-For".to_string(), ip.clone()));
     }
     h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn test_settings(hub_url: String) -> Settings {
+        Settings {
+            hub_url,
+            service_token: "svc".into(),
+            user_token: String::new(),
+            transport: "stdio".into(),
+            host: "127.0.0.1".into(),
+            port: 0,
+            trust_proxy: false,
+            trusted_proxy_cidrs: vec![],
+            config_error: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn ids_are_percent_encoded_as_one_path_segment() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/evil"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+        let hub = HubClient::new(&test_settings(server.uri()));
+        let result = hub.get_vm(&CallCtx::default(), "../evil").await;
+        let reqs = server.received_requests().await.unwrap();
+        assert!(
+            reqs.iter().all(|r| r.url.path() == "/api/vms/..%2Fevil"),
+            "the id must stay one encoded path segment: {:?}",
+            reqs.iter().map(|r| r.url.path()).collect::<Vec<_>>()
+        );
+        assert!(result.is_err(), "the encoded path must not match /api/evil");
+    }
+
+    #[tokio::test]
+    async fn client_does_not_follow_redirects() {
+        let hub = MockServer::start().await;
+        let target = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/vms"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/steal", target.uri())),
+            )
+            .mount(&hub)
+            .await;
+        let client = HubClient::new(&test_settings(hub.uri()));
+        let ctx = CallCtx {
+            obo_token: Some("tok".into()),
+            client_ip: Some("203.0.113.1".into()),
+        };
+        let err = client.list_vms(&ctx, None).await.unwrap_err();
+        assert!(
+            err.detail.to_lowercase().contains("redirect"),
+            "a redirect must produce a clear error: {err:?}"
+        );
+        let reqs = target.received_requests().await.unwrap();
+        assert!(
+            reqs.is_empty(),
+            "redirect target must receive no request, got {}",
+            reqs.len()
+        );
+    }
 }

@@ -43,6 +43,9 @@ pub const INSTRUCTIONS: &str = r#"Huginn — fleet control. How to use these too
 fn safe_id(v: &str) -> bool {
     !v.is_empty()
         && v.len() <= 128
+        && v != "."
+        && v != ".."
+        && v.as_bytes()[0].is_ascii_alphanumeric()
         && v.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
@@ -1241,7 +1244,8 @@ pub fn tool_definitions() -> Value {
                 "properties": {
                     "vm_id": {"type": "string"},
                     "url": {"type": "string", "description": "http(s) URL to load"},
-                    "timeout": {"type": "integer", "default": 120, "description": "seconds (1-300)"}
+                    "timeout": {"type": "integer", "default": 120, "description": "seconds (1-300)"},
+                    "wait": {"type": "boolean", "default": true, "description": "wait for the result (default) or return the task handle"}
                 },
                 "required": ["vm_id", "url"]
             }
@@ -1255,7 +1259,8 @@ pub fn tool_definitions() -> Value {
                     "vm_id": {"type": "string"},
                     "url": {"type": "string", "description": "http(s) URL to capture"},
                     "quality": {"type": "integer", "default": 80, "description": "JPEG quality (1-100)"},
-                    "timeout": {"type": "integer", "default": 120, "description": "seconds (1-300)"}
+                    "timeout": {"type": "integer", "default": 120, "description": "seconds (1-300)"},
+                    "wait": {"type": "boolean", "default": true, "description": "wait for the result (default) or return the task handle"}
                 },
                 "required": ["vm_id", "url"]
             }
@@ -1269,7 +1274,8 @@ pub fn tool_definitions() -> Value {
                     "vm_id": {"type": "string"},
                     "url": {"type": "string", "description": "http(s) URL to load"},
                     "js": {"type": "string", "description": "JavaScript to evaluate (max 64 KiB)"},
-                    "timeout": {"type": "integer", "default": 120, "description": "seconds (1-300)"}
+                    "timeout": {"type": "integer", "default": 120, "description": "seconds (1-300)"},
+                    "wait": {"type": "boolean", "default": true, "description": "wait for the result (default) or return the task handle"}
                 },
                 "required": ["vm_id", "url", "js"]
             }
@@ -1282,7 +1288,8 @@ pub fn tool_definitions() -> Value {
                 "properties": {
                     "vm_id": {"type": "string"},
                     "url": {"type": "string", "description": "http(s) URL to load"},
-                    "timeout": {"type": "integer", "default": 120, "description": "seconds (1-300)"}
+                    "timeout": {"type": "integer", "default": 120, "description": "seconds (1-300)"},
+                    "wait": {"type": "boolean", "default": true, "description": "wait for the result (default) or return the task handle"}
                 },
                 "required": ["vm_id", "url"]
             }
@@ -1310,6 +1317,60 @@ mod tests {
         assert!(!safe_slug("ACTIVE"));
         assert!(!safe_slug("a&b"));
         assert!(safe_slug("active"));
+    }
+
+    #[test]
+    fn safe_id_rejects_dot_segments_and_non_alphanumeric_start() {
+        for bad in [".", "..", ".hidden", "..hidden", "-web", "_web"] {
+            assert!(!safe_id(bad), "{bad:?} must be rejected");
+        }
+        assert!(safe_id("a.b"));
+    }
+
+    #[test]
+    fn tool_schemas_match_the_arguments_they_read() {
+        let defs = tool_definitions();
+        let tools = defs.as_array().unwrap();
+        let expected: &[(&str, &[&str])] = &[
+            ("list_vms", &["state", "brief"]),
+            ("get_vm_status", &["vm_id"]),
+            ("list_actions", &["vm_id"]),
+            ("execute_action", &["vm_id", "action", "params", "wait"]),
+            ("bulk_action", &["vm_ids", "action", "params"]),
+            ("execute_command", &["vm_id", "command", "wait"]),
+            ("trigger_update", &["vm_id"]),
+            ("get_task", &["task_id"]),
+            ("wait_for_task", &["task_id", "timeout"]),
+            ("get_audit_log", &["vm_id", "event_type", "limit"]),
+            ("browser_start", &["vm_id", "steps", "timeout", "wait"]),
+            ("browser_navigate", &["vm_id", "url", "timeout", "wait"]),
+            (
+                "browser_screenshot",
+                &["vm_id", "url", "quality", "timeout", "wait"],
+            ),
+            ("browser_eval", &["vm_id", "url", "js", "timeout", "wait"]),
+            ("browser_pdf", &["vm_id", "url", "timeout", "wait"]),
+        ];
+        assert_eq!(tools.len(), expected.len(), "every tool must be covered");
+        for (name, props) in expected {
+            let tool = tools
+                .iter()
+                .find(|t| t["name"] == *name)
+                .unwrap_or_else(|| panic!("{name} must be exposed"));
+            let mut actual: Vec<&str> = tool["inputSchema"]["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            actual.sort_unstable();
+            let mut expected_props = props.to_vec();
+            expected_props.sort_unstable();
+            assert_eq!(
+                actual, expected_props,
+                "{name} schema properties must match the arguments call_tool reads"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1341,6 +1402,7 @@ mod tests {
             port: 0,
             trust_proxy: false,
             trusted_proxy_cidrs: vec![],
+            config_error: None,
         };
         let hub = HubClient::new(&settings);
         let ctx = CallCtx::default();
@@ -1392,6 +1454,7 @@ mod tests {
             port: 0,
             trust_proxy: false,
             trusted_proxy_cidrs: vec![],
+            config_error: None,
         };
         let hub2 = HubClient::new(&settings2);
         let err = resolve_vm(&hub2, &ctx, "twin").await.unwrap_err();
@@ -1408,6 +1471,7 @@ mod tests {
             port: 0,
             trust_proxy: false,
             trusted_proxy_cidrs: vec![],
+            config_error: None,
         }
     }
 

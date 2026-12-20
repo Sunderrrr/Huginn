@@ -151,6 +151,7 @@ mod tests {
             port: 0,
             trust_proxy: false,
             trusted_proxy_cidrs: vec![],
+            config_error: None,
         };
         AppState {
             hub: Arc::new(HubClient::new(&settings)),
@@ -230,6 +231,7 @@ mod tests {
             port: 0,
             trust_proxy: false,
             trusted_proxy_cidrs: vec![],
+            config_error: None,
         };
         let s = AppState {
             hub: Arc::new(HubClient::new(&settings)),

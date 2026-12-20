@@ -144,10 +144,14 @@ network list, the headers are trusted from any peer. See
 | `HUGINN_MCP_HUB_URL` | `http://hub:8000` | Hub base URL. |
 | `HUGINN_MCP_SERVICE_TOKEN` | — | Service token (must match the hub's `HUGINN_MCP_SERVICE_TOKEN`). |
 | `HUGINN_MCP_USER_TOKEN` | — | Per-user MCP token from the dashboard (MCP Tokens); **required in stdio**, sent as `X-MCP-On-Behalf-Of`, ignored in streamable-http. |
-| `HUGINN_MCP_TRANSPORT` | `stdio` | `stdio` or `streamable-http`. |
-| `HUGINN_MCP_HOST` / `HUGINN_MCP_PORT` | `127.0.0.1` / `9000` | HTTP bind (streamable-http). The bundled compose file sets `0.0.0.0`. |
-| `HUGINN_MCP_TRUST_PROXY` | off | Honour `X-Real-IP` / `X-Forwarded-For` from the proxies listed below, or from any peer when that list is empty. |
+| `HUGINN_MCP_TRANSPORT` | `stdio` | `stdio` or `streamable-http`. Any other value stops startup and lists both choices. |
+| `HUGINN_MCP_HOST` / `HUGINN_MCP_PORT` | `127.0.0.1` / `9000` | HTTP bind (streamable-http). The bundled compose file sets `0.0.0.0`. A port that is not an integer from 1 to 65535 stops startup. |
+| `HUGINN_MCP_TRUST_PROXY` | off | Honour `X-Real-IP` / `X-Forwarded-For` from the proxies listed below, or from any peer when that list is empty. The accepted spellings are `true`/`1`/`yes`/`on` or `false`/`0`/`no`/`off`. Any other value stops startup. |
 | `HUGINN_MCP_TRUSTED_PROXY_CIDRS` | empty | Comma-separated proxy networks allowed to stamp the client IP. An invalid entry stops startup. |
+
+The service and user tokens are trimmed when loaded, so a trailing newline in
+an env file does not make hub calls fail. An environment variable set to an
+empty value or whitespace only uses its default, as if it were unset.
 
 The service token alone is not accepted by the hub: every MCP call must also
 carry a per-user MCP token (from `HUGINN_MCP_USER_TOKEN` in stdio, or the
