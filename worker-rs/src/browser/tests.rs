@@ -5,10 +5,11 @@ use super::cdp::{classify_cdp_frame, js_string, CdpFrame};
 use super::install::{parse_libc_version, sha256_gate, version_gate};
 use super::process::{
     build_launch_plan, cgroup_names_unit, check_sandbox_support, engine_stopped_message,
-    filter_resolvers, listening_socket_inodes, loopback_from_random, parse_max_rss_mb,
-    parse_resolv_ips, pids_of_socket_inode, random_cdp_token, random_task_loopback, resolver_cidr,
-    spawn_obscura_in, spawn_obscura_with_launch_timeout, unit_short_name, verify_network_filter,
-    verify_port_ownership, EnvFile, SandboxSpec,
+    filter_resolvers, listening_socket_inodes, loopback_from_random, network_filter_outcome,
+    parse_max_rss_mb, parse_resolv_ips, pids_of_socket_inode, random_cdp_token,
+    random_task_loopback, resolver_cidr, spawn_obscura_in, spawn_obscura_with_launch_timeout,
+    unit_short_name, verify_network_filter, verify_network_filter_from, verify_port_ownership,
+    ConnectError, EnvFile, SandboxSpec,
 };
 use super::steps::{key_spec, navigate_url_allowed, BrowserStep, ScreenshotFormat, ScrollTarget};
 use super::{
@@ -633,12 +634,13 @@ async fn cdp_port_ownership_is_verifiable() {
     );
 
     // Ownership by the unit's MainPID is accepted; a foreign/unknown pid is
-    // refused.
+    // refused (and an absent ControlGroup fails closed).
     assert!(verify_port_ownership(
         address,
         port,
         "huginn-obscura-test.service",
-        Some(std::process::id())
+        Some(std::process::id()),
+        None,
     )
     .is_ok());
     let foreign_pid = std::process::id().wrapping_add(1);
@@ -647,6 +649,7 @@ async fn cdp_port_ownership_is_verifiable() {
         port,
         "huginn-obscura-test.service",
         Some(foreign_pid),
+        None,
     )
     .unwrap_err();
     assert!(
@@ -660,18 +663,129 @@ async fn cdp_port_ownership_is_verifiable() {
         .expect("bind");
     let free_port = free.local_addr().expect("addr").port();
     drop(free);
-    let err =
-        verify_port_ownership(address, free_port, "huginn-obscura-test.service", None).unwrap_err();
+    let err = verify_port_ownership(
+        address,
+        free_port,
+        "huginn-obscura-test.service",
+        None,
+        None,
+    )
+    .unwrap_err();
     assert!(err.contains("cannot verify"), "{err}");
+}
 
+#[test]
+fn cgroup_ownership_requires_the_exact_control_group_path() {
+    let control_group = "/system.slice/huginn-obscura-test.service";
+    // Exact unified-cgroup path is accepted.
     assert!(cgroup_names_unit(
         "0::/system.slice/huginn-obscura-test.service\n",
-        "huginn-obscura-test.service"
+        control_group
+    ));
+    // A same-named unit in a user manager (user.slice) is refused.
+    assert!(!cgroup_names_unit(
+        "0::/user.slice/user-1000.slice/user@1000.service/app.slice/huginn-obscura-test.service\n",
+        control_group
+    ));
+    // Different prefixes or nested paths are refused.
+    assert!(!cgroup_names_unit(
+        "0::/system.slice/other.slice/huginn-obscura-test.service\n",
+        control_group
     ));
     assert!(!cgroup_names_unit(
-        "0::/system.slice/other.service\n",
-        "huginn-obscura-test.service"
+        "0::/system.slice/huginn-obscura-test.service\n",
+        "/other.slice/huginn-obscura-test.service"
     ));
+    // Empty or missing ControlGroup fails closed.
+    assert!(!cgroup_names_unit(
+        "0::/system.slice/huginn-obscura-test.service\n",
+        ""
+    ));
+    assert!(!cgroup_names_unit("", control_group));
+    // Only the unified (`0::`) line counts.
+    assert!(!cgroup_names_unit(
+        "1:name=systemd:/system.slice/huginn-obscura-test.service\n",
+        control_group
+    ));
+}
+
+#[tokio::test]
+async fn network_filter_probe_distinguishes_timeout_success_and_local_errors() {
+    // A timeout proves packets are dropped: the filter is active.
+    network_filter_outcome(Err(ConnectError::Timeout))
+        .expect("a timeout must count as an active filter");
+
+    let address = std::net::Ipv4Addr::new(127, 64, 3, 9);
+    let listener = tokio::net::TcpListener::bind((address, 0))
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+
+    // A successful connection means the filter is not active.
+    let err = verify_network_filter_from(
+        std::net::Ipv4Addr::LOCALHOST,
+        address,
+        port,
+        std::time::Duration::from_millis(300),
+    )
+    .await
+    .expect_err("an unfiltered listener must be refused");
+    assert!(
+        err.contains("browser sandbox network filter is not active on this host"),
+        "{err}"
+    );
+
+    // A closed port (connection refused) is a distinct probe failure.
+    let closed = tokio::net::TcpListener::bind((address, 0))
+        .await
+        .expect("bind");
+    let closed_port = closed.local_addr().expect("addr").port();
+    drop(closed);
+    let err = verify_network_filter_from(
+        std::net::Ipv4Addr::LOCALHOST,
+        address,
+        closed_port,
+        std::time::Duration::from_millis(300),
+    )
+    .await
+    .expect_err("connection refused must not prove the filter is active");
+    assert!(
+        err.starts_with("could not check the network filter:"),
+        "{err}"
+    );
+
+    // A bind failure (source is not a local address) is a distinct probe
+    // failure too.
+    let err = verify_network_filter_from(
+        std::net::Ipv4Addr::new(192, 0, 2, 1),
+        address,
+        closed_port,
+        std::time::Duration::from_millis(300),
+    )
+    .await
+    .expect_err("bind failure must not prove the filter is active");
+    assert!(
+        err.starts_with("could not check the network filter:"),
+        "{err}"
+    );
+    assert!(err.contains("bind source 192.0.2.1"), "{err}");
+}
+
+#[tokio::test]
+async fn network_filter_probe_treats_refused_connection_as_an_error() {
+    let address = std::net::Ipv4Addr::new(127, 64, 3, 10);
+    let listener = tokio::net::TcpListener::bind((address, 0))
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    drop(listener);
+    let err = verify_network_filter(address, port)
+        .await
+        .expect_err("a refused connection must not prove the filter is active");
+    assert!(
+        err.starts_with("could not check the network filter:"),
+        "{err}"
+    );
 }
 
 /// Without the unit's BPF filter, a connection from 127.0.0.1 to an ordinary
@@ -710,6 +824,8 @@ async fn cancelled_startup_stops_the_unit() {
     std::fs::create_dir_all(&version).unwrap();
     std::fs::write(version.join("obscura"), b"#!/bin/sh\n").unwrap();
     let env_parent = crate::config::testutil::temp_dir("cancel-env");
+    let resolv_conf = dir.join("resolv.conf");
+    std::fs::write(&resolv_conf, "nameserver 1.1.1.1\n").unwrap();
     let old_path = with_fake_systemctl_path(&dir);
     std::env::set_var("HUGINN_OBSCURA_DIR", &root);
     let opts = ObscuraSpawn {
@@ -720,7 +836,7 @@ async fn cancelled_startup_stops_the_unit() {
     };
     let result = tokio::time::timeout(
         std::time::Duration::from_millis(300),
-        spawn_obscura_in(opts, "", &env_parent),
+        spawn_obscura_in(opts, "", &env_parent, &resolv_conf),
     )
     .await;
     assert!(
@@ -1313,6 +1429,8 @@ async fn systemd_run_timeout_stops_unit_and_removes_token() {
     std::fs::create_dir_all(&version).unwrap();
     std::fs::write(version.join("obscura"), b"#!/bin/sh\n").unwrap();
     let env_parent = crate::config::testutil::temp_dir("timeout-env");
+    let resolv_conf = dir.join("resolv.conf");
+    std::fs::write(&resolv_conf, "nameserver 1.1.1.1\n").unwrap();
     let old_path = with_fake_systemctl_path(&dir);
     std::env::set_var("HUGINN_OBSCURA_DIR", &root);
     let opts = ObscuraSpawn {
@@ -1329,6 +1447,7 @@ async fn systemd_run_timeout_stops_unit_and_removes_token() {
             "",
             &env_parent,
             std::time::Duration::from_millis(150),
+            &resolv_conf,
         ),
     )
     .await;
