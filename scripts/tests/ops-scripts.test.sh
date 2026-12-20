@@ -102,7 +102,22 @@ if [ "${1:-}" = "inspect" ]; then
 fi
 if [ "${1:-}" = "ps" ]; then
   if [ -n "${FAKE_POD_CONTAINERS:-}" ]; then
-    printf '%s\n' "${FAKE_POD_CONTAINERS}"
+    case "$*" in
+      *IsInfra*)
+        for name in ${FAKE_POD_CONTAINERS}; do
+          printf '%s false\n' "$name"
+        done
+        if [ -n "${FAKE_POD_INFRA_CONTAINER:-}" ]; then
+          printf '%s true\n' "${FAKE_POD_INFRA_CONTAINER}"
+        fi ;;
+      *)
+        for name in ${FAKE_POD_CONTAINERS}; do
+          printf '%s\n' "$name"
+        done
+        if [ -n "${FAKE_POD_INFRA_CONTAINER:-}" ]; then
+          printf '%s\n' "${FAKE_POD_INFRA_CONTAINER}"
+        fi ;;
+    esac
   fi
   exit 0
 fi
@@ -413,6 +428,19 @@ assert_log_has "$LAST_LOG" "podman pod rm -f project-pod" \
 assert_log_has "$LAST_LOG" "podman-compose -f docker-compose.prod.yml --env-file .env.prod build" \
   "CONTAINER_ENGINE=podman must use podman-compose"
 assert_log_safe "$LAST_LOG" "pod removal must never use global deletion"
+
+# --- manage.sh: Podman pod with project containers and its infra is removed --
+run_script manage-pod-infra \
+  CONTAINER_ENGINE=podman \
+  FAKE_POD_ID=project-pod \
+  FAKE_RM_FAIL=1 \
+  FAKE_POD_CONTAINERS="huginn-caddy huginn-dashboard huginn-mcp huginn-hub huginn-postgres" \
+  FAKE_POD_INFRA_CONTAINER="project-pod-infra" \
+  "$BASH_BIN" "$MANAGE_REPO/deploy/manage.sh" up
+assert_ok "manage up with a pod holding its infra container should succeed"
+assert_log_has "$LAST_LOG" "podman pod rm -f project-pod" \
+  "a pod holding project containers and its infra container must be removed"
+assert_log_safe "$LAST_LOG" "pod removal with an infra container must never use global deletion"
 
 # --- manage.sh: Podman pod with a foreign container is left alone ------------
 run_script manage-pod-foreign \

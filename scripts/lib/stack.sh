@@ -54,16 +54,20 @@ huginn_has_project_label() {
 
 huginn_remove_pod_if_project_only() {
   local engine="$1" pod="$2"
-  local names name ok=1 count=0
-  names="$("${engine}" ps -a --filter "pod=${pod}" --format '{{.Names}}' 2>/dev/null || true)"
+  local names name is_infra ok=1 count=0
+  names="$("${engine}" ps -a --filter "pod=${pod}" --format '{{.Names}} {{.IsInfra}}' 2>/dev/null || true)"
   [ -n "${names}" ] || return 0
-  for name in ${names}; do
+  while read -r name is_infra; do
+    [ -n "${name}" ] || continue
+    if [ "${is_infra}" = "true" ]; then
+      continue
+    fi
     count=$((count + 1))
     case " ${HUGINN_CONTAINERS} " in
       *" ${name} "*) ;;
       *) ok=0 ;;
     esac
-  done
+  done <<< "${names}"
   if [ "${ok}" = "1" ] && [ "${count}" -gt 0 ]; then
     "${engine}" pod rm -f "${pod}" >/dev/null 2>&1 || true
   fi
