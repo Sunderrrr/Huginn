@@ -16,8 +16,8 @@ use uuid::Uuid;
 use crate::db::DbError;
 
 const COLUMNS: &str = "id, name, enabled, target_kind, target_vm_id, target_tag_id, task_kind, \
-                      action_name, params, command, cron_expression, last_run_at, created_by, \
-                      created_at, updated_at";
+                      action_name, params, command, cron_expression, last_run_at, run_base_at, \
+                      created_by, created_at, updated_at";
 
 /// A recurring action/command definition.
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
@@ -34,6 +34,8 @@ pub struct ScheduledCommand {
     pub command: Option<String>,
     pub cron_expression: String,
     pub last_run_at: Option<DateTime<Utc>>,
+    /// Explicit next-run baseline set on re-activation or cron change.
+    pub run_base_at: Option<DateTime<Utc>>,
     pub created_by: Option<Uuid>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -55,20 +57,23 @@ pub struct ScheduledCommandNew {
     pub created_by: Option<Uuid>,
 }
 
-/// Partial update: `None` leaves the field untouched. Passing `enabled` /
-/// `command` / ... as `Some` overwrites; use `clear_last_run` to reset the run
-/// marker.
+/// Partial update: `None` leaves the field untouched. A nullable column is
+/// cleared by setting its `clear_*` flag.
 #[derive(Debug, Clone, Default)]
 pub struct ScheduledCommandPatch {
     pub name: Option<String>,
     pub enabled: Option<bool>,
     pub target_kind: Option<String>,
     pub target_vm_id: Option<Uuid>,
+    pub clear_target_vm_id: bool,
     pub target_tag_id: Option<Uuid>,
+    pub clear_target_tag_id: bool,
     pub task_kind: Option<String>,
     pub action_name: Option<String>,
+    pub clear_action_name: bool,
     pub params: Option<serde_json::Value>,
     pub command: Option<String>,
+    pub clear_command: bool,
     pub cron_expression: Option<String>,
 }
 
@@ -135,33 +140,40 @@ pub async fn update(
     schedule_id: Uuid,
     patch: ScheduledCommandPatch,
 ) -> Result<Option<ScheduledCommand>, DbError> {
+    let now = Utc::now();
     let row = sqlx::query_as::<_, ScheduledCommand>(&format!(
         "UPDATE scheduled_commands SET \
          name = COALESCE($2, name), \
          enabled = COALESCE($3, enabled), \
          target_kind = COALESCE($4, target_kind), \
-         target_vm_id = COALESCE($5, target_vm_id), \
-         target_tag_id = COALESCE($6, target_tag_id), \
-         task_kind = COALESCE($7, task_kind), \
-         action_name = COALESCE($8, action_name), \
-         params = COALESCE($9, params), \
-         command = COALESCE($10, command), \
-         cron_expression = COALESCE($11, cron_expression), \
-         updated_at = $12 \
+         target_vm_id = CASE WHEN $5 THEN NULL ELSE COALESCE($6, target_vm_id) END, \
+         target_tag_id = CASE WHEN $7 THEN NULL ELSE COALESCE($8, target_tag_id) END, \
+         task_kind = COALESCE($9, task_kind), \
+         action_name = CASE WHEN $10 THEN NULL ELSE COALESCE($11, action_name) END, \
+         params = COALESCE($12, params), \
+         command = CASE WHEN $13 THEN NULL ELSE COALESCE($14, command) END, \
+         cron_expression = COALESCE($15, cron_expression), \
+         run_base_at = CASE WHEN (($15::text IS NOT NULL AND $15 IS DISTINCT FROM cron_expression) \
+             OR (COALESCE($3, enabled) AND NOT enabled)) THEN $16 ELSE run_base_at END, \
+         updated_at = $16 \
          WHERE id = $1 RETURNING {COLUMNS}"
     ))
     .bind(schedule_id)
     .bind(patch.name)
     .bind(patch.enabled)
     .bind(patch.target_kind)
+    .bind(patch.clear_target_vm_id)
     .bind(patch.target_vm_id)
+    .bind(patch.clear_target_tag_id)
     .bind(patch.target_tag_id)
     .bind(patch.task_kind)
+    .bind(patch.clear_action_name)
     .bind(patch.action_name)
     .bind(patch.params)
+    .bind(patch.clear_command)
     .bind(patch.command)
     .bind(patch.cron_expression)
-    .bind(Utc::now())
+    .bind(now)
     .fetch_optional(pool)
     .await?;
     Ok(row)

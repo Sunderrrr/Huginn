@@ -169,31 +169,43 @@ pub async fn chain_head(pool: &PgPool) -> Result<String, DbError> {
 /// transaction-level advisory lock (so concurrent appends serialize exactly
 /// like `app.core.audit.record`). The entry timestamp and the chain head are
 /// committed in the same transaction as the row.
-pub async fn append_chained(pool: &PgPool, mut new: AuditNew) -> Result<AuditLog, DbError> {
+pub async fn append_chained(pool: &PgPool, new: AuditNew) -> Result<AuditLog, DbError> {
     let mut tx = pool.begin().await?;
+    let row = append_chained_on(&mut tx, new).await?;
+    tx.commit().await?;
+    crate::services::audit_anchor::notify_if_sensitive(&row.event_type);
+    Ok(row)
+}
+
+/// Append one entry inside an existing transaction (or savepoint). The caller
+/// owns the commit and the post-commit notification.
+pub async fn append_chained_on(
+    conn: &mut sqlx::PgConnection,
+    mut new: AuditNew,
+) -> Result<AuditLog, DbError> {
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(AUDIT_LOCK_KEY)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
     let ts = truncate_to_micros(Utc::now());
 
     // Hash the detail exactly as PostgreSQL JSONB will return it.
     let detail: serde_json::Value = sqlx::query_scalar("SELECT ($1::text)::jsonb")
         .bind(new.detail.to_string())
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut *conn)
         .await?;
     new.detail = detail;
 
     let head: Option<(String,)> =
         sqlx::query_as("SELECT last_hash FROM audit_chain_head WHERE id = 1")
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut *conn)
             .await?;
     let head = match head {
         Some((hash,)) => hash,
         None => {
             let last: Option<(String,)> =
                 sqlx::query_as("SELECT row_hash FROM audit_log ORDER BY id DESC LIMIT 1")
-                    .fetch_optional(&mut *tx)
+                    .fetch_optional(&mut *conn)
                     .await?;
             tracing::error!(
                 "audit_chain_head row is missing; chaining new audit entries to the last \
@@ -227,7 +239,7 @@ pub async fn append_chained(pool: &PgPool, mut new: AuditNew) -> Result<AuditLog
     .bind(&head)
     .bind(&row_hash)
     .bind(HASH_VERSION_CHAINED)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *conn)
     .await?;
 
     sqlx::query(
@@ -238,11 +250,9 @@ pub async fn append_chained(pool: &PgPool, mut new: AuditNew) -> Result<AuditLog
     .bind(row.id)
     .bind(&row_hash)
     .bind(ts)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
 
-    tx.commit().await?;
-    crate::services::audit_anchor::notify_if_sensitive(&row.event_type);
     Ok(row)
 }
 

@@ -9,7 +9,7 @@ use crate::models::scheduled_command::ScheduledCommand;
 // ---------------------------------------------------------------------------
 
 /// A parsed cron field: the sorted set of accepted values plus whether the
-/// field was a plain `*` (the vixie "dom OR dow" rule needs to know).
+/// field starts with `*` (the vixie "dom OR dow" rule needs to know).
 #[derive(Debug, Clone)]
 struct CronField {
     values: Vec<u8>,
@@ -105,9 +105,12 @@ fn parse_field(spec: &str, min: i32, max: i32, names: Option<&[&str]>) -> Option
             }
         };
         let mut v = start;
-        while v <= end {
+        loop {
             values.push(v as u8);
-            v += step;
+            match v.checked_add(step) {
+                Some(next) if next <= end => v = next,
+                _ => break,
+            }
         }
     }
     if values.is_empty() {
@@ -117,7 +120,7 @@ fn parse_field(spec: &str, min: i32, max: i32, names: Option<&[&str]>) -> Option
     values.dedup();
     Some(CronField {
         values,
-        star: spec == "*",
+        star: spec.starts_with('*'),
     })
 }
 
@@ -219,12 +222,25 @@ pub fn next_after(expr: &str, after: DateTime<Utc>) -> Option<DateTime<Utc>> {
     None
 }
 
-/// `scheduled_commands.next_run_at` — after `last_run_at`, else `created_at`.
+/// `scheduled_commands.next_run_at` — after the latest of `last_run_at`,
+/// creation, re-activation and cron change.
 pub fn next_run_at(
     sched: &ScheduledCommand,
     after: Option<DateTime<Utc>>,
 ) -> Option<DateTime<Utc>> {
-    let base = after.or(sched.last_run_at).unwrap_or(sched.created_at);
+    let base = match after {
+        Some(after) => after,
+        None => {
+            let mut base = sched.created_at;
+            if let Some(last_run_at) = sched.last_run_at {
+                base = base.max(last_run_at);
+            }
+            if let Some(run_base_at) = sched.run_base_at {
+                base = base.max(run_base_at);
+            }
+            base
+        }
+    };
     next_after(&sched.cron_expression, base)
 }
 
@@ -313,5 +329,30 @@ mod tests {
         );
         // An impossible schedule has no next run (Python falls back to null).
         assert!(next_after("0 0 30 2 *", at(2026, 10, 14, 0, 0)).is_none());
+    }
+
+    #[test]
+    fn b4_cron_star_prefix_controls_day_or_rule() {
+        // A dom field starting with `*` is unrestricted for the Vixie OR rule.
+        assert_eq!(
+            next_after("0 0 */2 * 1", at(2026, 10, 14, 0, 0)).unwrap(),
+            at(2026, 10, 19, 0, 0),
+            "dom `*/2` starts with `*`: only the Monday dow restriction applies"
+        );
+        assert_eq!(
+            next_after("0 0 13 * */2", at(2026, 10, 14, 0, 0)).unwrap(),
+            at(2026, 11, 13, 0, 0),
+            "dow `*/2` starts with `*`: only the 13th dom restriction applies"
+        );
+    }
+
+    #[test]
+    fn b4_cron_large_step_is_bounded() {
+        // A step larger than the field span keeps only its start value.
+        assert_eq!(
+            next_after("1/2147483647 * * * *", at(2026, 10, 14, 12, 1)).unwrap(),
+            at(2026, 10, 14, 13, 1)
+        );
+        assert!(is_valid("*/2147483647 * * * *"));
     }
 }

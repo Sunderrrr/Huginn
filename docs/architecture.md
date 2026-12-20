@@ -69,7 +69,13 @@ single source of truth:
 
 A background sweeper re-queues stuck idempotent tasks, marks other stuck tasks
 failed, dead-letters after the retry budget, and flags offline VMs. The delay
-before declaring a task lost follows that task's own timeout.
+before declaring a task lost follows that task's own timeout. Each sweep step
+is isolated so a panic is logged and the following steps keep running. Due
+schedules claim their run marker in the same transaction as their tasks and
+audit rows. A failure on one VM rolls back only that VM. Re-enabling a schedule
+or changing its cron expression restarts the next-run base clock. An
+`all_active` schedule logs and audits the offline VMs it skips. A short hub
+outage still catches up one missed run.
 
 ### Worker (`worker-rs/`)
 
