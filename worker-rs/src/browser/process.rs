@@ -6,7 +6,7 @@
 
 use std::fmt;
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -25,6 +25,8 @@ const READY_POLL: Duration = Duration::from_millis(100);
 const STATE_POLL: Duration = Duration::from_millis(500);
 /// Timeout for one `systemctl stop` call.
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
+/// Timeout for the `systemd-run` launch call itself.
+const SYSTEMD_RUN_TIMEOUT: Duration = Duration::from_secs(15);
 /// Margin added to the task timeout for the unit's `RuntimeMaxSec`.
 const RUNTIME_MAX_MARGIN_SECS: u64 = 30;
 
@@ -311,9 +313,7 @@ fn resolve_unit_short(task_id: &str) -> Result<String, String> {
     }
 }
 
-/// Parse `nameserver` entries from /etc/resolv.conf into CIDR `/32` or `/128`
-/// allow-list entries.
-pub(crate) fn parse_resolv_conf(text: &str) -> Vec<String> {
+pub(crate) fn parse_resolv_ips(text: &str) -> Vec<IpAddr> {
     let mut out = Vec::new();
     for line in text.lines() {
         let line = line.split(['#', ';']).next().unwrap_or("");
@@ -327,21 +327,108 @@ pub(crate) fn parse_resolv_conf(text: &str) -> Vec<String> {
         let Ok(ip) = token.parse::<IpAddr>() else {
             continue;
         };
-        let cidr = match ip {
-            IpAddr::V4(_) => format!("{ip}/32"),
-            IpAddr::V6(_) => format!("{ip}/128"),
-        };
-        if !out.contains(&cidr) {
-            out.push(cidr);
+        if !out.contains(&ip) {
+            out.push(ip);
         }
     }
     out
 }
 
-fn system_resolvers() -> Vec<String> {
-    std::fs::read_to_string("/etc/resolv.conf")
-        .map(|text| parse_resolv_conf(&text))
-        .unwrap_or_default()
+pub(crate) fn resolver_cidr(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(_) => format!("{ip}/32"),
+        IpAddr::V6(_) => format!("{ip}/128"),
+    }
+}
+
+/// Cloud metadata addresses present in [`PRIVATE_ALLOWED_IP_DENY`].
+const METADATA_V4: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 200);
+const METADATA_V6_AWS: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+const METADATA_V6_GCP: Ipv6Addr = Ipv6Addr::new(0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x0254);
+
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        other => other,
+    }
+}
+
+/// Why a resolver must not enter `IPAddressAllow` (allow entries win over
+/// `IPAddressDeny`), or None when it is safe to allow.
+fn resolver_refusal_reason(ip: IpAddr) -> Option<&'static str> {
+    match canonical_ip(ip) {
+        IpAddr::V4(v4) => {
+            if v4 == Ipv4Addr::LOCALHOST {
+                Some("loopback 127.0.0.1 is never allowed")
+            } else if v4.octets()[0] == 0 {
+                Some("unspecified address 0.0.0.0 is never allowed")
+            } else if v4.is_link_local() {
+                Some("link-local 169.254.0.0/16 (cloud metadata range) is denied")
+            } else if v4 == METADATA_V4 {
+                Some("cloud metadata address 100.100.100.200 is denied")
+            } else {
+                None
+            }
+        }
+        IpAddr::V6(v6) => {
+            if v6 == Ipv6Addr::LOCALHOST {
+                Some("loopback ::1 is never allowed")
+            } else if v6.is_unspecified() {
+                Some("unspecified address :: is never allowed")
+            } else if (v6.segments()[0] & 0xffc0) == 0xfe80 {
+                Some("link-local fe80::/10 is denied")
+            } else if v6 == METADATA_V6_AWS {
+                Some("cloud metadata address fd00:ec2::254 is denied")
+            } else if v6 == METADATA_V6_GCP {
+                Some("cloud metadata address fd20:ce::254 is denied")
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Filter the resolvers read from `/etc/resolv.conf` before they enter
+/// `IPAddressAllow`. A resolver entry overrides `IPAddressDeny`, so loopback,
+/// unspecified, link-local and cloud-metadata addresses are refused.
+/// Other loopback addresses (systemd-resolved's 127.0.0.53/127.0.0.54) and
+/// private/public addresses are kept. If every resolver is refused the task
+/// fails before the unit is launched.
+pub(crate) fn filter_resolvers(resolvers: &[IpAddr]) -> Result<Vec<IpAddr>, String> {
+    let mut kept: Vec<IpAddr> = Vec::new();
+    let mut refused: Vec<String> = Vec::new();
+    for &ip in resolvers {
+        if let Some(reason) = resolver_refusal_reason(ip) {
+            let canonical = canonical_ip(ip);
+            if canonical == ip {
+                refused.push(format!("{ip}: {reason}"));
+            } else {
+                refused.push(format!("{ip} (canonical {canonical}): {reason}"));
+            }
+        } else {
+            let canonical = canonical_ip(ip);
+            if !kept.contains(&canonical) {
+                kept.push(canonical);
+            }
+        }
+    }
+    if !resolvers.is_empty() && kept.is_empty() {
+        return Err(format!(
+            "refusing to launch the browser engine: every DNS resolver in /etc/resolv.conf is \
+             refused ({}) — use systemd-resolved (127.0.0.53) or a DNS resolver on the network",
+            refused.join(", ")
+        ));
+    }
+    Ok(kept)
+}
+
+fn system_resolvers() -> Result<Vec<String>, String> {
+    let text = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+    let kept = filter_resolvers(&parse_resolv_ips(&text))?;
+    Ok(kept.into_iter().map(resolver_cidr).collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -406,6 +493,9 @@ pub(crate) fn build_launch_plan(spec: &SandboxSpec) -> Vec<String> {
         DEFAULT_IP_DENY
     };
 
+    // x86-64 V8 calls pkey_alloc/pkey_free/pkey_mprotect, not part of
+    // @system-service in any systemd version (separate @pkey group); EPERM
+    // returns an error instead of a kill.
     let properties = [
         "DynamicUser=yes".to_owned(),
         "NoNewPrivileges=yes".to_owned(),
@@ -426,7 +516,8 @@ pub(crate) fn build_launch_plan(spec: &SandboxSpec) -> Vec<String> {
         "RestrictSUIDSGID=yes".to_owned(),
         "RestrictRealtime=yes".to_owned(),
         "LockPersonality=yes".to_owned(),
-        "SystemCallFilter=@system-service".to_owned(),
+        "SystemCallFilter=@system-service pkey_alloc pkey_free pkey_mprotect".to_owned(),
+        "SystemCallErrorNumber=EPERM".to_owned(),
         "SystemCallArchitectures=native".to_owned(),
         "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6".to_owned(),
         format!("InaccessiblePaths={inaccessible}"),
@@ -664,6 +755,9 @@ pub(crate) fn verify_port_ownership(
 /// connection from `127.0.0.1` to the task address. With the BPF filter in
 /// place the packet is dropped, so a timeout or error is expected. A
 /// successful connection means the filter is missing: fail closed.
+/// `127.0.0.1` is never in `IPAddressAllow` (task addresses live in
+/// `127.64.0.0/10` and the resolver filter refuses `127.0.0.1`), so this
+/// probe remains valid.
 pub(crate) async fn verify_network_filter(address: Ipv4Addr, port: u16) -> Result<(), String> {
     match connect_from_timeout(
         Ipv4Addr::LOCALHOST,
@@ -691,11 +785,13 @@ fn parse_systemctl_value(output: &str, key: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    if let Some(value) = trimmed.strip_prefix(&format!("{key}=")) {
-        return Some(value.trim().to_owned());
-    }
-    if !trimmed.contains('=') && !trimmed.contains('\n') {
-        return Some(trimmed.to_owned());
+    if !trimmed.contains('\n') {
+        if let Some(value) = trimmed.strip_prefix(&format!("{key}=")) {
+            return Some(value.trim().to_owned());
+        }
+        if !trimmed.contains('=') {
+            return Some(trimmed.to_owned());
+        }
     }
     for line in trimmed.lines() {
         if let Some(value) = line.trim().strip_prefix(&format!("{key}=")) {
@@ -746,6 +842,63 @@ async fn unit_active_state(unit_full: &str) -> Option<String> {
         return None;
     }
     parse_systemctl_value(&String::from_utf8_lossy(&out.stdout), "ActiveState")
+}
+
+/// Build the diagnostic appended to a CDP connection failure from the unit's
+/// `systemctl show` output (`ActiveState`, `Result`, `ExecMainCode`,
+/// `ExecMainStatus`). A `None` or not-found unit (`--collect`) means it has
+/// already disappeared.
+pub(crate) fn engine_stopped_message(show_output: Option<&str>) -> String {
+    let Some(output) = show_output else {
+        return "engine unit is gone".to_owned();
+    };
+    if parse_systemctl_value(output, "LoadState").is_some_and(|state| state == "not-found") {
+        return "engine unit is gone".to_owned();
+    }
+    if parse_systemctl_value(output, "ActiveState")
+        .is_some_and(|state| matches!(state.as_str(), "active" | "activating"))
+    {
+        return "engine is still running".to_owned();
+    }
+    match (
+        parse_systemctl_value(output, "Result"),
+        parse_systemctl_value(output, "ExecMainCode"),
+        parse_systemctl_value(output, "ExecMainStatus"),
+    ) {
+        (Some(result), Some(_code), Some(status)) => {
+            format!("engine stopped: result={result} status={status}")
+        }
+        _ => "engine unit is gone".to_owned(),
+    }
+}
+
+/// Read the unit's exit state before stopping it. Returns None when systemctl
+/// fails or the transient `--collect` unit is already gone.
+pub(crate) async fn unit_exit_state(unit_full: &str) -> Option<String> {
+    let out = tokio::time::timeout(
+        Duration::from_secs(5),
+        Command::new("systemctl")
+            .args([
+                "show",
+                "--property=LoadState",
+                "--property=ActiveState",
+                "--property=Result",
+                "--property=ExecMainCode",
+                "--property=ExecMainStatus",
+                unit_full,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 async fn stop_unit(unit_full: &str) -> bool {
@@ -883,7 +1036,17 @@ pub(crate) async fn spawn_obscura_in(
     state_dir: &str,
     env_parent: &Path,
 ) -> Result<ObscuraProcess, String> {
+    spawn_obscura_with_launch_timeout(opts, state_dir, env_parent, SYSTEMD_RUN_TIMEOUT).await
+}
+
+pub(crate) async fn spawn_obscura_with_launch_timeout(
+    opts: ObscuraSpawn,
+    state_dir: &str,
+    env_parent: &Path,
+    launch_timeout: Duration,
+) -> Result<ObscuraProcess, String> {
     let systemd_run = require_sandbox_support()?;
+    let resolvers = system_resolvers()?;
     let unit_short = resolve_unit_short(&opts.task_id)?;
     let bin = ensure_obscura_installed(state_dir)?;
     let engine_dir = bin
@@ -925,24 +1088,35 @@ pub(crate) async fn spawn_obscura_in(
         max_rss_mb: opts.max_rss_mb,
         runtime_max_secs,
         allow_private_network: opts.allow_private_network,
-        resolvers: system_resolvers(),
+        resolvers,
     };
     let args = build_launch_plan(&spec);
-    let output = Command::new(&systemd_run)
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .await;
+    let output = tokio::time::timeout(
+        launch_timeout,
+        Command::new(&systemd_run)
+            .args(&args)
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output(),
+    )
+    .await;
     // systemd-run has loaded the environment file by the time it returns;
     // remove the token immediately (and on error paths via Drop as well).
     env_file.cleanup();
     let output = match output {
-        Ok(output) => output,
-        Err(e) => {
+        Ok(Ok(output)) => output,
+        Ok(Err(e)) => {
             process.kill().await;
             return Err(format!("run systemd-run for {unit_short}: {e}"));
+        }
+        Err(_) => {
+            process.kill().await;
+            return Err(format!(
+                "systemd-run for {unit_short} timed out after {launch_timeout:?}; stopped the \
+                 browser unit"
+            ));
         }
     };
     if !output.status.success() {

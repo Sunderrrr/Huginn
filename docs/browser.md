@@ -116,7 +116,8 @@ capability bounds (`CapabilityBoundingSet=` / `AmbientCapabilities=`),
 `PrivateTmp=yes`, `PrivateDevices=yes`, kernel/control-group/hostname/clock
 protection, `RestrictNamespaces=yes`, `RestrictSUIDSGID=yes`,
 `RestrictRealtime=yes`, `LockPersonality=yes`,
-`SystemCallFilter=@system-service`, `SystemCallArchitectures=native`,
+`SystemCallFilter=@system-service pkey_alloc pkey_free pkey_mprotect`,
+`SystemCallArchitectures=native`,
 `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`, `TasksMax=256`,
 `KillMode=control-group`, `MemoryMax` (from `HUGINN_BROWSER_MAX_RSS_MB`,
 default 512 MB) and `MemorySwapMax=0`. `MemoryDenyWriteExecute` is
@@ -134,17 +135,21 @@ from `127.0.0.1` to the task address with a 300 ms timeout. With the filter
 active the packet is dropped, and a timeout or error is expected. If the
 connection succeeds, the filter is not active: the worker stops the unit and
 fails the task. By default the unit may reach the public internet plus its own
-`/32` address and the resolvers from `/etc/resolv.conf`. Loopback outside that
-`/32`, private, link-local, shared and cloud-metadata ranges are denied. An
-operator can opt in locally through the root-only `worker.json` field
-`browser_allow_private_network` (default `false`, changed with `huginn-worker
-set-browser-allow-private-network true --state-dir ...`, applies to the next
-browser task, and the hub cannot change it). In that mode `IPAddressDeny`
-keeps only `127.0.0.0/8 ::1/128 0.0.0.0/8 169.254.0.0/16 100.100.100.200/32
-fd00:ec2::254/128 fd20:ce::254/128` denied, so the machine's private address
-is reachable while loopback outside the task's own address and cloud metadata
-stay blocked. `HUGINN_BROWSER_ALLOW_PRIVATE_NETWORK` is no longer read. The
-worker warns at startup if it is still set.
+`/32` address and the resolvers from `/etc/resolv.conf`. Resolvers such as
+127.0.0.1, ::1, 0.0.0.0, ::, 169.254.0.0/16, fe80::/10 and cloud metadata
+addresses are refused (systemd-resolved's 127.0.0.53 and 127.0.0.54 are kept),
+and a task fails before launch when every resolver in `/etc/resolv.conf` is
+refused: use systemd-resolved or a DNS resolver on the network. Loopback
+outside that `/32`, private, link-local, shared and cloud-metadata ranges are
+denied. An operator can opt in locally through the root-only `worker.json`
+field `browser_allow_private_network` (default `false`, changed with
+`huginn-worker set-browser-allow-private-network true --state-dir ...`, applies
+to the next browser task, and the hub cannot change it). In that mode
+`IPAddressDeny` keeps only `127.0.0.0/8 ::1/128 0.0.0.0/8 169.254.0.0/16
+100.100.100.200/32 fd00:ec2::254/128 fd20:ce::254/128` denied, so the machine's
+private address is reachable while loopback outside the task's own address and
+cloud metadata stay blocked. `HUGINN_BROWSER_ALLOW_PRIVATE_NETWORK` is no
+longer read. The worker warns at startup if it is still set.
 
 Known limits of this policy:
 
@@ -192,7 +197,8 @@ The hub's validator is the canonical gate: a step it rejects comes back as a
 - **Sandboxed per-task engine**: each task runs in a transient systemd unit
   with `DynamicUser=yes`, no capabilities, `NoNewPrivileges=yes`,
   `ProtectSystem=strict`, kernel/control-group/clock/hostname protection,
-  `SystemCallFilter=@system-service`, a private `/proc`, private devices,
+  `SystemCallFilter=@system-service pkey_alloc pkey_free pkey_mprotect`, a
+  private `/proc`, private devices,
   private `/tmp` and `/var/tmp`, and `KillMode=control-group`. A page that
   exploits the engine is an unprivileged dynamic user with `CapEff` 0, not
   root. The worker config/state is inaccessible and only the engine's version

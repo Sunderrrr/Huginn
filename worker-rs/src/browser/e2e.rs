@@ -193,6 +193,27 @@ fn browser_task(steps: serde_json::Value, timeout: u64) -> Task {
     }
 }
 
+/// A blocked navigation must fail in the navigate step itself (or hit the
+/// task timeout), not because the engine never started or the sandbox broke.
+fn assert_navigate_blocked(result: &crate::hubclient::TaskResult, context: &str) {
+    assert!(
+        result.error.contains("(navigate) failed") || result.status == "timeout",
+        "{context}: expected a navigate step failure or timeout, got status={} error={}",
+        result.status,
+        result.error
+    );
+    assert!(
+        !result.error.contains("cdp connect"),
+        "{context}: failure must not be a CDP connection error: {}",
+        result.error
+    );
+    assert!(
+        !result.error.contains("sandbox"),
+        "{context}: failure must not be a sandbox error: {}",
+        result.error
+    );
+}
+
 /// One `step N (action): detail` line of a task result, or None.
 fn step_line(stdout: &str, position: usize, action: &str) -> Option<String> {
     stdout
@@ -302,20 +323,24 @@ async fn e2e_install_drives_every_step_and_cleans_up() {
         .expect("write worker state");
     };
 
-    // ---- default mode: private and loopback services are unreachable ----
+    // Positive witness: a short network-free task succeeds before the
+    // unreachable-address cases, so a dead engine cannot pass them.
     write_state(false);
+    let witness = json!([{ "action": "eval", "js": "1+1" }]);
+    let result = super::run_browser_task(&browser_task(witness, 15), &state_dir).await;
+    assert_eq!(
+        result.status, "succeeded",
+        "the engine must run a short network-free task: error: {} | stdout: {}",
+        result.error, result.stdout
+    );
+
+    // ---- default mode: private and loopback services are unreachable ----
     let blocked_private = json!([{ "action": "navigate", "url": page_url }]);
     let result = super::run_browser_task(&browser_task(blocked_private, 15), &state_dir).await;
-    assert_ne!(
-        result.status, "succeeded",
-        "private address must be unreachable by default: {result:?}"
-    );
+    assert_navigate_blocked(&result, "private address");
     let blocked_loopback = json!([{ "action": "navigate", "url": loopback_url }]);
     let result = super::run_browser_task(&browser_task(blocked_loopback, 15), &state_dir).await;
-    assert_ne!(
-        result.status, "succeeded",
-        "127.0.0.1 must be unreachable by default: {result:?}"
-    );
+    assert_navigate_blocked(&result, "127.0.0.1");
     assert_no_obscura_units("after default-mode blocked navigations").await;
     wait_no_obscura_pids("after default-mode blocked navigations").await;
 
@@ -323,10 +348,7 @@ async fn e2e_install_drives_every_step_and_cleans_up() {
     write_state(true);
     let allowed_loopback = json!([{ "action": "navigate", "url": loopback_url }]);
     let result = super::run_browser_task(&browser_task(allowed_loopback, 5), &state_dir).await;
-    assert_ne!(
-        result.status, "succeeded",
-        "127.0.0.1 must stay unreachable even when private networking is allowed: {result:?}"
-    );
+    assert_navigate_blocked(&result, "127.0.0.1 with private networking allowed");
     assert_no_obscura_units("after loopback blocked navigation").await;
     wait_no_obscura_pids("after loopback blocked navigation").await;
 
