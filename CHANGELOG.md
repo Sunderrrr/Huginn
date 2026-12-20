@@ -7,6 +7,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Security
+- **Audit log tampering is now detectable even if the whole database is
+  rewritten.** The hub prints short anchor lines off the database at startup,
+  every 15 minutes, and after sensitive events. Send those lines to another
+  machine over SSH and keep them there. Run `huginn-hub audit check-anchors
+  <file|->` to compare the anchors with the database and verify the chain.
+  After restoring a backup, keep the old anchor file and start a new one.
 - **Audit log tampering by changing an event date or deleting the newest rows
   is now detected.** The audit page shows the reason when the chain does not
   verify. Older audit entries remain valid, but their date is not protected.

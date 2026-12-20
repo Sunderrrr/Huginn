@@ -34,6 +34,79 @@ use routes::worker::WorkerState;
 use services::metrics::Metrics;
 use services::task_events::TaskEvents;
 
+fn cli_database_url() -> Option<String> {
+    ["HUGINN_DATABASE_URL", "DATABASE_URL"]
+        .into_iter()
+        .find_map(|name| {
+            std::env::var(name)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        })
+}
+
+/// `audit check-anchors <file>`: read-only verification against PostgreSQL.
+async fn run_check_anchors(file: &str) -> i32 {
+    let text = match services::audit_anchor::read_anchor_source(file) {
+        Ok(text) => text,
+        Err(e) => {
+            eprintln!("huginn-hub: cannot read {file}: {e}");
+            return 2;
+        }
+    };
+    let parsed = services::audit_anchor::parse_anchor_lines(&text);
+    if parsed.entries.is_empty() {
+        eprintln!("huginn-hub: no audit anchors found in {file}");
+        return 2;
+    }
+    if parsed.malformed > 0 {
+        println!("malformed anchors: {}", parsed.malformed);
+    }
+    let Some(url) = cli_database_url() else {
+        eprintln!("huginn-hub: HUGINN_DATABASE_URL is not set");
+        return 2;
+    };
+    let pool = match db::connect(&url, 2).await {
+        Ok(pool) => pool,
+        Err(e) => {
+            eprintln!("huginn-hub: database connection failed: {e}");
+            return 2;
+        }
+    };
+    let outcome = match services::audit_anchor::check_anchors_text(&pool, &text).await {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            eprintln!("huginn-hub: {e}");
+            return 2;
+        }
+    };
+    match outcome {
+        services::audit_anchor::CheckAnchorsOutcome::NoAnchors => {
+            eprintln!("huginn-hub: no audit anchors found in {file}");
+            2
+        }
+        services::audit_anchor::CheckAnchorsOutcome::Report(report) => {
+            println!(
+                "anchors: {} checked, {} malformed",
+                report.anchors, report.malformed
+            );
+            if let Some(bad) = &report.first_bad {
+                println!("{bad}");
+            }
+            if let Some(chain) = &report.chain_error {
+                println!("{chain}");
+            }
+            let code = report.exit_code();
+            if code == 0 {
+                println!(
+                    "ok: {} anchors match and the audit chain is intact",
+                    report.anchors
+                );
+            }
+            code
+        }
+    }
+}
+
 /// `GET /healthz` (meta endpoint of the Python hub).
 async fn healthz() -> Json<serde_json::Value> {
     Json(json!({"status": "ok"}))
@@ -41,6 +114,19 @@ async fn healthz() -> Json<serde_json::Value> {
 
 #[tokio::main]
 async fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.as_slice() {
+        [] => {}
+        [cmd, sub, file] if cmd == "audit" && sub == "check-anchors" => {
+            let code = run_check_anchors(file).await;
+            std::process::exit(code);
+        }
+        _ => {
+            eprintln!("usage: huginn-hub [audit check-anchors <file|->]");
+            std::process::exit(2);
+        }
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -76,6 +162,13 @@ async fn main() {
         eprintln!("huginn-hub: migrations failed: {e}");
         std::process::exit(1);
     }
+
+    tokio::spawn(services::audit_anchor::run_anchor_loop(
+        pool.clone(),
+        services::audit_anchor::write_stdout_line,
+        Utc::now,
+        services::audit_anchor::AnchorTiming::default(),
+    ));
 
     bootstrap_admin(&pool, &config).await;
     ensure_settings(&pool, &config).await;

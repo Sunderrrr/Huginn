@@ -141,8 +141,12 @@ TOKEN=$(curl -sk -X POST https://$HUGINN_DOMAIN/api/auth/login \
   -H 'content-type: application/json' \
   -d '{"username":"admin","password":"<your-admin-password>"}' | jq -r .access_token)
 curl -sk https://$HUGINN_DOMAIN/api/audit/verify -H "authorization: Bearer $TOKEN"
-# {"intact": true}
+# {"intact":true,"rows":12,"legacy_rows":0,"head_hash":"…","last_id":12}
 ```
+
+A broken chain gives `"intact":false` with a `reason` and the id of the row. A
+person who can write to the database can still rewrite the whole chain. See
+[audit anchors](security.md#audit-anchors) to detect this.
 
 ## Kubernetes
 
