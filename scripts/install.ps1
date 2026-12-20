@@ -21,12 +21,13 @@
 # (C:\ProgramData\Huginn\worker.json), the enrollment is NOT redone — the
 # script only repairs the service. The identity is preserved.
 #
-# If the hub uses a private CA, the installer fetches the hub's CA root
-# (trust-on-first-use) and installs it into the Windows trust store. That
-# first fetch is done with the TLS validation DISABLED, so the certificate
-# it returns is not proof of the hub's identity on its own. Pass
-# -CaSha256 <fingerprint> to pin the root: the fetched certificate must then
-# match the fingerprint you obtained through a trusted channel.
+# If the hub uses a private CA, the installer fetches the hub's CA root only
+# after a real certificate verification error. The CA is kept in the worker
+# state directory (hub-ca.crt, SYSTEM and Administrators only) and passed to
+# the worker via HUB_CA_CERT; it is NEVER added to the Windows trust store.
+# Because that first fetch skips TLS validation, pass -CaSha256 <fingerprint>
+# (obtained over a trusted channel) so the fetched certificate must match it.
+# -InsecureTrustOnFirstUse accepts the first CA seen instead, with a warning.
 #
 # Parameters:
 #   HUB_URL   (required) base URL of the hub, e.g. https://172.16.2.5
@@ -34,8 +35,11 @@
 #             the node has no identity yet)
 #   Name      (optional) friendly VM name (defaults to the hostname)
 #   BinDir    (optional) install directory (default C:\Program Files\Huginn)
-#   CaSha256  (optional) expected SHA-256 of the hub's CA root, as published
-#             by the hub. When given, the fetched CA must match it.
+#   CaSha256  (required for a private hub CA unless -InsecureTrustOnFirstUse)
+#             expected SHA-256 of the hub CA root in DER form, as published by
+#             the hub. When given, the fetched CA must match it.
+#   InsecureTrustOnFirstUse (optional) accept an unpinned hub CA on first use,
+#             with a warning; does not authenticate the hub.
 
 param(
     [Parameter(Mandatory = $true)]
@@ -46,6 +50,7 @@ param(
     [string]$Name = "",
     [string]$BinDir = "C:\Program Files\Huginn",
     [string]$CaSha256 = "",
+    [switch]$InsecureTrustOnFirstUse,
 
     [ValidateSet("", "whitelist", "custom", "unrestricted")]
     [string]$MaxExecMode = ""
@@ -59,6 +64,7 @@ $StateDir = "C:\ProgramData\Huginn"
 # a service and needs it after the installation. The enrollment passes the
 # path, the worker stores it in its state, and the service inherits it.
 $HubCaFile = Join-Path $StateDir "hub-ca.crt"
+$HubCaValidationCert = $null
 $StateFile = Join-Path $StateDir "worker.json"
 $DownloadTimeoutSec = 120
 $PowerShellReleaseApi = "https://api.github.com/repos/PowerShell/PowerShell/releases/latest"
@@ -81,40 +87,35 @@ function Fail([string]$msg) {
 }
 
 function Invoke-WebRequestAllowUntrustedCertificate {
-    # PowerShell 6+ web cmdlets go through HttpClient, and
-    # ServicePointManager.ServerCertificateValidationCallback does not affect
-    # them: the supported per-request switch is -SkipCertificateCheck. The
-    # callback is kept for Windows PowerShell 5.1, which still uses
-    # ServicePointManager.
+    # Used only to fetch the hub CA before it can be verified. The requests
+    # that follow are validated against that CA and the hub hostname.
     param(
         [Parameter(Mandatory = $true)]
         [hashtable]$RequestParameters
     )
 
-    if ($PSVersionTable.PSVersion.Major -ge 6) {
-        $RequestParameters["SkipCertificateCheck"] = $true
-        return Invoke-WebRequest @RequestParameters
+    if ($PSVersionTable.PSVersion.Major -lt 6) {
+        Fail ("PowerShell 7 was installed; re-run this script with pwsh to verify a private hub CA " +
+              "(PowerShell 5.1 cannot fetch it without SkipCertificateCheck)")
     }
-
-    $previousCallback = [Net.ServicePointManager]::ServerCertificateValidationCallback
-    try {
-        [Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
-        return Invoke-WebRequest @RequestParameters
-    }
-    finally {
-        [Net.ServicePointManager]::ServerCertificateValidationCallback = $previousCallback
-    }
+    $RequestParameters["SkipCertificateCheck"] = $true
+    return Invoke-WebRequest @RequestParameters
 }
 
 # Downloads to a sibling .part file and returns its path. The caller removes
 # it on any failure, so a truncated download is never mistaken for a complete
 # one and never replaces a working binary. The timeout is a parameter (not a
 # script-level variable) so the function stands on its own.
-function Save-Download([string]$Uri, [string]$OutFile, [int]$TimeoutSec = 120) {
+function Save-Download([string]$Uri, [string]$OutFile, [int]$TimeoutSec = 120, [switch]$Hub) {
     $part = "$OutFile.part"
     try {
         if (Test-Path $part) { Remove-Item $part -Force -ErrorAction SilentlyContinue }
-        Invoke-WebRequest -Uri $Uri -OutFile $part -UseBasicParsing -TimeoutSec $TimeoutSec
+        if ($Hub) {
+            $null = Invoke-HubWebRequest -Uri $Uri -OutFile $part -TimeoutSec $TimeoutSec
+        }
+        else {
+            $null = Invoke-WebRequest -Uri $Uri -OutFile $part -UseBasicParsing -TimeoutSec $TimeoutSec
+        }
         if (-not (Test-Path $part)) {
             Fail "the download produced no file: $Uri"
         }
@@ -127,6 +128,133 @@ function Save-Download([string]$Uri, [string]$OutFile, [int]$TimeoutSec = 120) {
     catch {
         if (Test-Path $part) { Remove-Item $part -Force -ErrorAction SilentlyContinue }
         throw
+    }
+}
+
+# Compiles the TLS helper only when a private hub CA is used: Windows
+# PowerShell 5.1 must keep working against a public hub.
+function Initialize-HubTls {
+    if ($PSVersionTable.PSVersion.Major -lt 6) {
+        Fail ("PowerShell 7 was installed; re-run this script with pwsh to verify a private hub CA " +
+              "(PowerShell 5.1 cannot build a custom trust chain for it)")
+    }
+    if ('Huginn.HubTls' -as [type]) { return }
+    $null = Add-Type -TypeDefinition @'
+using System;
+using System.Net.Http;
+using System.Net.Security;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+
+namespace Huginn {
+    public static class HubTls {
+        public static bool Validate(
+            X509Certificate2 cert,
+            X509Chain presented,
+            SslPolicyErrors errors,
+            X509Certificate2 ca) {
+            if (cert == null || ca == null) {
+                return false;
+            }
+            if (((int)errors & ~(int)SslPolicyErrors.RemoteCertificateChainErrors) != 0) {
+                return false;
+            }
+            using (X509Chain chain = new X509Chain()) {
+                chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
+                chain.ChainPolicy.CustomTrustStore.Add(ca);
+                chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+                chain.ChainPolicy.VerificationFlags = X509VerificationFlags.NoFlag;
+                if (presented != null) {
+                    for (int i = 1; i < presented.ChainElements.Count; i++) {
+                        X509Certificate2 intermediate = presented.ChainElements[i].Certificate;
+                        if (intermediate != null) {
+                            chain.ChainPolicy.ExtraStore.Add(intermediate);
+                        }
+                    }
+                }
+                chain.ChainPolicy.ApplicationPolicy.Add(new Oid("1.3.6.1.5.5.7.3.1"));
+                return chain.Build(cert);
+            }
+        }
+
+        public static HttpClient CreateClient(X509Certificate2 ca, int timeoutSec) {
+            HttpClientHandler handler = new HttpClientHandler();
+            handler.ServerCertificateCustomValidationCallback = delegate (
+                HttpRequestMessage request,
+                X509Certificate2 certificate,
+                X509Chain chain,
+                SslPolicyErrors errors) {
+                return Validate(certificate, chain, errors, ca);
+            };
+            HttpClient client = new HttpClient(handler);
+            client.Timeout = TimeSpan.FromSeconds(timeoutSec);
+            return client;
+        }
+    }
+}
+'@
+}
+
+# Validates a server certificate against THIS hub CA only (CustomRootTrust)
+# and rejects any policy error other than the expected chain error from an
+# untrusted root. In particular a hostname mismatch is refused.
+function Test-HubServerCertificate {
+    param(
+        [System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate,
+        [System.Net.Security.SslPolicyErrors]$SslPolicyErrors,
+        [System.Security.Cryptography.X509Certificates.X509Certificate2]$CaCertificate
+    )
+    Initialize-HubTls
+    return [Huginn.HubTls]::Validate($Certificate, $null, $SslPolicyErrors, $CaCertificate)
+}
+
+function New-HubHttpClient {
+    param(
+        [System.Security.Cryptography.X509Certificates.X509Certificate2]$CaCertificate,
+        [int]$TimeoutSec = 30
+    )
+    Initialize-HubTls
+    return [Huginn.HubTls]::CreateClient($CaCertificate, $TimeoutSec)
+}
+
+# Uses the validated hub CA client when one was fetched; otherwise normal
+# Invoke-WebRequest (public hub or an old install trusted by the OS store).
+function Invoke-HubWebRequest {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Uri,
+        [string]$OutFile = "",
+        [int]$TimeoutSec = 30,
+        [System.Security.Cryptography.X509Certificates.X509Certificate2]$CaCertificate = $null
+    )
+    if (-not $CaCertificate) { $CaCertificate = $HubCaValidationCert }
+    if (-not $CaCertificate) {
+        if ($OutFile) {
+            return Invoke-WebRequest -Uri $Uri -OutFile $OutFile -UseBasicParsing -TimeoutSec $TimeoutSec
+        }
+        return Invoke-WebRequest -Uri $Uri -UseBasicParsing -TimeoutSec $TimeoutSec
+    }
+    $client = New-HubHttpClient -CaCertificate $CaCertificate -TimeoutSec $TimeoutSec
+    try {
+        $response = $client.GetAsync($Uri).GetAwaiter().GetResult()
+        try {
+            $null = $response.EnsureSuccessStatusCode()
+            $bytes = $response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+            if ($OutFile) {
+                [System.IO.File]::WriteAllBytes($OutFile, $bytes)
+                return [pscustomobject]@{ Content = $null; StatusCode = [int]$response.StatusCode }
+            }
+            return [pscustomobject]@{
+                Content = [System.Text.Encoding]::UTF8.GetString($bytes)
+                StatusCode = [int]$response.StatusCode
+            }
+        }
+        finally {
+            $response.Dispose()
+        }
+    }
+    finally {
+        $client.Dispose()
     }
 }
 
@@ -337,7 +465,7 @@ function Test-IsCertificateTrustError {
     return $false
 }
 
-# --- TLS trust (trust-on-first-use for a hub behind a private CA) ---
+# --- TLS trust (private hub CA kept in the state directory, never the OS store) ---
 function Ensure-HubTrust {
     if ($HUB_URL -match '^http://') { return }
 
@@ -352,38 +480,56 @@ function Ensure-HubTrust {
         $healthCheckError = $_.Exception.Message
     }
 
-    Log "the hub certificate is not trusted ($healthCheckError); fetching its CA root"
+    if ($PSVersionTable.PSVersion.Major -lt 6) {
+        Fail ("PowerShell 7 was installed; re-run this script with pwsh to use a private hub CA " +
+              "(PowerShell 5.1 cannot verify it against a custom CA)")
+    }
+
+    if (-not $CaSha256 -and -not $InsecureTrustOnFirstUse) {
+        Fail ("-CaSha256 is required when the hub's certificate is not trusted. " +
+              "On the hub machine, get the fingerprint with: " +
+              "sed '/-----/d' deploy/certs/huginn-ca.crt | base64 -d | sha256sum ; " +
+              "then pass -CaSha256 <fingerprint>, or pass -InsecureTrustOnFirstUse " +
+              "to accept the first CA seen (with a warning)")
+    }
     if (-not $CaSha256) {
-        Log "WARNING: this CA is fetched over a connection whose certificate was NOT verified."
-        Log "         It is therefore not proof of the hub's identity: a man-in-the-middle could"
-        Log "         substitute its own root. Pass -CaSha256 <fingerprint> (obtained over a"
-        Log "         trusted channel) to pin the hub's real CA."
+        Log "WARNING: -InsecureTrustOnFirstUse: the hub CA is fetched over a connection whose certificate is NOT verified"
+        Log "         a man-in-the-middle could substitute its own root; pass -CaSha256 <fingerprint> instead"
     }
+
+    Log "the hub certificate is not trusted ($healthCheckError); fetching its CA root"
     $caUrl = "$HUB_URL/caddy-root.crt"
-
+    $caTemp = "$HubCaFile.part"
+    $cert = $null
     try {
-        # The validation is bypassed for this one request: the CA is the thing
-        # we are trying to establish trust in. It is checked against
-        # -CaSha256 when the caller pinned it.
-        Invoke-WebRequestAllowUntrustedCertificate -RequestParameters @{
-            Uri             = $caUrl
-            OutFile         = $HubCaFile
-            UseBasicParsing = $true
-            TimeoutSec      = 10
+        Remove-Item -LiteralPath $caTemp -Force -ErrorAction SilentlyContinue
+        try {
+            Invoke-WebRequestAllowUntrustedCertificate -RequestParameters @{
+                Uri             = $caUrl
+                OutFile         = $caTemp
+                UseBasicParsing = $true
+                TimeoutSec      = 10
+            } | Out-Null
         }
-    }
-    catch {
-        Remove-Item $HubCaFile -Force -ErrorAction SilentlyContinue
-        Fail "could not fetch the hub CA from ${caUrl}: $($_.Exception.Message)"
-    }
+        catch {
+            Fail "could not fetch the hub CA from ${caUrl}: $($_.Exception.Message)"
+        }
+        if (-not (Test-Path -LiteralPath $caTemp -PathType Leaf)) {
+            Fail "the fetched hub CA file is missing: $caUrl"
+        }
+        $caContent = Get-Content -LiteralPath $caTemp -Raw
+        $beginCount = ([regex]::Matches($caContent, '-----BEGIN CERTIFICATE-----')).Count
+        $endCount = ([regex]::Matches($caContent, '-----END CERTIFICATE-----')).Count
+        if ($beginCount -ne 1 -or $endCount -ne 1) {
+            Fail "the fetched hub CA must contain exactly one PEM certificate (got $beginCount BEGIN / $endCount END)"
+        }
 
-    try {
-        $caContent = Get-Content $HubCaFile -Raw
-        if ($caContent -notmatch 'BEGIN CERTIFICATE') {
+        $match = [regex]::Match($caContent, "-----BEGIN CERTIFICATE-----(?<body>[^-]+)-----END CERTIFICATE-----", "Singleline")
+        if (-not $match.Success) {
             Fail "the fetched CA does not look like a PEM certificate"
         }
-
-        $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($HubCaFile)
+        $der = [Convert]::FromBase64String(($match.Groups["body"].Value -replace "\s", ""))
+        $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList @(,$der)
         if ($CaSha256) {
             $actual = ([System.Security.Cryptography.SHA256]::Create().ComputeHash($cert.RawData) |
                 ForEach-Object { $_.ToString("x2") }) -join ""
@@ -396,36 +542,37 @@ function Ensure-HubTrust {
             Log "hub CA accepted on trust (no fingerprint pinned)"
         }
 
+        # Write the verified DER as canonical PEM: the worker must read exactly
+        # what was checked, not the bytes received over the unverified fetch.
+        $b64 = [Convert]::ToBase64String($cert.RawData)
+        $pemLines = for ($offset = 0; $offset -lt $b64.Length; $offset += 64) {
+            $b64.Substring($offset, [Math]::Min(64, $b64.Length - $offset))
+        }
+        $canonicalPem = "-----BEGIN CERTIFICATE-----`n" + ($pemLines -join "`n") + "`n-----END CERTIFICATE-----`n"
+        [System.IO.File]::WriteAllText($caTemp, $canonicalPem, [System.Text.UTF8Encoding]::new($false))
+
         # Same lock-down as the state directory: the CA file is read by the
         # service (LocalSystem), by SYSTEM and the administrators only.
-        Protect-Path -Path $HubCaFile -What "the hub CA file $HubCaFile"
+        Protect-Path -Path $caTemp -What "the hub CA file $caTemp"
 
-        $store = New-Object System.Security.Cryptography.X509Certificates.X509Store("Root", "LocalMachine")
         try {
-            $store.Open("ReadWrite")
-            $store.Add($cert)
+            Invoke-HubWebRequest -Uri "$HUB_URL/healthz" -TimeoutSec 10 -CaCertificate $cert | Out-Null
         }
-        finally {
-            $store.Close()
+        catch {
+            Fail "the hub is still not trusted with its CA: $($_.Exception.Message)"
         }
-        Log "hub CA installed into the LocalMachine Root trust store"
-        Log "hub CA kept at $HubCaFile (the worker is given that path)"
-    }
-    catch {
-        Remove-Item $HubCaFile -Force -ErrorAction SilentlyContinue
-        throw
-    }
 
-    # The hub must now answer with a normal certificate validation.
-    try {
-        Invoke-WebRequest -Uri "$HUB_URL/healthz" -UseBasicParsing -TimeoutSec 10 | Out-Null
+        [System.IO.File]::Move($caTemp, $HubCaFile, $true)
+        Log "hub CA kept at $HubCaFile (validated against this CA and hostname; the worker is given that path)"
+        return $cert
     }
     catch {
-        Fail "the hub is still not trusted after installing its CA: $($_.Exception.Message)"
+        Remove-Item -LiteralPath $caTemp -Force -ErrorAction SilentlyContinue
+        throw
     }
 }
 
-Ensure-HubTrust
+$HubCaValidationCert = Ensure-HubTrust
 
 $base = "$HUB_URL/dist"
 $asset = "huginn-worker-windows-$arch.exe"
@@ -436,7 +583,7 @@ $binaryPath = Join-Path $BinDir $BinaryName
 # --- Fetch the manifest first: it tells us what the hub actually publishes ---
 Log "fetching the manifest from $checksumUrl"
 try {
-    $checksumsContent = (Invoke-WebRequest -Uri $checksumUrl -UseBasicParsing -TimeoutSec 30).Content
+    $checksumsContent = (Invoke-HubWebRequest -Uri $checksumUrl -TimeoutSec 30).Content
 }
 catch {
     Fail "could not fetch $checksumUrl : $($_.Exception.Message)"
@@ -455,7 +602,7 @@ if (-not $expectedHash) {
 
 # --- Download the binary ---
 Log "downloading $asset from $base"
-$newPath = Save-Download -Uri $binaryUrl -OutFile "$binaryPath.new" -TimeoutSec $DownloadTimeoutSec
+$newPath = Save-Download -Uri $binaryUrl -OutFile "$binaryPath.new" -TimeoutSec $DownloadTimeoutSec -Hub
 
 try {
     # --- Verify the checksum before the file goes anywhere near the install ---
@@ -533,7 +680,7 @@ else {
     # The worker keeps this path in its state, so the service (LocalSystem)
     # trusts the same CA after the installation.
     if (Test-Path $HubCaFile) {
-        $env:HUGINN_CA_CERT = $HubCaFile
+        $env:HUB_CA_CERT = $HubCaFile
     }
 
     try {

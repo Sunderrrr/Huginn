@@ -32,18 +32,21 @@ Open `https://<HUGINN_DOMAIN>/` and sign in with the bootstrap admin from your
 env file. The first login requires enrolling a second factor (TOTP). The hub
 refuses to start in production with placeholder secrets.
 
-Enroll a VM from the dashboard (Fleet → Add VM) to get a one-time token, then
-run on the machine:
+Enroll a VM from the dashboard (Fleet → Add VM) to get a one-time token and
+the verified install command (with the script and hub CA fingerprints filled
+in), then run on the machine as root or inside `sudo bash`:
 
 ```bash
-curl -fsSLk https://<HUGINN_DOMAIN>/install.sh | HUB_URL=https://<HUGINN_DOMAIN> TOKEN=<token> bash
+( tmp=$(mktemp) && trap 'rm -f "$tmp"' EXIT && curl -fsSLk https://<HUGINN_DOMAIN>/install.sh -o "$tmp" && printf '%s  %s\n' '<install-sha256>' "$tmp" | sha256sum -c - && HUB_URL=https://<HUGINN_DOMAIN> TOKEN=<token> CA_SHA256=<ca-sha256> bash "$tmp" )
 ```
 
-The installer downloads the worker binary from the hub itself, verifies its
+The command checks the installer's SHA-256 before running it and never executes
+it on a mismatch; omit `CA_SHA256` when the hub uses a public certificate. The
+installer downloads the worker binary from the hub itself, verifies its
 SHA-256, installs a systemd unit and registers the machine. The VM appears as
 PENDING and cannot receive tasks until you approve it. If the hub serves a
-certificate the machine does not trust, the installer fetches the hub's CA and
-installs it (trust on first use).
+private CA, the installer validates the hub against the pinned CA fingerprint
+and keeps the CA in the worker state directory.
 
 ## Repository layout
 

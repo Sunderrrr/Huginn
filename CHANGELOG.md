@@ -7,6 +7,30 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Security
+- **The dashboard install and uninstall commands now pin the scripts and the
+  hub CA fingerprint.** The browser reads `/install.sh`, `/install.ps1`, the
+  uninstallers and `/caddy-root.crt` from its own origin, hashes the script
+  bytes and the CA certificate (DER form) with `crypto.subtle`, and only shows
+  a command that checks the downloaded script's SHA-256 before running it:
+  Linux downloads to a temporary file and stops on a mismatch, Windows uses
+  `-SkipCertificateCheck` with `Get-FileHash` and stops on a mismatch, and the
+  installer commands pass the CA fingerprint (`CA_SHA256` / `-CaSha256`). If
+  `/caddy-root.crt` is absent (public certificate) the CA pin is omitted; any
+  other failure, an HTML SPA response or missing `crypto.subtle` shows an error
+  instead of an unprotected command, and the fetch is aborted when the dialog
+  closes. The origin, token and fingerprints are validated before display.
+- **The worker installers now verify the hub CA fingerprint and no longer add
+  it to the operating system trust store.** `install.sh` requires `CA_SHA256`
+  and `install.ps1` requires `-CaSha256` whenever the hub CA is not already
+  trusted; the fingerprint is the SHA-256 of the CA certificate in DER form.
+  The CA is fetched only on a real certificate error, must contain exactly one
+  certificate, and on a mismatch the install stops before downloading anything
+  or using the enrollment token. Explicit `INSECURE_TRUST_ON_FIRST_USE=1` /
+  `-InsecureTrustOnFirstUse` accepts an unpinned CA with a warning. The CA is
+  kept root-only as `hub-ca.crt` in the state directory and passed to the
+  worker through `HUB_CA_CERT`, including for self-updates; existing
+  installations whose CA is in the OS store keep working, and the uninstallers
+  still remove it from that store.
 - **Audit log tampering is now detectable even if the whole database is
   rewritten.** The hub prints short anchor lines off the database at startup,
   every 15 minutes, and after sensitive events. Send those lines to another

@@ -78,12 +78,22 @@ impl Updater {
     /// NewUpdater builds an Updater whose HTTP client validates every redirect
     /// hop against the allowlist.
     pub fn new(allowed_domains: Vec<String>, restart: Option<Hook>, health: Option<Hook>) -> Self {
-        Self {
-            http: validating_client(&allowed_domains),
+        Self::try_new(allowed_domains, restart, health, None).expect("build update HTTP client")
+    }
+
+    /// Like new, with an optional CA certificate for a hub behind a private CA.
+    pub fn try_new(
+        allowed_domains: Vec<String>,
+        restart: Option<Hook>,
+        health: Option<Hook>,
+        ca_cert_path: Option<&str>,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            http: validating_client(&allowed_domains, ca_cert_path)?,
             allowed_domains,
             restart,
             health,
-        }
+        })
     }
 
     /// Alternate constructor mirroring Go's struct literal override of the
@@ -369,18 +379,29 @@ fn map_reqwest(e: reqwest::Error) -> Error {
     Error::Msg(e.to_string())
 }
 
-fn validating_client(allowed: &[String]) -> reqwest::Client {
+fn validating_client(
+    allowed: &[String],
+    ca_cert_path: Option<&str>,
+) -> Result<reqwest::Client, Error> {
     let allowed: Arc<[String]> = allowed.iter().cloned().collect();
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .timeout(DOWNLOAD_TIMEOUT)
         .redirect(reqwest::redirect::Policy::custom(
             move |attempt| match validate_host(attempt.url(), &allowed) {
                 Ok(()) => attempt.follow(),
                 Err(err) => attempt.error(err),
             },
-        ))
+        ));
+    if let Some(path) = ca_cert_path {
+        let pem = std::fs::read(path)
+            .map_err(|e| Error::msg(format!("read hub CA certificate {path}: {e}")))?;
+        let cert = reqwest::Certificate::from_pem(&pem)
+            .map_err(|e| Error::msg(format!("invalid hub CA certificate {path}: {e}")))?;
+        builder = builder.add_root_certificate(cert);
+    }
+    builder
         .build()
-        .expect("build update HTTP client")
+        .map_err(|e| Error::msg(format!("build update HTTP client: {e}")))
 }
 
 async fn read_capped(resp: &mut reqwest::Response, cap: usize) -> Result<Vec<u8>, reqwest::Error> {
@@ -510,12 +531,17 @@ mod tests {
 
     struct TestTlsServer {
         url: String,
+        pem: String,
         handle: tokio::task::JoinHandle<()>,
     }
 
     impl TestTlsServer {
         fn url(&self) -> &str {
             &self.url
+        }
+
+        fn localhost_url(&self) -> String {
+            self.url.replacen("127.0.0.1", "localhost", 1)
         }
     }
 
@@ -550,6 +576,7 @@ mod tests {
 
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
             .expect("self-signed cert");
+        let cert_pem = certified.cert.pem();
         let cert = certified.cert.der().clone();
         let key =
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
@@ -607,6 +634,7 @@ mod tests {
         });
         TestTlsServer {
             url: format!("https://127.0.0.1:{port}"),
+            pem: cert_pem,
             handle,
         }
     }
@@ -706,6 +734,38 @@ mod tests {
             !Path::new(&format!("{path}.bak")).exists(),
             "backup file should be removed on success"
         );
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn test_apply_trusts_the_hub_ca_cert_path() {
+        let new_bin = elf_bytes(b"NEW-BINARY-CONTENT");
+        let server = release_server(&new_bin, &sha256_hex(&new_bin)).await;
+        let dir = temp_dir("update-ca");
+        let ca_path = dir.join("hub-ca.crt");
+        std::fs::write(&ca_path, server.pem.as_bytes()).expect("write CA");
+        let path = write_current_binary(&dir).await;
+        let base = server.localhost_url();
+        let spec = Spec {
+            binary_url: format!("{base}/bin"),
+            checksums_url: format!("{base}/checksums.txt"),
+            asset_name: ASSET_NAME.to_string(),
+            version: "v1.2.3".to_string(),
+            binary_path: path.clone(),
+        };
+        let updater = Updater::try_new(
+            vec!["localhost".to_string()],
+            None,
+            ok_health(),
+            Some(ca_path.to_str().expect("ca path")),
+        )
+        .expect("updater with hub CA");
+        updater
+            .apply(spec)
+            .await
+            .expect("apply must trust the CA from ca_cert_path");
+        let got = tokio::fs::read(&path).await.expect("read swapped binary");
+        assert_eq!(got, new_bin, "binary content should be swapped");
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 

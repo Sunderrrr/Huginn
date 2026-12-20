@@ -6,9 +6,8 @@
 # the worker state, the hub CA root from the system trust store, and the
 # optional Obscura browser engine. Safe to re-run (missing pieces are skipped).
 #
-#   curl -fsSL https://<hub>/uninstall.sh | bash
-#   # or, for a self-signed hub:
-#   curl -fsSLk https://<hub>/uninstall.sh | bash
+# Run the uninstall command shown on this VM's page in the dashboard, as root.
+# It fetches this script from the hub (using the CA the install kept).
 #
 # Optional env (mirrors install.sh):
 #   STATE_DIR   worker state directory (default: /etc/huginn)

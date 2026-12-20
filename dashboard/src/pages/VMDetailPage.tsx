@@ -23,7 +23,8 @@ import { TaskResultView } from "../components/TaskOutput";
 import { Modal } from "../components/Dialog";
 import { useToast } from "../components/Toast";
 import { fmtTime, timeAgo } from "../lib/format";
-import { uninstallCommand } from "../lib/commands";
+import { scriptFile, uninstallCommand } from "../lib/commands";
+import { useCommandPins } from "../lib/commandPins";
 
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
   return (
@@ -55,6 +56,14 @@ export function VMDetailPage() {
   const { data: allTags } = useTags();
   const { data: customActions } = useCustomActions();
   const setVmTags = useSetVmTags();
+  const {
+    pins: uninstallPins,
+    error: uninstallPinsError,
+    loading: uninstallPinsLoading,
+  } = useCommandPins(
+    isAdmin && Boolean(vm) && !isLoading,
+    scriptFile("uninstall", vm?.os),
+  );
 
   const [action, setAction] = useState("status");
   const [serviceParam, setServiceParam] = useState("");
@@ -101,6 +110,16 @@ export function VMDetailPage() {
   const stale = vm.worker_version && settings && vm.worker_version !== settings.target_worker_version;
   const isOperator = user?.role === "operator";
   const canActOn = (isAdmin || isOperator) && (vm.state === "active" || vm.state === "offline");
+
+  let uninstallCmd: string | null = null;
+  let uninstallError: string | null = uninstallPinsError;
+  if (!uninstallError && uninstallPins) {
+    try {
+      uninstallCmd = uninstallCommand(vm.os, window.location.origin, uninstallPins);
+    } catch (err) {
+      uninstallError = err instanceof Error ? err.message : String(err);
+    }
+  }
 
   async function doAction() {
     try {
@@ -194,23 +213,37 @@ export function VMDetailPage() {
             <summary className="muted tiny" style={{ cursor: "pointer" }}>
               Uninstall worker from a machine (one-liner)
             </summary>
-            <code
-              className="codeblock"
-              style={{
-                display: "block",
-                marginTop: 6,
-                fontSize: 12,
-                whiteSpace: "pre-wrap",
-                wordBreak: "break-all",
-              }}
-            >
-              {uninstallCommand(vm.os, window.location.origin)}
-            </code>
+            {uninstallError ? (
+              <div
+                role="alert"
+                className="muted tiny"
+                style={{ marginTop: 6, color: "var(--blood)" }}
+              >
+                Cannot show a verified command: {uninstallError}
+              </div>
+            ) : uninstallCmd ? (
+              <code
+                className="codeblock"
+                style={{
+                  display: "block",
+                  marginTop: 6,
+                  fontSize: 12,
+                  whiteSpace: "pre-wrap",
+                  wordBreak: "break-all",
+                }}
+              >
+                {uninstallCmd}
+              </code>
+            ) : (
+              <div className="muted tiny" style={{ marginTop: 6 }}>
+                {uninstallPinsLoading || !uninstallPins ? "Loading verified command…" : ""}
+              </div>
+            )}
             <div className="muted tiny" style={{ marginTop: 4 }}>
               Stops and removes the worker service, binary, state and hub CA
               {vm.os && vm.os.toLowerCase() === "windows"
                 ? ". Run it from a PowerShell console opened as Administrator."
-                : ", plus the Obscura engine. Use the self-signed variant (curl -k) when connecting by IP."}
+                : ", plus the Obscura engine. Run it as root (or inside sudo bash)."}
             </div>
           </details>
         )}

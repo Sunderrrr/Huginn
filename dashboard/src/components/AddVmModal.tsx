@@ -4,7 +4,12 @@ import type { EnrollmentTokenCreated } from "../api/types";
 import { Modal } from "./Dialog";
 import { useToast } from "./Toast";
 import { fmtTime } from "../lib/format";
-import { installCommand, type InstallOS } from "../lib/commands";
+import {
+  installCommand,
+  scriptFile,
+  type InstallOS,
+} from "../lib/commands";
+import { useCommandPins } from "../lib/commandPins";
 
 const TTL_OPTIONS = [
   { label: "1 hour", value: 3600 },
@@ -45,6 +50,25 @@ export function AddVmModal({ open, onClose }: { open: boolean; onClose: () => vo
   const onUrlChange = (v: string) => setInstallUrl(v);
   const base = (installUrl || effectiveUrl).replace(/\/$/, "");
 
+  const {
+    pins,
+    error: pinsError,
+    loading: pinsLoading,
+  } = useCommandPins(open, scriptFile("install", os));
+
+  let fullCommand: string | null = null;
+  let shownCommand: string | null = null;
+  let commandError: string | null = pinsError;
+  if (created && !commandError && pins) {
+    try {
+      fullCommand = installCommand(os, base, created.token, pins);
+      shownCommand = revealCmd
+        ? fullCommand
+        : fullCommand.split(created.token).join(mask(created.token));
+    } catch (err) {
+      commandError = err instanceof Error ? err.message : String(err);
+    }
+  }
 
   const copy = (text: string, what: string) => {
     navigator.clipboard?.writeText(text);
@@ -93,7 +117,6 @@ export function AddVmModal({ open, onClose }: { open: boolean; onClose: () => vo
   // The token is masked in the install command by default; the full token
   // is available in the Token field below (its own reveal toggle) and in the
   // copy action.
-  const cmdToken = created ? (revealCmd ? created.token : mask(created.token)) : "";
 
   return (
     <Modal open={open} onClose={() => { reset(); onClose(); }} title="Add a VM" width={640}>
@@ -140,34 +163,49 @@ export function AddVmModal({ open, onClose }: { open: boolean; onClose: () => vo
           <label className="lbl">
             {os === "linux" ? "One-line install (bash)" : "One-line install (PowerShell, as Administrator)"}
           </label>
-          <div className="row" style={{ gap: 8, alignItems: "stretch" }}>
+          {commandError ? (
             <div
-              className="codeblock grow"
-              style={{
-                userSelect: "all",
-                padding: "9px 12px",
-                fontSize: os === "windows" ? 12 : 13,
-                lineHeight: 1.5,
-              }}
+              role="alert"
+              className="muted tiny"
+              style={{ padding: "9px 12px", color: "var(--blood)", border: "1px solid var(--line)", borderRadius: 6 }}
             >
-              {installCommand(os, base, cmdToken)}
+              Cannot show a verified command: {commandError}
             </div>
-            <button className="btn btn--sm" onClick={() => setRevealCmd((v) => !v)}>
-              {revealCmd ? "hide" : "reveal"}
-            </button>
-            <button
-              className="btn btn--sm"
-              aria-label="copy install command"
-              onClick={() =>
-                copy(
-                  installCommand(os, base, created.token),
-                  `${os === "windows" ? "Windows" : "Linux"} command copied`,
-                )
-              }
-            >
-              copy
-            </button>
-          </div>
+          ) : !fullCommand ? (
+            <div className="muted tiny" style={{ padding: "9px 12px" }}>
+              {pinsLoading || !pins ? "Loading verified command…" : ""}
+            </div>
+          ) : (
+            <div className="row" style={{ gap: 8, alignItems: "stretch" }}>
+              <div
+                className="codeblock grow"
+                style={{
+                  userSelect: "all",
+                  padding: "9px 12px",
+                  fontSize: os === "windows" ? 12 : 13,
+                  lineHeight: 1.5,
+                }}
+              >
+                {shownCommand}
+              </div>
+              <button className="btn btn--sm" onClick={() => setRevealCmd((v) => !v)}>
+                {revealCmd ? "hide" : "reveal"}
+              </button>
+              <button
+                className="btn btn--sm"
+                aria-label="copy install command"
+                onClick={() => {
+                  if (!fullCommand) return;
+                  copy(
+                    fullCommand,
+                    `${os === "windows" ? "Windows" : "Linux"} command copied`,
+                  );
+                }}
+              >
+                copy
+              </button>
+            </div>
+          )}
 
           {os === "windows" && (
             <p className="muted tiny" style={{ marginTop: 8, lineHeight: 1.5 }}>

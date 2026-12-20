@@ -499,6 +499,7 @@ impl Agent {
     async fn run_update(&self, task: &Task) -> (TaskResult, bool) {
         let binary_path = self.state.lock().await.binary_location();
         let allowed_domains = self.state.lock().await.allowed_domains();
+        let ca_cert_path = self.state.lock().await.ca_cert_path.clone();
         let spec = Spec {
             binary_url: as_string(task.payload.get("binary_url")),
             checksums_url: as_string(task.payload.get("checksums_url")),
@@ -520,7 +521,11 @@ impl Agent {
                 .map_err(|e| e.to_string())?
             })
         });
-        let updater = Updater::new(allowed_domains, None, Some(health));
+        let updater =
+            match Updater::try_new(allowed_domains, None, Some(health), ca_cert_path.as_deref()) {
+                Ok(updater) => updater,
+                Err(e) => return (failure(&format!("update failed: {e}")), false),
+            };
         match updater.apply(spec).await {
             Ok(()) => (
                 TaskResult {

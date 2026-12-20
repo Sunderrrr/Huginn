@@ -160,9 +160,15 @@ Enrolling a VM (token comes from the dashboard) — works on **Linux**
 
 ### Linux
 
+The dashboard shows the verified command (with `<install-sha256>` and, for a
+private CA, `<ca-sha256>` filled in). Run it as root or inside `sudo bash`:
+
 ```bash
-curl -fsSLk https://<HUGINN_DOMAIN>/install.sh | HUB_URL=https://<HUGINN_DOMAIN> TOKEN=<token> bash
+( tmp=$(mktemp) && trap 'rm -f "$tmp"' EXIT && curl -fsSLk https://<HUGINN_DOMAIN>/install.sh -o "$tmp" && printf '%s  %s\n' '<install-sha256>' "$tmp" | sha256sum -c - && HUB_URL=https://<HUGINN_DOMAIN> TOKEN=<token> CA_SHA256=<ca-sha256> bash "$tmp" )
 ```
+
+Omit `CA_SHA256` when the hub uses a public certificate. The installer is only
+run if its SHA-256 matches.
 
 The installer detects the architecture (`uname -m` → amd64/arm64), downloads the
 matching static musl binary from the hub, verifies its SHA-256, installs a
@@ -179,15 +185,16 @@ pwsh -NoProfile
 $PSVersionTable.PSVersion        # expect 7.6.8
 ```
 
-Then fetch the installer and run it **as a file** (do not pipe it to `iex`:
-`Invoke-Expression` cannot bind `HUB_URL` and `Token` to the script's
-`param()` block, and a failure would close your session):
+Then fetch the installer, verify its SHA-256, and run it **as a file** (do not
+pipe it to `iex`: `Invoke-Expression` cannot bind `HUB_URL` and `Token` to the
+script's `param()` block, and a failure would close your session):
 
 ```powershell
-$installer = "$env:TEMP\huginn-install.ps1"
-Invoke-WebRequest -Uri "https://<HUGINN_DOMAIN>/install.ps1" -OutFile $installer
-pwsh -NoProfile -ExecutionPolicy Bypass -File $installer -HUB_URL "https://<HUGINN_DOMAIN>" -Token "<token>"
+$installer = "$env:TEMP\huginn-install.ps1"; Invoke-WebRequest -Uri "https://<HUGINN_DOMAIN>/install.ps1" -SkipCertificateCheck -OutFile $installer -ErrorAction Stop; if ((Get-FileHash -Path $installer -Algorithm SHA256).Hash -ne "<install-sha256>") { Remove-Item -Path $installer -Force -ErrorAction SilentlyContinue; throw "installer SHA-256 mismatch" }; try { pwsh -NoProfile -ExecutionPolicy Bypass -File $installer -HUB_URL "https://<HUGINN_DOMAIN>" -Token "<token>" -CaSha256 "<ca-sha256>" } finally { Remove-Item -Path $installer -Force -ErrorAction SilentlyContinue }
 ```
+
+Omit `-CaSha256` for a public certificate. The dashboard shows the exact
+command with the script and CA fingerprints filled in.
 
 The installer detects the **OS** architecture (not the PowerShell process's:
 a 32-bit shell on a 64-bit Windows would report x86), downloads the matching
@@ -212,20 +219,19 @@ is consumed. To repair the service alone:
 
 The installer never starts the service: `Start-Service HuginnWorker` does.
 
-If the hub sits behind a private CA, the installer fetches the CA root
-(trust-on-first-use) and adds it to the LocalMachine Root store. That first
-fetch runs with the TLS validation **disabled**, so the certificate it
-returns is not proof of the hub's identity by itself: pass
-`-CaSha256 <fingerprint>` (obtained over a trusted channel) to pin the real
-root — the fetched certificate must then match.
+If the hub sits behind a private CA, the installer fetches the CA root only
+after a real certificate verification error and keeps it in the worker state
+directory (`hub-ca.crt`, never the Windows trust store). That first fetch runs
+with the TLS validation **disabled**, so the certificate it returns is not
+proof of the hub's identity by itself: pass `-CaSha256 <fingerprint>` (obtained
+over a trusted channel) to pin the real root — the fetched certificate must
+then match.
 
-To remove the worker from a machine, fetch `uninstall.ps1` the same way and
-run it as a file:
+To remove the worker from a machine, the dashboard shows the verified
+uninstall command (it checks the script's SHA-256 before running it):
 
 ```powershell
-$uninstaller = "$env:TEMP\huginn-uninstall.ps1"
-Invoke-WebRequest -Uri "https://<HUGINN_DOMAIN>/uninstall.ps1" -OutFile $uninstaller
-pwsh -NoProfile -ExecutionPolicy Bypass -File $uninstaller
+$uninstaller = "$env:TEMP\huginn-uninstall.ps1"; Invoke-WebRequest -Uri "https://<HUGINN_DOMAIN>/uninstall.ps1" -SkipCertificateCheck -OutFile $uninstaller -ErrorAction Stop; if ((Get-FileHash -Path $uninstaller -Algorithm SHA256).Hash -ne "<uninstall-sha256>") { Remove-Item -Path $uninstaller -Force -ErrorAction SilentlyContinue; throw "uninstaller SHA-256 mismatch" }; try { pwsh -NoProfile -ExecutionPolicy Bypass -File $uninstaller } finally { Remove-Item -Path $uninstaller -Force -ErrorAction SilentlyContinue }
 ```
 
 It stops and deletes the `HuginnWorker` service, removes the binary and the
