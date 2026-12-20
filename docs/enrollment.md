@@ -42,10 +42,13 @@ curl -X POST https://<hub>/api/enrollment-tokens \
 ```
 
 Then run the same one-liner on every host. No per-VM tokens and no manual
-approval are needed:
+approval are needed. The dashboard shows the command with the verified
+`<install-sha256>` of the script and, for a private CA, `<ca-sha256>` (the
+SHA-256 of the CA certificate in DER form; omit `CA_SHA256` for a public
+certificate):
 
 ```bash
-curl -fsSLk https://<hub>/install.sh | HUB_URL=https://<hub> TOKEN=<token> bash
+( tmp=$(mktemp) && trap 'rm -f "$tmp"' EXIT && curl -fsSLk https://<hub>/install.sh -o "$tmp" && printf '%s  %s\n' '<install-sha256>' "$tmp" | sha256sum -c - && HUB_URL=https://<hub> TOKEN=<token> CA_SHA256=<ca-sha256> bash "$tmp" )
 ```
 
 The installer is idempotent-friendly. It writes `/etc/huginn/worker.json`, so in
@@ -56,17 +59,22 @@ to control the VM name (defaults to the host's hostname). Revoke the token
 
 ## 2. Install on the VM
 
+The dashboard shows this verified one-liner (run as root, or inside
+`sudo bash`). It downloads the installer to a temporary file, checks its
+SHA-256 before running it, and removes the file afterwards:
+
 ```bash
-# trusted (public domain) cert:
-curl -fsSL  https://<hub>/install.sh | HUB_URL=https://<hub> TOKEN=<token> bash
-# self-signed / internal CA — add -k to fetch the script (it then installs the
-# hub's CA so everything afterwards is verified):
-curl -fsSLk https://<hub>/install.sh | HUB_URL=https://<hub> TOKEN=<token> bash
+# public certificate (no CA_SHA256):
+( tmp=$(mktemp) && trap 'rm -f "$tmp"' EXIT && curl -fsSLk https://<hub>/install.sh -o "$tmp" && printf '%s  %s\n' '<install-sha256>' "$tmp" | sha256sum -c - && HUB_URL=https://<hub> TOKEN=<token> bash "$tmp" )
+# private CA: add CA_SHA256 (SHA-256 of the hub CA certificate in DER form):
+( tmp=$(mktemp) && trap 'rm -f "$tmp"' EXIT && curl -fsSLk https://<hub>/install.sh -o "$tmp" && printf '%s  %s\n' '<install-sha256>' "$tmp" | sha256sum -c - && HUB_URL=https://<hub> TOKEN=<token> CA_SHA256=<ca-sha256> bash "$tmp" )
 ```
 
-The installer detects the architecture, downloads and checksum-verifies the
-worker binary **from the hub** (`/dist`), bootstraps trust for a self-signed hub
-CA if needed. It then enrolls and installs the systemd service.
+If the checksum does not match, `sha256sum -c -` fails and the installer is
+never executed. The installer detects the architecture, downloads and
+checksum-verifies the worker binary **from the hub** (`/dist`), and validates
+the hub against the pinned CA for a self-signed hub. It then enrolls and
+installs the systemd service.
 
 ### Windows
 
@@ -79,16 +87,17 @@ pwsh -NoProfile
 $PSVersionTable.PSVersion        # expect 7.6.8
 ```
 
-Then fetch the installer and run it **as a file**. Do not pipe it to `iex`:
-`Invoke-Expression` cannot bind `HUB_URL` and `Token` to the script's
-`param()` block, and a failure inside a piped script would terminate your
-session.
+Then fetch the installer, verify its SHA-256, and run it **as a file**. Do not
+pipe it to `iex`: `Invoke-Expression` cannot bind `HUB_URL` and `Token` to the
+script's `param()` block, and a failure inside a piped script would terminate
+your session.
 
 ```powershell
-$installer = "$env:TEMP\huginn-install.ps1"
-Invoke-WebRequest -Uri "https://<hub>/install.ps1" -OutFile $installer
-pwsh -NoProfile -ExecutionPolicy Bypass -File $installer -HUB_URL "https://<hub>" -Token "<token>"
+$installer = "$env:TEMP\huginn-install.ps1"; Invoke-WebRequest -Uri "https://<hub>/install.ps1" -SkipCertificateCheck -OutFile $installer -ErrorAction Stop; if ((Get-FileHash -Path $installer -Algorithm SHA256).Hash -ne "<install-sha256>") { Remove-Item -Path $installer -Force -ErrorAction SilentlyContinue; throw "installer SHA-256 mismatch" }; try { pwsh -NoProfile -ExecutionPolicy Bypass -File $installer -HUB_URL "https://<hub>" -Token "<token>" -CaSha256 "<ca-sha256>" } finally { Remove-Item -Path $installer -Force -ErrorAction SilentlyContinue }
 ```
+
+Omit `-CaSha256 "<ca-sha256>"` when the hub uses a public certificate. The
+dashboard shows the exact command with the script and CA fingerprints filled in.
 
 The installer detects the **OS** architecture (not the PowerShell process's),
 downloads the matching `.exe` from `/dist`, verifies its SHA-256 against the
@@ -107,11 +116,12 @@ script only repairs the service. To repair it alone:
 
 The installer never starts the service: `Start-Service HuginnWorker` does.
 
-With a hub behind a private CA, the installer fetches the CA root
-(trust-on-first-use) and adds it to the LocalMachine Root store. That first
-fetch runs with the TLS validation **disabled**, so it is not proof of the
-hub's identity on its own: pass `-CaSha256 <fingerprint>` (obtained over a
-trusted channel) to pin the real root.
+With a hub behind a private CA, the installer fetches the CA root only after a
+real certificate verification error and keeps it in the worker state directory
+(`hub-ca.crt`, never the Windows trust store). That first fetch runs with the
+TLS validation **disabled**, so it is not proof of the hub's identity on its
+own: pass `-CaSha256 <fingerprint>` (obtained over a trusted channel) to pin
+the real root.
 
 ### Local execution ceiling (max_exec_mode)
 
@@ -124,11 +134,11 @@ New installations default to `whitelist`. Set the ceiling at install time with
 `MAX_EXEC_MODE` on Linux or `-MaxExecMode` on Windows, for example:
 
 ```bash
-curl -fsSLk https://<hub>/install.sh | HUB_URL=https://<hub> TOKEN=<token> MAX_EXEC_MODE=custom bash
+( tmp=$(mktemp) && trap 'rm -f "$tmp"' EXIT && curl -fsSLk https://<hub>/install.sh -o "$tmp" && printf '%s  %s\n' '<install-sha256>' "$tmp" | sha256sum -c - && HUB_URL=https://<hub> TOKEN=<token> CA_SHA256=<ca-sha256> MAX_EXEC_MODE=custom bash "$tmp" )
 ```
 
 ```powershell
-pwsh -NoProfile -ExecutionPolicy Bypass -File $installer -HUB_URL "https://<hub>" -Token "<token>" -MaxExecMode custom
+pwsh -NoProfile -ExecutionPolicy Bypass -File $installer -HUB_URL "https://<hub>" -Token "<token>" -CaSha256 "<ca-sha256>" -MaxExecMode custom
 ```
 
 Workers installed before this field existed adopt the mode sent by the hub on
@@ -149,18 +159,17 @@ Restart-Service HuginnWorker
 
 ### Uninstalling
 
-Linux:
+The dashboard shows the verified uninstall command. Linux (run as root, or
+inside `sudo bash`):
 
 ```bash
-curl -fsSL https://<hub>/uninstall.sh | bash
+( tmp=$(mktemp) && trap 'rm -f "$tmp"' EXIT && curl -fsSLk https://<hub>/uninstall.sh -o "$tmp" && printf '%s  %s\n' '<uninstall-sha256>' "$tmp" | sha256sum -c - && bash "$tmp" )
 ```
 
 Windows (PowerShell 7, as Administrator):
 
 ```powershell
-$uninstaller = "$env:TEMP\huginn-uninstall.ps1"
-Invoke-WebRequest -Uri "https://<hub>/uninstall.ps1" -OutFile $uninstaller
-pwsh -NoProfile -ExecutionPolicy Bypass -File $uninstaller
+$uninstaller = "$env:TEMP\huginn-uninstall.ps1"; Invoke-WebRequest -Uri "https://<hub>/uninstall.ps1" -SkipCertificateCheck -OutFile $uninstaller -ErrorAction Stop; if ((Get-FileHash -Path $uninstaller -Algorithm SHA256).Hash -ne "<uninstall-sha256>") { Remove-Item -Path $uninstaller -Force -ErrorAction SilentlyContinue; throw "uninstaller SHA-256 mismatch" }; try { pwsh -NoProfile -ExecutionPolicy Bypass -File $uninstaller } finally { Remove-Item -Path $uninstaller -Force -ErrorAction SilentlyContinue }
 ```
 
 Both remove what the installer added: the service, the worker binary, the

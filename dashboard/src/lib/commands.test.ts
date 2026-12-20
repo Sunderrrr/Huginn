@@ -1,49 +1,209 @@
 import { describe, expect, it } from "vitest";
-import { installCommand, uninstallCommand } from "./commands";
+import {
+  installCommand,
+  uninstallCommand,
+  type CommandFingerprints,
+} from "./commands";
+
+const SCRIPT_SHA = "a".repeat(64);
+const CA_SHA = "b".repeat(64);
+const BASE = "https://hub.example";
 
 describe("installCommand", () => {
-  it("gives the PowerShell installer for a Windows node", () => {
-    const cmd = installCommand("windows", "https://hub.example", "tok");
-    expect(cmd).toContain("https://hub.example/install.ps1");
-    expect(cmd).toContain("-HUB_URL \"https://hub.example\"");
-    // `irm | iex` cannot bind the parameters: the script is run as a file.
+  it("gives the verified PowerShell installer for a Windows node with a private CA", () => {
+    expect(
+      installCommand("windows", BASE, "tok", {
+        scriptSha256: SCRIPT_SHA,
+        caSha256: CA_SHA,
+      }),
+    ).toBe(
+      `$installer = "$env:TEMP\\huginn-install.ps1"; ` +
+        `Invoke-WebRequest -Uri "https://hub.example/install.ps1" -SkipCertificateCheck -OutFile $installer -ErrorAction Stop; ` +
+        `if ((Get-FileHash -Path $installer -Algorithm SHA256).Hash -ne "${SCRIPT_SHA}") { ` +
+        `Remove-Item -Path $installer -Force -ErrorAction SilentlyContinue; throw "installer SHA-256 mismatch" }; ` +
+        `try { pwsh -NoProfile -ExecutionPolicy Bypass -File $installer ` +
+        `-HUB_URL "https://hub.example" -Token "tok" -CaSha256 "${CA_SHA}" } ` +
+        `finally { Remove-Item -Path $installer -Force -ErrorAction SilentlyContinue }`,
+    );
+  });
+
+  it("gives the verified PowerShell installer for a Windows node without a CA", () => {
+    const cmd = installCommand("windows", BASE, "tok", {
+      scriptSha256: SCRIPT_SHA,
+      caSha256: null,
+    });
+    expect(cmd).toContain(
+      `Invoke-WebRequest -Uri "https://hub.example/install.ps1" -SkipCertificateCheck -OutFile $installer`,
+    );
+    expect(cmd).toContain(
+      `if ((Get-FileHash -Path $installer -Algorithm SHA256).Hash -ne "${SCRIPT_SHA}")`,
+    );
+    expect(cmd).toContain(
+      `-File $installer -HUB_URL "https://hub.example" -Token "tok" }`,
+    );
+    expect(cmd).not.toContain("-CaSha256");
     expect(cmd).not.toContain("| iex");
     expect(cmd).not.toContain("Invoke-Expression");
   });
 
-  it("gives the bash installer for a Linux node", () => {
-    const cmd = installCommand("linux", "https://hub.example", "tok");
-    expect(cmd).toContain("https://hub.example/install.sh");
-    expect(cmd).toContain("TOKEN=tok");
+  it("gives the verified bash installer for a Linux node with a private CA", () => {
+    expect(
+      installCommand("linux", BASE, "tok", {
+        scriptSha256: SCRIPT_SHA,
+        caSha256: CA_SHA,
+      }),
+    ).toBe(
+      `( tmp=$(mktemp) && trap 'rm -f "$tmp"' EXIT && ` +
+        `curl -fsSLk https://hub.example/install.sh -o "$tmp" && ` +
+        `printf '%s  %s\\n' ${SCRIPT_SHA} "$tmp" | sha256sum -c - && ` +
+        `HUB_URL=https://hub.example TOKEN=tok CA_SHA256=${CA_SHA} bash "$tmp" )`,
+    );
+  });
+
+  it("gives the verified bash installer for a Linux node without a CA", () => {
+    const cmd = installCommand("linux", BASE, "tok", {
+      scriptSha256: SCRIPT_SHA,
+    });
+    expect(cmd).toContain(`curl -fsSLk https://hub.example/install.sh -o "$tmp"`);
+    expect(cmd).toContain(`printf '%s  %s\\n' ${SCRIPT_SHA} "$tmp" | sha256sum -c -`);
+    expect(cmd).toContain(`HUB_URL=https://hub.example TOKEN=tok bash "$tmp"`);
+    expect(cmd).not.toContain("CA_SHA256");
+    expect(cmd).not.toContain("| HUB_URL");
+  });
+
+  it("keeps the Linux command on one line and removes the temporary file", () => {
+    const cmd = installCommand("linux", BASE, "tok", {
+      scriptSha256: SCRIPT_SHA,
+      caSha256: CA_SHA,
+    });
+    expect(cmd).not.toContain("\n");
+    expect(cmd).toContain(`trap 'rm -f "$tmp"' EXIT`);
+  });
+
+  it("refuses a malformed script fingerprint", () => {
+    expect(() =>
+      installCommand("linux", BASE, "tok", { scriptSha256: "abc" }),
+    ).toThrow(/SHA-256|64/);
+    expect(() =>
+      installCommand("windows", BASE, "tok", {
+        scriptSha256: "z".repeat(64),
+      }),
+    ).toThrow(/SHA-256|64/);
+  });
+
+  it("refuses a malformed CA fingerprint", () => {
+    expect(() =>
+      installCommand("linux", BASE, "tok", {
+        scriptSha256: SCRIPT_SHA,
+        caSha256: "not-a-sha256",
+      }),
+    ).toThrow(/SHA-256|64/);
+    expect(() =>
+      installCommand("windows", BASE, "tok", {
+        scriptSha256: SCRIPT_SHA,
+        caSha256: "a".repeat(63),
+      }),
+    ).toThrow(/SHA-256|64/);
+  });
+
+  it("accepts only canonical fingerprint fields", () => {
+    for (const fingerprints of [
+      SCRIPT_SHA,
+      { scriptSha: SCRIPT_SHA },
+      { scriptHash: SCRIPT_SHA },
+      { script: SCRIPT_SHA },
+    ]) {
+      expect(() =>
+        installCommand(
+          "linux",
+          BASE,
+          "tok",
+          fingerprints as unknown as CommandFingerprints,
+        ),
+      ).toThrow(/SHA-256|64/);
+    }
+    for (const caAlias of ["caSha", "caHash", "ca"]) {
+      const cmd = installCommand("linux", BASE, "tok", {
+        scriptSha256: SCRIPT_SHA,
+        [caAlias]: CA_SHA,
+      } as unknown as CommandFingerprints);
+      expect(cmd).not.toContain("CA_SHA256");
+    }
+  });
+
+  it("refuses an origin containing a shell character", () => {
+    for (const base of [
+      "https://hub.example;id",
+      "https://hub.example$(id)",
+      "https://hub.example/install",
+      "https://user@hub.example",
+    ]) {
+      expect(() =>
+        installCommand("linux", base, "tok", { scriptSha256: SCRIPT_SHA }),
+      ).toThrow();
+    }
+  });
+
+  it("refuses a token containing a shell character", () => {
+    for (const token of ["tok;id", "tok$(id)", "tok'`id`'", "tok with space"]) {
+      expect(() =>
+        installCommand("linux", BASE, token, { scriptSha256: SCRIPT_SHA }),
+      ).toThrow();
+    }
   });
 });
 
 describe("uninstallCommand", () => {
-  it("gives the PowerShell uninstaller for a Windows node", () => {
-    const cmd = uninstallCommand("windows", "https://hub.example");
-    expect(cmd).toContain("https://hub.example/uninstall.ps1");
-    expect(cmd).not.toContain("uninstall.sh");
-    // Same rule as the installer: run the script as a file, not piped.
-    expect(cmd).not.toContain("| iex");
-    expect(cmd).not.toContain("Invoke-Expression");
+  it("gives the verified PowerShell uninstaller for a Windows node", () => {
+    expect(
+      uninstallCommand("windows", BASE, { scriptSha256: SCRIPT_SHA }),
+    ).toBe(
+      `$uninstaller = "$env:TEMP\\huginn-uninstall.ps1"; ` +
+        `Invoke-WebRequest -Uri "https://hub.example/uninstall.ps1" -SkipCertificateCheck -OutFile $uninstaller -ErrorAction Stop; ` +
+        `if ((Get-FileHash -Path $uninstaller -Algorithm SHA256).Hash -ne "${SCRIPT_SHA}") { ` +
+        `Remove-Item -Path $uninstaller -Force -ErrorAction SilentlyContinue; throw "uninstaller SHA-256 mismatch" }; ` +
+        `try { pwsh -NoProfile -ExecutionPolicy Bypass -File $uninstaller } ` +
+        `finally { Remove-Item -Path $uninstaller -Force -ErrorAction SilentlyContinue }`,
+    );
   });
 
-  it("gives the bash uninstaller for a Linux node", () => {
-    const cmd = uninstallCommand("linux", "https://hub.example");
-    expect(cmd).toContain("https://hub.example/uninstall.sh");
-    expect(cmd).not.toContain("uninstall.ps1");
+  it("gives the verified bash uninstaller for a Linux node", () => {
+    expect(
+      uninstallCommand("linux", BASE, { scriptSha256: SCRIPT_SHA }),
+    ).toBe(
+      `( tmp=$(mktemp) && trap 'rm -f "$tmp"' EXIT && ` +
+        `curl -fsSLk https://hub.example/uninstall.sh -o "$tmp" && ` +
+        `printf '%s  %s\\n' ${SCRIPT_SHA} "$tmp" | sha256sum -c - && ` +
+        `bash "$tmp" )`,
+    );
   });
 
   it("falls back to the bash uninstaller when the OS is unknown", () => {
-    // A node enrolled before the OS was reported: the Linux command is the
-    // safe default (it is also the only one that works everywhere).
-    expect(uninstallCommand(null, "https://hub.example")).toContain("uninstall.sh");
-    expect(uninstallCommand(undefined, "https://hub.example")).toContain("uninstall.sh");
+    expect(
+      uninstallCommand(null, BASE, { scriptSha256: SCRIPT_SHA }),
+    ).toContain("uninstall.sh");
+    expect(
+      uninstallCommand(undefined, BASE, { scriptSha256: SCRIPT_SHA }),
+    ).toContain("uninstall.sh");
   });
 
   it("is not confused by the case of the reported OS", () => {
-    expect(uninstallCommand("Windows", "https://hub.example")).toContain(
-      "uninstall.ps1",
-    );
+    expect(
+      uninstallCommand("Windows", BASE, { scriptSha256: SCRIPT_SHA }),
+    ).toContain("uninstall.ps1");
+  });
+
+  it("refuses a malformed fingerprint, origin or shell character", () => {
+    expect(() =>
+      uninstallCommand("linux", BASE, { scriptSha256: "not-hex" }),
+    ).toThrow(/SHA-256|64/);
+    expect(() =>
+      uninstallCommand("linux", "https://hub.example;id", {
+        scriptSha256: SCRIPT_SHA,
+      }),
+    ).toThrow();
+    expect(() =>
+      uninstallCommand("windows", BASE, { scriptSha256: "abc" }),
+    ).toThrow();
   });
 });

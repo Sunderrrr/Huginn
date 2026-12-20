@@ -2,26 +2,35 @@
 #
 # Huginn worker installer.
 #
-#   curl -fsSL  https://<hub>/install.sh | HUB_URL=https://<hub> TOKEN=<token> bash
-#   # for a hub with a self-signed (internal CA) cert, fetch the script with -k:
-#   curl -fsSLk https://<hub>/install.sh | HUB_URL=https://<hub> TOKEN=<token> bash
+# Use the install command shown on this VM's page in the dashboard, with a
+# fresh enrollment token. For a hub behind a private CA, pass CA_SHA256 (the
+# SHA-256 of the hub CA certificate in DER form, obtained over a trusted
+# channel). INSECURE_TRUST_ON_FIRST_USE=1 accepts the first CA seen instead,
+# with a warning; it does not authenticate the hub.
 #
 # Detects the architecture, downloads the matching worker binary FROM THE HUB,
 # verifies its SHA-256 against the published checksums, installs it, enrolls with
 # the hub, and sets up the systemd service. The VM is PENDING until approved.
 #
-# If the hub uses a self-signed/internal CA, the installer fetches the hub's CA
-# root (trust-on-first-use) and installs it into the system trust store, so the
-# binary download and the worker's own TLS connections are verified.
+# If the hub uses a self-signed/internal CA, the installer keeps the CA root in
+# the state directory (hub-ca.crt, root-only), validates the hub against it, and
+# passes it to the worker through HUB_CA_CERT. It never modifies the OS trust
+# store.
 #
 # Environment:
 #   HUB_URL          (required) base URL of the hub, e.g. https://192.0.2.1
 #   TOKEN            (required) enrollment token from the dashboard
+#   CA_SHA256        (optional) expected SHA-256 (64 hex) of the hub CA
+#                    certificate in DER form; required when the hub's CA is not
+#                    already trusted by the OS
+#   INSECURE_TRUST_ON_FIRST_USE  (optional) set to 1 to accept an unpinned hub CA
+#                    on first use, with a warning
 #   NAME             (optional) friendly VM name (defaults to hostname)
 #   BINARY_BASE_URL  (optional) where to fetch the binary + checksums.txt
 #                    (default: $HUB_URL/dist; set to a GitHub releases URL to use
 #                    published releases instead)
 #   BIN_DIR          (optional) install directory (default /usr/local/bin)
+#   STATE_DIR        (optional) worker state directory (default /etc/huginn)
 #   MAX_EXEC_MODE    (optional) local ceiling on the hub exec mode:
 #                    whitelist (default), custom or unrestricted
 #
@@ -32,6 +41,8 @@ BIN_DIR="${BIN_DIR:-/usr/local/bin}"
 BINARY_NAME="huginn-worker"
 STATE_DIR="${STATE_DIR:-/etc/huginn}"
 MAX_EXEC_MODE="${MAX_EXEC_MODE:-}"
+CA_SHA256="${CA_SHA256:-}"
+INSECURE_TRUST_ON_FIRST_USE="${INSECURE_TRUST_ON_FIRST_USE:-}"
 
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 err() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
@@ -45,10 +56,23 @@ main() {
     "" | whitelist | custom | unrestricted) ;;
     *) err "invalid MAX_EXEC_MODE '${MAX_EXEC_MODE}' (expected whitelist, custom or unrestricted)" ;;
   esac
+  if [ -n "$CA_SHA256" ]; then
+    case "$CA_SHA256" in
+      *[!0-9A-Fa-f]* | "") err "CA_SHA256 must be a SHA-256 fingerprint (64 hex characters)" ;;
+    esac
+    [ "${#CA_SHA256}" -eq 64 ] \
+      || err "CA_SHA256 must be a SHA-256 fingerprint (64 hex characters)"
+    CA_SHA256="$(printf '%s' "$CA_SHA256" | tr '[:upper:]' '[:lower:]')"
+  fi
+  case "$INSECURE_TRUST_ON_FIRST_USE" in
+    "" | 0 | 1) ;;
+    *) err "invalid INSECURE_TRUST_ON_FIRST_USE='${INSECURE_TRUST_ON_FIRST_USE}' (expected 1)" ;;
+  esac
   HUB_URL="${HUB_URL%/}"
 
   require_cmd curl
   require_cmd sha256sum
+  require_cmd base64
   require_cmd uname
 
   if [ "$(id -u)" -ne 0 ]; then
@@ -69,8 +93,8 @@ main() {
   trap 'rm -rf "${tmp:-}"' EXIT
 
   log "downloading ${asset} from ${base}"
-  curl -fsSL "${base}/${asset}" -o "${tmp}/${asset}"
-  curl -fsSL "${base}/checksums.txt" -o "${tmp}/checksums.txt"
+  hub_curl "${base}/${asset}" -fsSL -o "${tmp}/${asset}"
+  hub_curl "${base}/checksums.txt" -fsSL -o "${tmp}/checksums.txt"
 
   log "verifying checksum"
   ( cd "${tmp}" && grep " ${asset}\$" checksums.txt | sha256sum -c - ) \
@@ -111,7 +135,7 @@ main() {
 
   log "to change it: huginn-worker set-max-exec-mode <whitelist|custom|unrestricted> --state-dir ${STATE_DIR} then restart huginn-worker"
   log "done. Approve this VM in the dashboard to activate it."
-  log "to remove Huginn from this machine later: curl -fsSLk ${HUB_URL}/uninstall.sh | bash"
+  log "to remove Huginn from this machine later, run the uninstall command shown on this VM's page in the dashboard."
 }
 
 detect_arch() {
@@ -122,59 +146,141 @@ detect_arch() {
   esac
 }
 
-# Make the hub's TLS trusted. No-op for HTTP or an already-trusted cert; otherwise
-# fetch the hub's CA root (trust-on-first-use) and install it into the system
-# trust store, handling the major distro families:
-#   Debian/Ubuntu  /usr/local/share/ca-certificates/  + update-ca-certificates
-#   RHEL/Fedora    /etc/pki/ca-trust/source/anchors/ + update-ca-trust
-#   SUSE           /etc/pki/trust/anchors/           + update-ca-certificates
-#   Arch           /etc/ca-certificates/trust-source/anchors/ + trust
-#   Alpine         /usr/local/share/ca-certificates/ + update-ca-certificates
-# On success, sets HUB_CA_CERT_PATH so the worker (rustls) can trust the
-# hub even though rustls does not read the OS trust store.
+# Downloads from the hub validate against the fetched CA only when one was
+# fetched; other hosts (BINARY_BASE_URL) keep normal system validation.
+hub_curl() {
+  local url="$1"
+  shift
+  if [ -n "${HUB_CA_CURL_PATH:-}" ] && [[ "$url" == "$HUB_URL/"* ]]; then
+    curl --cacert "$HUB_CA_CURL_PATH" "$@" "$url"
+  else
+    curl "$@" "$url"
+  fi
+}
+
+# An old installation put the hub CA in the OS trust store. Keep passing that
+# path to rustls, which does not read the OS store.
+find_legacy_hub_ca_store_file() {
+  local candidate
+  for candidate in \
+    "/usr/local/share/ca-certificates/huginn-hub-ca.crt" \
+    "/etc/pki/ca-trust/source/anchors/huginn-hub-ca.crt" \
+    "/etc/pki/trust/anchors/huginn-hub-ca.crt" \
+    "/etc/ca-certificates/trust-source/anchors/huginn-hub-ca.crt"; do
+    if [ -s "$candidate" ]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Sets HUB_CA_CERT_PATH (passed to the worker) and HUB_CA_CURL_PATH (passed to
+# curl --cacert). No-op for HTTP or a hub already trusted by the OS.
 HUB_CA_CERT_PATH=""
+HUB_CA_CURL_PATH=""
 ensure_hub_trust() {
   case "$HUB_URL" in
     http://*) return 0 ;;
   esac
 
-  # Resolve the distro-specific CA destination up front, so we can hand its
-  # path to the worker (rustls does not read the OS trust store) even when
-  # the hub is already trusted by the system store.
-  local ca_dst="" ca_cmd=""
-  if command -v update-ca-trust >/dev/null 2>&1; then
-    ca_dst="/etc/pki/ca-trust/source/anchors/huginn-hub-ca.crt"
-    ca_cmd="update-ca-trust extract"
-  elif [ -d /etc/pki/trust/anchors ] 2>/dev/null; then
-    ca_dst="/etc/pki/trust/anchors/huginn-hub-ca.crt"
-    ca_cmd="update-ca-certificates"
-  elif [ -d /etc/ca-certificates/trust-source/anchors ] 2>/dev/null; then
-    ca_dst="/etc/ca-certificates/trust-source/anchors/huginn-hub-ca.crt"
-    ca_cmd="trust extract-compat"
-  elif command -v update-ca-certificates >/dev/null 2>&1; then
-    ca_dst="/usr/local/share/ca-certificates/huginn-hub-ca.crt"
-    ca_cmd="update-ca-certificates"
-  else
-    err "no CA trust store found (tried update-ca-trust, /etc/pki/trust, /etc/ca-certificates, update-ca-certificates)"
-  fi
-
-  if curl -fsS "${HUB_URL}/healthz" >/dev/null 2>&1; then
-    # Already trusted (system store has the CA, or a previous run fetched
-    # it). Expose the file path so rustls can use it too.
-    if [ -s "${ca_dst}" ]; then
-      HUB_CA_CERT_PATH="${ca_dst}"
+  local health_rc=0
+  curl -fsS "${HUB_URL}/healthz" >/dev/null 2>&1 || health_rc=$?
+  if [ "$health_rc" -eq 0 ]; then
+    local legacy_ca=""
+    if legacy_ca="$(find_legacy_hub_ca_store_file)"; then
+      HUB_CA_CERT_PATH="$legacy_ca"
     fi
     return 0
   fi
 
-  log "hub certificate not trusted; installing the hub CA (trust-on-first-use)"
-  log "installing hub CA to ${ca_dst}"
-  curl -fsSLk "${HUB_URL}/caddy-root.crt" -o "${ca_dst}" \
-    || err "could not fetch the hub CA from ${HUB_URL}/caddy-root.crt"
-  ${ca_cmd} >/dev/null 2>&1 || true
-  HUB_CA_CERT_PATH="${ca_dst}"
-  curl -fsS "${HUB_URL}/healthz" >/dev/null 2>&1 \
-    || err "hub still not trusted after installing its CA"
+  case "$health_rc" in
+    60 | 77) ;;
+    *)
+      err "could not reach the hub at ${HUB_URL}/healthz (curl exit code ${health_rc}); not a certificate trust error, so the CA is not fetched"
+      ;;
+  esac
+
+  if [ -z "$CA_SHA256" ] && [ "$INSECURE_TRUST_ON_FIRST_USE" != "1" ]; then
+    err "the hub certificate is not trusted and CA_SHA256 is not set. On the hub machine, get the fingerprint with:
+  sed '/-----/d' deploy/certs/huginn-ca.crt | base64 -d | sha256sum
+then re-run with CA_SHA256=<fingerprint> (or set INSECURE_TRUST_ON_FIRST_USE=1 to trust the first CA you see, with a warning)"
+  fi
+
+  if [ -n "$CA_SHA256" ]; then
+    log "hub certificate not trusted; fetching its CA root and checking CA_SHA256"
+  else
+    log "WARNING: INSECURE_TRUST_ON_FIRST_USE=1: the hub CA is fetched over a connection whose certificate is NOT verified; a man-in-the-middle could substitute its own root"
+  fi
+
+  mkdir -p "$STATE_DIR"
+  chmod 0700 "$STATE_DIR"
+  local tmp
+  tmp="$(mktemp "${STATE_DIR}/.hub-ca.crt.XXXXXX")"
+  local ca_url="${HUB_URL}/caddy-root.crt"
+  if ! curl -fsSLk "$ca_url" -o "$tmp"; then
+    rm -f "$tmp"
+    err "could not fetch the hub CA from ${ca_url}"
+  fi
+
+  # Accept CRLF and ignore any text outside the PEM block.
+  local begins ends
+  begins="$(tr -d '\r' < "$tmp" | grep -o -- '-----BEGIN CERTIFICATE-----' | wc -l | tr -d ' ' || true)"
+  ends="$(tr -d '\r' < "$tmp" | grep -o -- '-----END CERTIFICATE-----' | wc -l | tr -d ' ' || true)"
+  if [ "$begins" -ne 1 ] || [ "$ends" -ne 1 ]; then
+    rm -f "$tmp"
+    err "the fetched hub CA must contain exactly one PEM certificate (got ${begins} BEGIN / ${ends} END)"
+  fi
+
+  local body
+  body="$(tr -d '\r' < "$tmp" \
+    | sed -n '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/p' \
+    | sed -e 's/.*-----BEGIN CERTIFICATE-----//' -e 's/-----END CERTIFICATE-----.*//' \
+    | tr -d '[:space:]')"
+
+  local der
+  der="$(mktemp "${STATE_DIR}/.hub-ca.der.XXXXXX")"
+  if ! printf '%s' "$body" | base64 -d > "$der" 2>/dev/null || [ ! -s "$der" ]; then
+    rm -f "$tmp" "$der"
+    err "the fetched hub CA is not valid PEM/base64"
+  fi
+
+  local actual
+  if ! actual="$(sha256sum "$der")"; then
+    rm -f "$tmp" "$der"
+    err "the fetched hub CA is not valid PEM/base64"
+  fi
+  actual="${actual%% *}"
+  if [ -n "$CA_SHA256" ] && [ "$actual" != "$CA_SHA256" ]; then
+    rm -f "$tmp" "$der"
+    err "the fetched hub CA fingerprint ${actual} does not match CA_SHA256 ${CA_SHA256}"
+  fi
+
+  # Write the verified DER as canonical PEM: the worker must read exactly what
+  # was checked, not whatever else the unverified fetch returned.
+  if ! {
+    printf '%s\n' '-----BEGIN CERTIFICATE-----'
+    base64 -w 64 "$der"
+    printf '%s\n' '-----END CERTIFICATE-----'
+  } > "$tmp"; then
+    rm -f "$tmp" "$der"
+    err "could not write the hub CA file"
+  fi
+  rm -f "$der"
+
+  if ! curl -fsS --cacert "$tmp" "${HUB_URL}/healthz" >/dev/null; then
+    rm -f "$tmp"
+    err "the hub is still not trusted with its CA (check that the certificate matches ${HUB_URL})"
+  fi
+
+  chmod 0600 "$tmp"
+  if ! mv -f "$tmp" "${STATE_DIR}/hub-ca.crt"; then
+    rm -f "$tmp"
+    err "could not install the hub CA at ${STATE_DIR}/hub-ca.crt"
+  fi
+  HUB_CA_CERT_PATH="${STATE_DIR}/hub-ca.crt"
+  HUB_CA_CURL_PATH="${STATE_DIR}/hub-ca.crt"
+  log "hub CA kept at ${STATE_DIR}/hub-ca.crt"
 }
 
 main "$@"
