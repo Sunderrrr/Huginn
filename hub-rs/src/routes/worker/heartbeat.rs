@@ -189,7 +189,16 @@ pub(super) async fn heartbeat(
         if row.auto_update_enabled {
             if let Some(worker_version) = &body.worker_version {
                 if *worker_version != target {
-                    auto_queue_update(&state, &vm, &target, row, &allowed_domains).await;
+                    if crate::services::versioning::is_downgrade(&target, worker_version) {
+                        tracing::debug!(
+                            vm_id = %vm.id,
+                            worker_version = %worker_version,
+                            target_version = %target,
+                            "auto-update skipped: the target is older than the worker"
+                        );
+                    } else {
+                        auto_queue_update(&state, &vm, &target, row, &allowed_domains).await;
+                    }
                 }
             }
         }
@@ -212,6 +221,12 @@ async fn auto_queue_update(
 ) {
     let result: Result<(), String> = async {
         if crate::models::task::has_inflight_update(&state.pool, vm.id)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(());
+        }
+        if crate::models::task::has_recent_failed_auto_update(&state.pool, vm.id, target)
             .await
             .map_err(|e| e.to_string())?
         {
@@ -688,5 +703,283 @@ mod tests {
             1,
             "only the transition winner emits the recovery notification"
         );
+    }
+
+    // ---- auto-update -------------------------------------------------------
+
+    struct AutoUpdateFixture {
+        pool: sqlx::PgPool,
+        app: axum::Router,
+        vm: crate::models::vm::VM,
+        secret: &'static str,
+    }
+
+    async fn setup_auto_update_fixture(
+        target: &str,
+    ) -> Option<(tokio::sync::MutexGuard<'static, ()>, AutoUpdateFixture)> {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return None;
+        };
+        let guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = crate::db::connect(&url, 4).await.expect("connect");
+        sqlx::query("DROP SCHEMA public CASCADE")
+            .execute(&pool)
+            .await
+            .expect("drop schema");
+        sqlx::query("CREATE SCHEMA public")
+            .execute(&pool)
+            .await
+            .expect("create schema");
+        crate::db::run_migrations(&pool).await.expect("migrations");
+
+        crate::models::setting::upsert(
+            &pool,
+            crate::models::setting::SettingValues {
+                target_worker_version: target.to_owned(),
+                target_release_repo: "example/huginn".into(),
+                allowed_release_domains: serde_json::json!(["github.com"]),
+                auto_update_enabled: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("settings");
+
+        let config = crate::config::Config {
+            require_tls: false,
+            ..crate::config::Config::default()
+        };
+        let state = WorkerState::new(pool.clone(), config);
+        let app = crate::routes::worker::router(state.clone());
+
+        let secret = "s3cret";
+        let mut new = crate::models::vm::VmNew::new("worker-auto", WorkerArch::Amd64);
+        new.worker_secret_hash = Some(state.security.hash_secret(secret));
+        let vm = crate::models::vm::create(&pool, new).await.expect("vm");
+        let vm = crate::models::vm::approve(&pool, vm.id, None)
+            .await
+            .expect("approve")
+            .expect("vm exists");
+
+        Some((
+            guard,
+            AutoUpdateFixture {
+                pool,
+                app,
+                vm,
+                secret,
+            },
+        ))
+    }
+
+    async fn send_heartbeat(
+        fixture: &AutoUpdateFixture,
+        worker_version: &str,
+    ) -> axum::response::Response {
+        use tower::ServiceExt;
+
+        let mut request = crate::routes::worker::testing::json_request(
+            "POST",
+            "/api/worker/heartbeat",
+            serde_json::json!({ "worker_version": worker_version }),
+        );
+        request
+            .headers_mut()
+            .insert("x-worker-id", fixture.vm.id.to_string().parse().unwrap());
+        request
+            .headers_mut()
+            .insert("x-worker-secret", fixture.secret.parse().unwrap());
+        fixture.app.clone().oneshot(request).await.unwrap()
+    }
+
+    async fn pending_update_count(pool: &sqlx::PgPool, vm_id: uuid::Uuid) -> i64 {
+        let (count,): (i64,) = sqlx::query_as(
+            "SELECT count(*) FROM tasks \
+             WHERE vm_id = $1 AND type = 'update'::task_type \
+               AND status = 'pending'::task_status",
+        )
+        .bind(vm_id)
+        .fetch_one(pool)
+        .await
+        .expect("count tasks");
+        count
+    }
+
+    async fn insert_auto_update_task(
+        pool: &sqlx::PgPool,
+        vm_id: uuid::Uuid,
+        target: &str,
+        status: crate::models::enums::TaskStatus,
+        finished_at: chrono::DateTime<Utc>,
+    ) {
+        sqlx::query(
+            "INSERT INTO tasks (id, vm_id, type, action_name, payload, status, retries, \
+             created_by, finished_at, created_at, updated_at) \
+             VALUES ($1, $2, 'update'::task_type, 'update_worker', $3, $4, 0, \
+             'auto-update', $5, $5, $5)",
+        )
+        .bind(uuid::Uuid::new_v4())
+        .bind(vm_id)
+        .bind(serde_json::json!({ "target_version": target }))
+        .bind(status)
+        .bind(finished_at)
+        .execute(pool)
+        .await
+        .expect("insert update task");
+    }
+
+    #[tokio::test]
+    async fn auto_update_older_target_queues_nothing() {
+        use axum::http::StatusCode;
+
+        let Some((_guard, fx)) = setup_auto_update_fixture("v1.0.0").await else {
+            return;
+        };
+        let response = send_heartbeat(&fx, "v2.0.0").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            pending_update_count(&fx.pool, fx.vm.id).await,
+            0,
+            "an older target must not create an automatic update task"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_update_newer_target_queues_one_task() {
+        use axum::http::StatusCode;
+
+        let Some((_guard, fx)) = setup_auto_update_fixture("v2.0.0").await else {
+            return;
+        };
+        let response = send_heartbeat(&fx, "v1.0.0").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(pending_update_count(&fx.pool, fx.vm.id).await, 1);
+    }
+
+    #[tokio::test]
+    async fn auto_update_recent_failure_for_same_target_is_not_retried() {
+        let Some((_guard, fx)) = setup_auto_update_fixture("v2.0.0").await else {
+            return;
+        };
+        insert_auto_update_task(
+            &fx.pool,
+            fx.vm.id,
+            "v2.0.0",
+            crate::models::enums::TaskStatus::Failed,
+            Utc::now(),
+        )
+        .await;
+        send_heartbeat(&fx, "v1.0.0").await;
+        assert_eq!(
+            pending_update_count(&fx.pool, fx.vm.id).await,
+            0,
+            "a recent failed auto-update toward the same target must back off"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_update_recent_timeout_for_same_target_is_not_retried() {
+        let Some((_guard, fx)) = setup_auto_update_fixture("v2.0.0").await else {
+            return;
+        };
+        insert_auto_update_task(
+            &fx.pool,
+            fx.vm.id,
+            "v2.0.0",
+            crate::models::enums::TaskStatus::Timeout,
+            Utc::now(),
+        )
+        .await;
+        send_heartbeat(&fx, "v1.0.0").await;
+        assert_eq!(
+            pending_update_count(&fx.pool, fx.vm.id).await,
+            0,
+            "a recent timed-out auto-update toward the same target must back off"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_update_old_failure_for_same_target_is_retried() {
+        let Some((_guard, fx)) = setup_auto_update_fixture("v2.0.0").await else {
+            return;
+        };
+        insert_auto_update_task(
+            &fx.pool,
+            fx.vm.id,
+            "v2.0.0",
+            crate::models::enums::TaskStatus::Failed,
+            Utc::now() - chrono::Duration::hours(7),
+        )
+        .await;
+        send_heartbeat(&fx, "v1.0.0").await;
+        assert_eq!(pending_update_count(&fx.pool, fx.vm.id).await, 1);
+    }
+
+    #[tokio::test]
+    async fn auto_update_recent_failure_for_new_target_is_tried_immediately() {
+        let Some((_guard, fx)) = setup_auto_update_fixture("v2.0.0").await else {
+            return;
+        };
+        insert_auto_update_task(
+            &fx.pool,
+            fx.vm.id,
+            "v1.5.0",
+            crate::models::enums::TaskStatus::Failed,
+            Utc::now(),
+        )
+        .await;
+        send_heartbeat(&fx, "v1.0.0").await;
+        assert_eq!(pending_update_count(&fx.pool, fx.vm.id).await, 1);
+    }
+
+    #[tokio::test]
+    async fn auto_update_unreadable_version_keeps_current_behavior() {
+        for (target, worker_version) in [("nightly", "v1.0.0"), ("v1.0.0", "nightly")] {
+            let Some((guard, fx)) = setup_auto_update_fixture(target).await else {
+                return;
+            };
+            send_heartbeat(&fx, worker_version).await;
+            assert_eq!(
+                pending_update_count(&fx.pool, fx.vm.id).await,
+                1,
+                "unreadable versions must keep the previous auto-update behavior"
+            );
+            drop(guard);
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_update_manual_update_after_failure_is_accepted() {
+        let Some((_guard, fx)) = setup_auto_update_fixture("v2.0.0").await else {
+            return;
+        };
+        insert_auto_update_task(
+            &fx.pool,
+            fx.vm.id,
+            "v2.0.0",
+            crate::models::enums::TaskStatus::Failed,
+            Utc::now(),
+        )
+        .await;
+        let fleet = crate::routes::fleet::FleetState::new(
+            fx.pool.clone(),
+            crate::config::Config {
+                require_tls: false,
+                ..crate::config::Config::default()
+            },
+        );
+        let task = crate::routes::fleet::tasks::create_update_task(
+            &fleet,
+            &fx.vm,
+            "v2.0.0",
+            "example/huginn",
+            &["github.com".to_owned()],
+            "manual-user",
+        )
+        .await
+        .expect("manual update must not be blocked by the auto-update backoff");
+        assert_eq!(task.task_type, crate::models::enums::TaskType::Update);
+        assert_eq!(pending_update_count(&fx.pool, fx.vm.id).await, 1);
     }
 }

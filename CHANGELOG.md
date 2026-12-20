@@ -7,6 +7,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Security
+- **The hub no longer re-queues an automatic worker update that the worker
+  refuses or that keeps failing.** It skips automatic update tasks when the
+  target version is older than the worker's reported version (semver order,
+  optional `v`; unreadable versions and manual updates keep their previous
+  behavior) and waits six hours after a failed or timed-out automatic update
+  toward the same version before trying again, while a new target is attempted
+  immediately.
 - **Worker self-updates now verify a minisign signature of the release
   checksums before trusting a hash or downloading a binary.** The worker
   downloads `<checksums_url>.minisig` from the same allowlisted host and checks

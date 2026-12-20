@@ -79,6 +79,21 @@ pub fn build_release_urls(
     Ok(urls)
 }
 
+/// True when `target` is an older release than `current` by semver precedence
+/// (an optional leading `v` is accepted). Unparseable versions return `false`
+/// so callers keep their existing behavior.
+pub fn is_downgrade(target: &str, current: &str) -> bool {
+    fn parse(raw: &str) -> Option<semver::Version> {
+        semver::Version::parse(raw.strip_prefix('v').unwrap_or(raw)).ok()
+    }
+    match (parse(target), parse(current)) {
+        (Some(target), Some(current)) => {
+            target.cmp_precedence(&current) == std::cmp::Ordering::Less
+        }
+        _ => false,
+    }
+}
+
 /// A tag like "v1.2.3" — same character class as `versioning._VERSION_RE`.
 pub fn valid_version(version: &str) -> bool {
     !version.is_empty()
@@ -115,4 +130,22 @@ pub fn validate_url_host(url: &str, allowed_domains: &[String]) -> Result<(), St
         return Err(format!("release host {host:?} not in allowlist"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_downgrade_uses_semver_precedence_with_optional_v() {
+        assert!(is_downgrade("v1.2.3", "v1.10.0"));
+        assert!(is_downgrade("1.2.3", "v1.2.4"));
+        assert!(is_downgrade("v1.0.0-rc.1", "v1.0.0"));
+        assert!(!is_downgrade("v1.2.3", "v1.2.3"));
+        assert!(!is_downgrade("v1.2.3", "1.2.3"));
+        assert!(!is_downgrade("v2.0.0", "v1.9.9"));
+        assert!(!is_downgrade("1.0.0+a", "1.0.0+b"));
+        assert!(!is_downgrade("nightly", "v1.0.0"));
+        assert!(!is_downgrade("v1.0.0", "nightly"));
+    }
 }
