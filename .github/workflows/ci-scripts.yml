@@ -53,6 +53,13 @@ jobs:
       - name: Run sign release test
         run: |
           bash scripts/tests/sign-release.test.sh
+      - name: Run dashboard edge headers test
+        run: |
+          if ! command -v nginx >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends nginx
+          fi
+          bash scripts/tests/dashboard-edge-headers.test.sh
       - name: Parse the PowerShell scripts
         # The Windows scripts are parsed with the real PowerShell parser
         # (pwsh is preinstalled on the runner): a syntax error is caught here

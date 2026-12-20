@@ -7,6 +7,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Security
+- **The dashboard keeps its security headers when nginx serves it alone.**
+  nginx dropped every `server` security header on the pages that also set a
+  cache header (`/index.html` and `/assets/`), so the main page had no CSP
+  and no frame protection without Caddy in front. The headers now live in one
+  file included at each level. `server_tokens off` hides the nginx version,
+  and the Caddy CSP also sets `frame-src 'none'` and `form-action 'self'`.
 - **The hub no longer re-queues an automatic worker update that the worker
   refuses or that keeps failing.** It skips automatic update tasks when the
   target version is older than the worker's reported version (semver order,
