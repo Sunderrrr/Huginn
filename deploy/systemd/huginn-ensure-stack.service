@@ -1,0 +1,12 @@
+[Unit]
+Description=Ensure the Huginn stack is running
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# KillMode=process keeps conmon alive: the default control-group mode kills
+# the container supervisor when this oneshot exits, leaving containers
+# unsupervised and hiding their state from podman.
+KillMode=process
+ExecStart=/opt/huginn/scripts/ensure-stack.sh

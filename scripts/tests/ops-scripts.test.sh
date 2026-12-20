@@ -9,6 +9,7 @@ REPO_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 BASH_BIN="$(command -v bash)"
 REAL_MV="$(command -v mv)"
 REAL_TOUCH="$(command -v touch)"
+REAL_DATE="$(command -v date)"
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/huginn-ops-scripts.XXXXXX")"
 mkdir -p "$WORK_DIR/home"
@@ -41,6 +42,8 @@ last=""
 for arg in "$@"; do
   last="$arg"
 done
+state="${FAKE_LOG}.state"
+mkdir -p "$state"
 
 if [ "${1:-}" = "container" ] && [ "${2:-}" = "exists" ]; then
   exit 1
@@ -53,7 +56,31 @@ if [ "${1:-}" = "container" ] && [ "${2:-}" = "inspect" ]; then
 fi
 if [ "${1:-}" = "inspect" ]; then
   case "$*" in
+    *"{{.Config.Labels}}"*)
+      if [ -n "${FAKE_LABEL_INSPECT_FAIL_CONTAINER:-}" ] && [ "$last" = "${FAKE_LABEL_INSPECT_FAIL_CONTAINER}" ]; then
+        echo "error: inspect failed" >&2
+        exit 125
+      fi ;;
+    *"{{.State.Running}}"*)
+      if [ -n "${FAKE_RUNNING_INSPECT_FAIL_CONTAINER:-}" ] && [ "$last" = "${FAKE_RUNNING_INSPECT_FAIL_CONTAINER}" ]; then
+        echo "error: inspect failed" >&2
+        exit 125
+      fi ;;
+  esac
+  case "$*" in
     *"{{.Pod}}"*) printf '%s\n' "${FAKE_POD_ID:-}" ;;
+    *"{{.Config.Labels}}"*)
+      if [ -n "${FAKE_NO_LABEL_CONTAINER:-}" ] && [ "$last" = "${FAKE_NO_LABEL_CONTAINER}" ]; then
+        echo 'map[]'
+      else
+        echo 'map[com.docker.compose.project:huginn]'
+      fi ;;
+    *"{{.RestartCount}}"*)
+      if [ -n "${FAKE_RESTART_COUNT_CONTAINER:-}" ] && [ "$last" = "${FAKE_RESTART_COUNT_CONTAINER}" ]; then
+        printf '%s\n' "${FAKE_RESTART_COUNT:-0}"
+      else
+        echo 0
+      fi ;;
     *"{{.State.Running}}"*)
       if [ -n "${FAKE_STOPPED_CONTAINER:-}" ] && [ "$last" = "${FAKE_STOPPED_CONTAINER}" ]; then
         echo false
@@ -67,7 +94,9 @@ if [ "${1:-}" = "inspect" ]; then
       else
         echo healthy
       fi ;;
-    *) echo "" ;;
+    *)
+      echo "fake $name: unexpected inspect format: $*" >&2
+      exit 99 ;;
   esac
   exit 0
 fi
@@ -78,11 +107,37 @@ if [ "${1:-}" = "ps" ]; then
   exit 0
 fi
 if [ "${1:-}" = "rm" ]; then
+  target=""
+  for arg in "${@:2}"; do
+    case "$arg" in
+      -f) ;;
+      *) target="$arg" ;;
+    esac
+  done
+  if [ "${FAKE_RM_DEPENDENCY:-0}" = "1" ]; then
+    if [ "$target" = "huginn-hub" ]; then
+      for dep in huginn-caddy huginn-dashboard huginn-mcp; do
+        if [ ! -e "$state/removed-$dep" ]; then
+          echo "Error: container $target has dependent containers" >&2
+          exit 125
+        fi
+      done
+    fi
+    case "$target" in
+      huginn-caddy|huginn-dashboard|huginn-mcp) : > "$state/removed-$target" ;;
+    esac
+  fi
   if [ "${FAKE_RM_FAIL:-0}" = "1" ]; then exit 1; fi
+  exit 0
+fi
+if [ "${1:-}" = "pod" ] && [ "${2:-}" = "rm" ]; then
   exit 0
 fi
 if [ "${1:-}" = "kill" ]; then
   if [ "${FAKE_KILL_FAIL:-0}" = "1" ]; then exit 1; fi
+  exit 0
+fi
+if [ "${1:-}" = "start" ]; then
   exit 0
 fi
 if [ "${1:-}" = "exec" ]; then
@@ -95,7 +150,15 @@ if [ "${1:-}" = "exec" ]; then
   esac
   exit 0
 fi
-exit 0
+if [ "${1:-}" = "compose" ]; then
+  if [ "${FAKE_COMPOSE_FAIL:-0}" = "1" ]; then
+    echo "Error: compose failed" >&2
+    exit 1
+  fi
+  exit 0
+fi
+echo "fake $name: unexpected command: $*" >&2
+exit 99
 EOF
   chmod +x "$1"
 }
@@ -113,6 +176,15 @@ EOF
 cat > "$FAKE_BIN/sleep" <<'EOF'
 #!/usr/bin/env bash
 exit 0
+EOF
+
+cat > "$FAKE_BIN/date" <<EOF
+#!/usr/bin/env bash
+if [ -n "\${FAKE_DATE_FIXED:-}" ]; then
+  printf '%s\n' "\${FAKE_DATE_FIXED}"
+  exit 0
+fi
+exec "${REAL_DATE}" "\$@"
 EOF
 
 cat > "$FAKE_BIN/curl" <<'EOF'
@@ -198,6 +270,7 @@ run_script() {
   OUT_FILE="$WORK_DIR/$name.out"
   ERR_FILE="$WORK_DIR/$name.err"
   rm -f "$LAST_LOG"
+  rm -rf "$LAST_LOG.state"
   set +e
   env -i \
     PATH="$TEST_PATH" \
@@ -263,6 +336,40 @@ assert_file_lacks() {
   local msg="$3"
   if [ -f "$file" ] && grep -qF -- "$needle" "$file"; then
     fail "$msg (unexpected '$needle' in $file)"
+  fi
+}
+
+log_line_first() {
+  grep -nF -- "$2" "$1" | sed -n '1s/:.*//p'
+}
+
+log_line_last() {
+  grep -nF -- "$2" "$1" | sed -n '$s/:.*//p'
+}
+
+assert_log_before() {
+  local log="$1"
+  local first="$2"
+  local second="$3"
+  local msg="$4"
+  local a b
+  a="$(log_line_first "$log" "$first" || true)"
+  b="$(log_line_last "$log" "$second" || true)"
+  if [ -z "$a" ] || [ -z "$b" ] || [ "$a" -ge "$b" ]; then
+    fail "$msg (expected '$first' before '$second' in $(cat "$log" 2>/dev/null || true))"
+  fi
+}
+
+assert_log_last_before() {
+  local log="$1"
+  local first="$2"
+  local second="$3"
+  local msg="$4"
+  local a b
+  a="$(log_line_last "$log" "$first" || true)"
+  b="$(log_line_first "$log" "$second" || true)"
+  if [ -z "$a" ] || [ -z "$b" ] || [ "$a" -ge "$b" ]; then
+    fail "$msg (expected the last '$first' before '$second' in $(cat "$log" 2>/dev/null || true))"
   fi
 }
 
@@ -334,6 +441,7 @@ for c in huginn-caddy huginn-dashboard huginn-mcp huginn-hub huginn-postgres; do
 done
 assert_log_lacks "$LAST_LOG" "container exists" "ensure-stack must not use container exists"
 assert_log_lacks "$LAST_LOG" "podman" "CONTAINER_ENGINE=docker must not use podman"
+assert_log_lacks "$LAST_LOG" "rm -f" "a healthy stack must not remove any container"
 assert_log_lacks "$LAST_LOG" "compose" "a healthy Docker stack must not be recreated"
 
 # --- ensure-stack.sh: unhealthy container recreates only project containers --
@@ -369,6 +477,305 @@ assert_ok "ensure-stack cooldown run should succeed"
 assert_log_lacks "$LAST_LOG" "rm -f" "the 10-minute cooldown must prevent a second recreate"
 assert_log_lacks "$LAST_LOG" "compose" "the 10-minute cooldown must prevent a second compose up"
 
+# --- ensure-stack.sh: unlabelled container is removed alone and recreated ---
+ENSURE_LABEL_LAST="$WORK_DIR/ensure-unlabelled.last"
+ENSURE_LABEL_LOG="$WORK_DIR/ensure-unlabelled.stack.log"
+run_script ensure-unlabelled \
+  CONTAINER_ENGINE=docker \
+  FAKE_NO_LABEL_CONTAINER=huginn-caddy \
+  HUGINN_DEPLOY_DIR="$ENSURE_DEPLOY" \
+  HUGINN_ENSURE_STACK_LOG="$ENSURE_LABEL_LOG" \
+  HUGINN_LAST_RECREATE_FILE="$ENSURE_LABEL_LAST" \
+  "$BASH_BIN" "$REPO_DIR/scripts/ensure-stack.sh"
+assert_ok "ensure-stack with an unlabelled container should succeed"
+assert_log_has "$LAST_LOG" "docker rm -f huginn-caddy" \
+  "ensure-stack must remove an unlabelled container"
+assert_log_has "$LAST_LOG" "docker compose -f docker-compose.prod.yml --env-file .env.prod up -d" \
+  "ensure-stack must recreate the project after removing an unlabelled container"
+for c in huginn-dashboard huginn-mcp huginn-hub huginn-postgres; do
+  assert_log_lacks "$LAST_LOG" "docker rm -f $c" \
+    "removing an unlabelled container must not remove $c"
+done
+assert_file_has "$ENSURE_LABEL_LOG" "not a compose project container" \
+  "ensure-stack must log why the unlabelled container was recreated"
+
+run_script ensure-unlabelled-cooldown \
+  CONTAINER_ENGINE=docker \
+  FAKE_NO_LABEL_CONTAINER=huginn-caddy \
+  HUGINN_DEPLOY_DIR="$ENSURE_DEPLOY" \
+  HUGINN_ENSURE_STACK_LOG="$WORK_DIR/ensure-unlabelled-cooldown.stack.log" \
+  HUGINN_LAST_RECREATE_FILE="$ENSURE_LABEL_LAST" \
+  "$BASH_BIN" "$REPO_DIR/scripts/ensure-stack.sh"
+assert_ok "ensure-stack cooldown after an unlabelled recreate should succeed"
+assert_log_lacks "$LAST_LOG" "rm -f" \
+  "the 10-minute cooldown must prevent a second unlabelled recreate"
+assert_log_lacks "$LAST_LOG" "compose" \
+  "the 10-minute cooldown must prevent a second unlabelled compose up"
+
+# --- ensure-stack.sh: a failed inspect skips the container ------------------
+ENSURE_INSPECT_LAST="$WORK_DIR/ensure-inspect-fail.last"
+ENSURE_LABEL_FAIL_LOG="$WORK_DIR/ensure-label-inspect-fail.stack.log"
+run_script ensure-label-inspect-fail \
+  CONTAINER_ENGINE=docker \
+  FAKE_LABEL_INSPECT_FAIL_CONTAINER=huginn-caddy \
+  HUGINN_DEPLOY_DIR="$ENSURE_DEPLOY" \
+  HUGINN_ENSURE_STACK_LOG="$ENSURE_LABEL_FAIL_LOG" \
+  HUGINN_LAST_RECREATE_FILE="$ENSURE_INSPECT_LAST" \
+  "$BASH_BIN" "$REPO_DIR/scripts/ensure-stack.sh"
+assert_ok "ensure-stack with a failed label inspect should succeed"
+assert_log_lacks "$LAST_LOG" "docker rm -f" \
+  "a failed label inspect must not remove anything"
+assert_log_lacks "$LAST_LOG" "docker start" \
+  "a failed label inspect must not start anything"
+assert_log_lacks "$LAST_LOG" "compose" \
+  "a failed label inspect must not run compose"
+assert_file_has "$ENSURE_LABEL_FAIL_LOG" "inspect failed for huginn-caddy" \
+  "ensure-stack must log the failed label inspect"
+
+ENSURE_RUNNING_FAIL_LOG="$WORK_DIR/ensure-running-inspect-fail.stack.log"
+run_script ensure-running-inspect-fail \
+  CONTAINER_ENGINE=docker \
+  FAKE_RUNNING_INSPECT_FAIL_CONTAINER=huginn-caddy \
+  HUGINN_DEPLOY_DIR="$ENSURE_DEPLOY" \
+  HUGINN_ENSURE_STACK_LOG="$ENSURE_RUNNING_FAIL_LOG" \
+  HUGINN_LAST_RECREATE_FILE="$ENSURE_INSPECT_LAST" \
+  "$BASH_BIN" "$REPO_DIR/scripts/ensure-stack.sh"
+assert_ok "ensure-stack with a failed State.Running inspect should succeed"
+assert_log_lacks "$LAST_LOG" "docker rm -f" \
+  "a failed State.Running inspect must not remove anything"
+assert_log_lacks "$LAST_LOG" "docker start" \
+  "a failed State.Running inspect must not start anything"
+assert_log_lacks "$LAST_LOG" "compose" \
+  "a failed State.Running inspect must not run compose"
+assert_file_has "$ENSURE_RUNNING_FAIL_LOG" "inspect failed for huginn-caddy" \
+  "ensure-stack must log the failed State.Running inspect"
+
+# --- ensure-stack.sh: a first stopped pass marks, the second recreates ------
+ENSURE_LOOP_LAST="$WORK_DIR/ensure-loop.last"
+ENSURE_LOOP_LOG_1="$WORK_DIR/ensure-loop-1.stack.log"
+ENSURE_LOOP_LOG_2="$WORK_DIR/ensure-loop-2.stack.log"
+run_script ensure-loop-1 \
+  CONTAINER_ENGINE=docker \
+  FAKE_STOPPED_CONTAINER=huginn-caddy \
+  HUGINN_DEPLOY_DIR="$ENSURE_DEPLOY" \
+  HUGINN_ENSURE_STACK_LOG="$ENSURE_LOOP_LOG_1" \
+  HUGINN_LAST_RECREATE_FILE="$ENSURE_LOOP_LAST" \
+  "$BASH_BIN" "$REPO_DIR/scripts/ensure-stack.sh"
+assert_ok "first ensure-stack pass with a still-stopped container should succeed"
+assert_log_has "$LAST_LOG" "docker start huginn-caddy" \
+  "ensure-stack must try to start a stopped container"
+assert_log_lacks "$LAST_LOG" "docker rm -f" \
+  "a still-stopped container must not be removed on the first pass"
+assert_log_lacks "$LAST_LOG" "compose" \
+  "a still-stopped container must not recreate the stack on the first pass"
+if [ ! -s "${ENSURE_LOOP_LAST}.restart-stopped-huginn-caddy" ]; then
+  fail "the first still-stopped pass must write a marker"
+fi
+run_script ensure-loop-2 \
+  CONTAINER_ENGINE=docker \
+  FAKE_STOPPED_CONTAINER=huginn-caddy \
+  HUGINN_DEPLOY_DIR="$ENSURE_DEPLOY" \
+  HUGINN_ENSURE_STACK_LOG="$ENSURE_LOOP_LOG_2" \
+  HUGINN_LAST_RECREATE_FILE="$ENSURE_LOOP_LAST" \
+  "$BASH_BIN" "$REPO_DIR/scripts/ensure-stack.sh"
+assert_ok "second ensure-stack pass with a still-stopped container should succeed"
+assert_log_has "$LAST_LOG" "docker start huginn-caddy" \
+  "ensure-stack must try to start a stopped container again"
+assert_log_has "$LAST_LOG" "docker rm -f huginn-caddy" \
+  "ensure-stack must recreate a container still stopped after start on the second pass"
+assert_log_has "$LAST_LOG" "docker compose -f docker-compose.prod.yml --env-file .env.prod up -d" \
+  "ensure-stack must run compose after a restart-loop repair"
+for c in huginn-dashboard huginn-mcp huginn-hub huginn-postgres; do
+  assert_log_lacks "$LAST_LOG" "docker rm -f $c" \
+    "repairing a restart loop must not remove $c"
+done
+assert_file_has "$ENSURE_LOOP_LOG_2" "restart loop" \
+  "ensure-stack must log why the looping container was recreated"
+if [ -e "${ENSURE_LOOP_LAST}.restart-stopped-huginn-caddy" ]; then
+  fail "recreating the container must clear its stopped marker"
+fi
+
+# --- ensure-stack.sh: a rising RestartCount triggers the same repair ---------
+ENSURE_RC_LAST="$WORK_DIR/ensure-restart-count.last"
+run_script ensure-restart-count-1 \
+  CONTAINER_ENGINE=docker \
+  FAKE_RESTART_COUNT_CONTAINER=huginn-hub \
+  FAKE_RESTART_COUNT=2 \
+  HUGINN_DEPLOY_DIR="$ENSURE_DEPLOY" \
+  HUGINN_ENSURE_STACK_LOG="$WORK_DIR/ensure-restart-count-1.stack.log" \
+  HUGINN_LAST_RECREATE_FILE="$ENSURE_RC_LAST" \
+  "$BASH_BIN" "$REPO_DIR/scripts/ensure-stack.sh"
+assert_ok "first ensure-stack pass with a restart count should succeed"
+assert_log_lacks "$LAST_LOG" "rm -f" \
+  "a first observed RestartCount must not trigger a recreate"
+run_script ensure-restart-count-2 \
+  CONTAINER_ENGINE=docker \
+  FAKE_RESTART_COUNT_CONTAINER=huginn-hub \
+  FAKE_RESTART_COUNT=3 \
+  HUGINN_DEPLOY_DIR="$ENSURE_DEPLOY" \
+  HUGINN_ENSURE_STACK_LOG="$WORK_DIR/ensure-restart-count-2.stack.log" \
+  HUGINN_LAST_RECREATE_FILE="$ENSURE_RC_LAST" \
+  "$BASH_BIN" "$REPO_DIR/scripts/ensure-stack.sh"
+assert_ok "ensure-stack pass with a small RestartCount rise should succeed"
+assert_log_lacks "$LAST_LOG" "rm -f" \
+  "a RestartCount rise of 1 must not trigger a recreate"
+assert_log_lacks "$LAST_LOG" "compose" \
+  "a RestartCount rise of 1 must not recreate the stack"
+run_script ensure-restart-count-3 \
+  CONTAINER_ENGINE=docker \
+  FAKE_RESTART_COUNT_CONTAINER=huginn-hub \
+  FAKE_RESTART_COUNT=6 \
+  HUGINN_DEPLOY_DIR="$ENSURE_DEPLOY" \
+  HUGINN_ENSURE_STACK_LOG="$WORK_DIR/ensure-restart-count-3.stack.log" \
+  HUGINN_LAST_RECREATE_FILE="$ENSURE_RC_LAST" \
+  "$BASH_BIN" "$REPO_DIR/scripts/ensure-stack.sh"
+assert_ok "ensure-stack pass with a RestartCount rise of 3 should succeed"
+assert_log_has "$LAST_LOG" "docker rm -f huginn-hub" \
+  "a RestartCount rise of 3 must recreate the looping container"
+assert_log_has "$LAST_LOG" "docker compose -f docker-compose.prod.yml --env-file .env.prod up -d" \
+  "a RestartCount rise of 3 must recreate the stack through compose"
+for c in huginn-caddy huginn-dashboard huginn-mcp huginn-postgres; do
+  assert_log_lacks "$LAST_LOG" "docker rm -f $c" \
+    "a rising RestartCount must not remove $c"
+done
+assert_file_has "$WORK_DIR/ensure-restart-count-3.stack.log" "RestartCount" \
+  "ensure-stack must log the RestartCount reason"
+
+# --- ensure-stack.sh: an unlabelled postgres is never removed ----------------
+ENSURE_PG_LAST="$WORK_DIR/ensure-pg.last"
+ENSURE_PG_LOG="$WORK_DIR/ensure-pg.stack.log"
+run_script ensure-pg-unlabelled \
+  CONTAINER_ENGINE=docker \
+  FAKE_NO_LABEL_CONTAINER=huginn-postgres \
+  HUGINN_DEPLOY_DIR="$ENSURE_DEPLOY" \
+  HUGINN_ENSURE_STACK_LOG="$ENSURE_PG_LOG" \
+  HUGINN_LAST_RECREATE_FILE="$ENSURE_PG_LAST" \
+  "$BASH_BIN" "$REPO_DIR/scripts/ensure-stack.sh"
+assert_rc 1 "an unlabelled postgres must stop ensure-stack"
+assert_log_lacks "$LAST_LOG" "rm -f" \
+  "an unlabelled postgres must never be removed"
+assert_log_lacks "$LAST_LOG" "compose" \
+  "an unlabelled postgres must stop before compose runs"
+assert_file_has "$ENSURE_PG_LOG" "refusing to remove" \
+  "ensure-stack must log the postgres refusal"
+assert_file_has "$ERR_FILE" "refusing to remove" \
+  "ensure-stack must report the postgres refusal on stderr"
+
+# --- ensure-stack.sh: a stopped postgres is started but never removed --------
+ENSURE_PG_STOP_LAST="$WORK_DIR/ensure-pg-stop.last"
+ENSURE_PG_STOP_LOG_2="$WORK_DIR/ensure-pg-stop-2.stack.log"
+run_script ensure-pg-stopped-1 \
+  CONTAINER_ENGINE=docker \
+  FAKE_STOPPED_CONTAINER=huginn-postgres \
+  HUGINN_DEPLOY_DIR="$ENSURE_DEPLOY" \
+  HUGINN_ENSURE_STACK_LOG="$WORK_DIR/ensure-pg-stop-1.stack.log" \
+  HUGINN_LAST_RECREATE_FILE="$ENSURE_PG_STOP_LAST" \
+  "$BASH_BIN" "$REPO_DIR/scripts/ensure-stack.sh"
+assert_ok "ensure-stack with a stopped postgres should succeed"
+assert_log_has "$LAST_LOG" "docker start huginn-postgres" \
+  "a stopped postgres must still get a simple start"
+assert_log_lacks "$LAST_LOG" "docker rm -f huginn-postgres" \
+  "a stopped postgres must never be removed"
+assert_log_lacks "$LAST_LOG" "compose" \
+  "a stopped postgres must not trigger compose on the first pass"
+run_script ensure-pg-stopped-2 \
+  CONTAINER_ENGINE=docker \
+  FAKE_STOPPED_CONTAINER=huginn-postgres \
+  HUGINN_DEPLOY_DIR="$ENSURE_DEPLOY" \
+  HUGINN_ENSURE_STACK_LOG="$ENSURE_PG_STOP_LOG_2" \
+  HUGINN_LAST_RECREATE_FILE="$ENSURE_PG_STOP_LAST" \
+  "$BASH_BIN" "$REPO_DIR/scripts/ensure-stack.sh"
+assert_ok "ensure-stack with a postgres still stopped on the second pass should succeed"
+assert_log_lacks "$LAST_LOG" "docker rm -f huginn-postgres" \
+  "a postgres still stopped after start must never be removed"
+assert_log_lacks "$LAST_LOG" "compose" \
+  "a postgres still stopped after start must not trigger compose"
+assert_file_has "$ENSURE_PG_STOP_LOG_2" "refusing to remove huginn-postgres" \
+  "ensure-stack must log why it refuses to remove postgres"
+
+# --- ensure-stack.sh: a postgres restart loop never removes postgres ---------
+ENSURE_PG_RC_LAST="$WORK_DIR/ensure-pg-rc.last"
+ENSURE_PG_RC_LOG_2="$WORK_DIR/ensure-pg-rc-2.stack.log"
+run_script ensure-pg-rc-1 \
+  CONTAINER_ENGINE=docker \
+  FAKE_RESTART_COUNT_CONTAINER=huginn-postgres \
+  FAKE_RESTART_COUNT=1 \
+  HUGINN_DEPLOY_DIR="$ENSURE_DEPLOY" \
+  HUGINN_ENSURE_STACK_LOG="$WORK_DIR/ensure-pg-rc-1.stack.log" \
+  HUGINN_LAST_RECREATE_FILE="$ENSURE_PG_RC_LAST" \
+  "$BASH_BIN" "$REPO_DIR/scripts/ensure-stack.sh"
+assert_ok "first ensure-stack pass with a postgres restart count should succeed"
+run_script ensure-pg-rc-2 \
+  CONTAINER_ENGINE=docker \
+  FAKE_RESTART_COUNT_CONTAINER=huginn-postgres \
+  FAKE_RESTART_COUNT=4 \
+  HUGINN_DEPLOY_DIR="$ENSURE_DEPLOY" \
+  HUGINN_ENSURE_STACK_LOG="$ENSURE_PG_RC_LOG_2" \
+  HUGINN_LAST_RECREATE_FILE="$ENSURE_PG_RC_LAST" \
+  "$BASH_BIN" "$REPO_DIR/scripts/ensure-stack.sh"
+assert_ok "second ensure-stack pass with a postgres restart count should succeed"
+assert_log_lacks "$LAST_LOG" "docker rm -f huginn-postgres" \
+  "a postgres RestartCount rise must never remove postgres"
+assert_log_lacks "$LAST_LOG" "compose" \
+  "a postgres RestartCount rise must not trigger compose"
+assert_file_has "$ENSURE_PG_RC_LOG_2" "refusing to remove huginn-postgres" \
+  "ensure-stack must log why it refuses to remove a looping postgres"
+
+# --- ensure-stack.sh: podman dependents are removed in reverse order ---------
+ENSURE_DEP_LAST="$WORK_DIR/ensure-dependents.last"
+ENSURE_DEP_LOG="$WORK_DIR/ensure-dependents.stack.log"
+run_script ensure-dependents \
+  CONTAINER_ENGINE=podman \
+  FAKE_NO_LABEL_CONTAINER=huginn-hub \
+  FAKE_RM_DEPENDENCY=1 \
+  HUGINN_DEPLOY_DIR="$ENSURE_DEPLOY" \
+  HUGINN_ENSURE_STACK_LOG="$ENSURE_DEP_LOG" \
+  HUGINN_LAST_RECREATE_FILE="$ENSURE_DEP_LAST" \
+  "$BASH_BIN" "$REPO_DIR/scripts/ensure-stack.sh"
+assert_ok "ensure-stack must handle podman dependents when removing the hub"
+assert_log_has "$LAST_LOG" "podman rm -f huginn-caddy" \
+  "a failed hub removal must remove caddy"
+assert_log_has "$LAST_LOG" "podman rm -f huginn-dashboard" \
+  "a failed hub removal must remove the dashboard"
+assert_log_has "$LAST_LOG" "podman rm -f huginn-mcp" \
+  "a failed hub removal must remove mcp"
+assert_log_has "$LAST_LOG" "podman-compose -f docker-compose.prod.yml --env-file .env.prod up -d" \
+  "ensure-stack must run compose after removing dependents"
+assert_log_lacks "$LAST_LOG" "podman rm -f huginn-postgres" \
+  "removing dependents must never remove postgres"
+hub_rm_count="$(grep -cF -- "podman rm -f huginn-hub" "$LAST_LOG" || true)"
+if [ "$hub_rm_count" != "2" ]; then
+  fail "the hub removal must be retried exactly once (got $hub_rm_count attempts)"
+fi
+assert_log_before "$LAST_LOG" "podman rm -f huginn-hub" "podman rm -f huginn-caddy" \
+  "removing dependents must start after the failed hub removal"
+assert_log_before "$LAST_LOG" "podman rm -f huginn-caddy" "podman rm -f huginn-dashboard" \
+  "caddy must be removed before the dashboard"
+assert_log_before "$LAST_LOG" "podman rm -f huginn-dashboard" "podman rm -f huginn-mcp" \
+  "the dashboard must be removed before mcp"
+assert_log_before "$LAST_LOG" "podman rm -f huginn-mcp" "podman rm -f huginn-hub" \
+  "mcp must be removed before the hub retry"
+assert_log_last_before "$LAST_LOG" "podman rm -f huginn-hub" \
+  "podman-compose -f docker-compose.prod.yml --env-file .env.prod up -d" \
+  "the hub retry must succeed before compose runs"
+assert_file_has "$ENSURE_DEP_LOG" "removing dependent container huginn-caddy" \
+  "ensure-stack must log the dependent containers it removes"
+
+# --- ensure-stack.sh: a failed compose up leaves a clear log line ------------
+ENSURE_COMPOSE_FAIL_LAST="$WORK_DIR/ensure-compose-fail.last"
+ENSURE_COMPOSE_FAIL_LOG="$WORK_DIR/ensure-compose-fail.stack.log"
+run_script ensure-compose-fail \
+  CONTAINER_ENGINE=docker \
+  FAKE_NO_LABEL_CONTAINER=huginn-caddy \
+  FAKE_COMPOSE_FAIL=1 \
+  HUGINN_DEPLOY_DIR="$ENSURE_DEPLOY" \
+  HUGINN_ENSURE_STACK_LOG="$ENSURE_COMPOSE_FAIL_LOG" \
+  HUGINN_LAST_RECREATE_FILE="$ENSURE_COMPOSE_FAIL_LAST" \
+  "$BASH_BIN" "$REPO_DIR/scripts/ensure-stack.sh"
+assert_ok "ensure-stack with a failed compose up should finish"
+assert_file_has "$ENSURE_COMPOSE_FAIL_LOG" "compose up -d failed" \
+  "ensure-stack must log a clear error when compose up fails"
+
 # --- ensure-stack.sh: missing shared library fails before any action ---------
 BROKEN_ENSURE="$WORK_DIR/broken-ensure"
 mkdir -p "$BROKEN_ENSURE"
@@ -403,6 +810,25 @@ assert_log_lacks "$LAST_LOG" "podman" "CONTAINER_ENGINE=docker must not use podm
 leftover="$(find "$BACKUP_OK" -maxdepth 1 -type f -name '.huginn-*' -print)"
 if [ -n "$leftover" ]; then
   fail "a temporary backup file was left behind: $leftover"
+fi
+
+# --- backup-db.sh: two backups in the same second get distinct names ---------
+BACKUP_UNIQUE="$WORK_DIR/backup-unique"
+run_script backup-unique-1 \
+  CONTAINER_ENGINE=docker \
+  BACKUP_DIR="$BACKUP_UNIQUE" \
+  FAKE_DATE_FIXED=20261220-120000 \
+  "$BASH_BIN" "$REPO_DIR/scripts/backup-db.sh"
+assert_ok "first same-second backup should succeed"
+run_script backup-unique-2 \
+  CONTAINER_ENGINE=docker \
+  BACKUP_DIR="$BACKUP_UNIQUE" \
+  FAKE_DATE_FIXED=20261220-120000 \
+  "$BASH_BIN" "$REPO_DIR/scripts/backup-db.sh"
+assert_ok "second same-second backup should succeed"
+unique_count="$(find "$BACKUP_UNIQUE" -maxdepth 1 -type f -name 'huginn-*.sql.gz' | wc -l | tr -d ' ')"
+if [ "$unique_count" != "2" ]; then
+  fail "two backups in the same second must not overwrite each other (got $unique_count)"
 fi
 
 # --- backup-db.sh: failed pg_dump leaves no file -----------------------------
@@ -479,6 +905,26 @@ leftover="$(find "$smoke_tmp" -mindepth 1 -print)"
 if [ -n "$leftover" ]; then
   fail "smoke left temporary files behind: $leftover"
 fi
+
+# --- smoke.sh: reports a stack container without the compose label -----------
+run_script smoke-unlabelled \
+  CONTAINER_ENGINE=docker \
+  FAKE_NO_LABEL_CONTAINER=huginn-caddy \
+  "$BASH_BIN" "$SMOKE_REPO/scripts/smoke.sh"
+assert_rc 1 "smoke must fail when a stack container has no compose label"
+assert_file_has "$OUT_FILE" "huginn-caddy has no compose project label" \
+  "smoke must name the unlabelled container"
+
+# --- smoke.sh: a failed label inspect is not reported as a missing label -----
+run_script smoke-label-inspect-fail \
+  CONTAINER_ENGINE=docker \
+  FAKE_LABEL_INSPECT_FAIL_CONTAINER=huginn-caddy \
+  "$BASH_BIN" "$SMOKE_REPO/scripts/smoke.sh"
+assert_rc 1 "smoke must fail when it cannot inspect a compose label"
+assert_file_has "$OUT_FILE" "could not inspect the compose project label of huginn-caddy" \
+  "smoke must report an inspect failure distinctly"
+assert_file_lacks "$OUT_FILE" "huginn-caddy has no compose project label" \
+  "a failed inspect must not be reported as a missing label"
 
 # --- build-artifacts.sh: strict version validation ---------------------------
 BUILD_BAD="$WORK_DIR/build-bad"

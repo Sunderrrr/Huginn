@@ -134,9 +134,13 @@ explicitly, so the hub and the TLS edge can stay down for hours.
 `scripts/ensure-stack.sh` works with Docker and Podman and honors
 `CONTAINER_ENGINE` like `deploy/manage.sh`. It is an idempotent check that
 starts whatever is not running and recreates the project only if a container
-vanished. Run it as a systemd timer on the host:
+vanished. The unit files live in `deploy/systemd/`
+(`huginn-ensure-stack.service` and `huginn-ensure-stack.timer`); the service
+sets `KillMode=process` so systemd does not kill `conmon` when the `oneshot`
+exits. Copy them to `/etc/systemd/system/` and run:
 
 ```bash
+systemctl daemon-reload
 systemctl enable --now huginn-ensure-stack.timer   # every two minutes
 ```
 

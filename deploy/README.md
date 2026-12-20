@@ -162,13 +162,39 @@ stopped explicitly, so the hub and the TLS edge can stay down for hours.
 `scripts/ensure-stack.sh` is an idempotent check that starts whatever is not
 running. It recreates the project only if a container vanished or an unhealthy
 one cannot be restarted, and it removes only the project's own containers.
-Install it as a systemd timer on the host:
+
+It also repairs a single container, at most once every 10 minutes:
+
+- a container without the compose project label, because another tool recreated
+  it without its settings,
+- a container still stopped on two passes in a row,
+- a container that restarted three times or more since the last pass.
+
+It removes that container and lets compose recreate it. With Podman, the
+containers that depend on it are recreated too. It never removes
+`huginn-postgres` for these reasons: it logs an error instead.
+
+Install the units from `deploy/systemd/`. Change `ExecStart` if your checkout is
+not in `/opt/huginn`.
 
 ```bash
+cp deploy/systemd/huginn-ensure-stack.service deploy/systemd/huginn-ensure-stack.timer /etc/systemd/system/
+systemctl daemon-reload
 systemctl enable --now huginn-ensure-stack.timer   # every 2 minutes
 ```
 
+The service sets `KillMode=process`: with systemd's default
+`KillMode=control-group`, systemd kills `conmon` (the container supervisor)
+when the `oneshot` exits, leaving the containers unsupervised.
+
 Logs: `/var/log/huginn-ensure-stack.log`.
+
+### Updating images
+
+Change the image tag or digest in `docker-compose.prod.yml`, then run
+`./manage.sh up`. Never recreate a container by hand or with a container update
+tool. The new container loses its settings and its published ports, and Caddy
+then fails to start.
 
 ```bash
 ./manage.sh ps              # status

@@ -3,7 +3,8 @@
 # Shared stack helpers: the project container list, the engine choice and the
 # compose command. Sourced by the deploy and day-2 scripts.
 
-HUGINN_CONTAINERS="huginn-caddy huginn-dashboard huginn-mcp huginn-hub huginn-postgres"
+# Startup order: removal walks this list backwards.
+HUGINN_CONTAINERS="huginn-postgres huginn-hub huginn-mcp huginn-dashboard huginn-caddy"
 
 huginn_pick_engine() {
   if [ -n "${CONTAINER_ENGINE:-}" ]; then
@@ -40,6 +41,17 @@ huginn_compose() {
   esac
 }
 
+huginn_has_project_label() {
+  local engine="$1" name="$2" labels
+  if ! labels="$("${engine}" inspect -f '{{.Config.Labels}}' "${name}" 2>/dev/null)"; then
+    return 2
+  fi
+  case "${labels}" in
+    *"io.podman.compose.project:"*|*"com.docker.compose.project:"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 huginn_remove_pod_if_project_only() {
   local engine="$1" pod="$2"
   local names name ok=1 count=0
@@ -60,7 +72,10 @@ huginn_remove_pod_if_project_only() {
 huginn_remove_project_containers() {
   local engine="$1"
   local c pod pods="" failed=0
-  for c in ${HUGINN_CONTAINERS}; do
+  local containers=() i
+  read -r -a containers <<< "${HUGINN_CONTAINERS}"
+  for (( i=${#containers[@]}-1; i>=0; i-- )); do
+    c="${containers[$i]}"
     pod=""
     if [ "${engine}" = "podman" ]; then
       pod="$("${engine}" inspect -f '{{.Pod}}' "${c}" 2>/dev/null || true)"

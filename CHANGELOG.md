@@ -20,6 +20,17 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   it reads the client IP set by the Ingress. The example Secret has the missing
   `HUGINN_MFA_ENCRYPTION_KEY`, and an example NetworkPolicy closes the hub to
   the other pods.
+- **The watchdog repairs a container that another tool recreated.**
+  `scripts/ensure-stack.sh` now detects a container without its compose label,
+  or one that keeps restarting, and recreates only that one through compose. It
+  waits 10 minutes between two repairs and never removes `huginn-postgres` for
+  these reasons. An update tool had recreated Caddy without its domain and
+  ports, and it stayed down until someone looked.
+- **The systemd units of the watchdog are in `deploy/systemd/`.** They set
+  `KillMode=process`. Without it, systemd kills the Podman supervisor of the
+  containers it has just started. Add this line to an existing unit.
+- **Two database backups in the same second no longer overwrite each other**,
+  and a failed purge of old dumps prints a warning.
 - **The dashboard keeps its security headers when nginx serves it alone.**
   nginx dropped every `server` security header on the pages that also set a
   cache header (`/index.html` and `/assets/`), so the main page had no CSP

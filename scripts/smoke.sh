@@ -198,6 +198,16 @@ if [ -n "${ENGINE}" ] && command -v "${ENGINE}" >/dev/null 2>&1; then
   for c in ${HUGINN_CONTAINERS}; do
     state=$($ENGINE inspect -f '{{.State.Status}}' "$c" 2>/dev/null || echo absent)
     health=$($ENGINE inspect -f '{{.State.Health.Status}}' "$c" 2>/dev/null || echo none)
+    label_rc=0
+    huginn_has_project_label "$ENGINE" "$c" || label_rc=$?
+    if [ "$state" != "absent" ] && [ "$label_rc" -eq 1 ]; then
+      bad "$c has no compose project label"
+      continue
+    fi
+    if [ "$state" != "absent" ] && [ "$label_rc" -eq 2 ]; then
+      bad "could not inspect the compose project label of $c"
+      continue
+    fi
     if [ "$state" = "running" ] && { [ "$health" = "healthy" ] || [ "$health" = "none" ]; }; then
       ok "$c is $state/$health"
     else
