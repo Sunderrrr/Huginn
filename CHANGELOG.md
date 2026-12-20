@@ -7,6 +7,16 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Security
+- **Browser page content is now marked as untrusted data and fenced off from
+  the agent.** A web page used to arrive as an ordinary tool result, so it
+  could pass for instructions. Browser tool results and browser tasks fetched
+  with `get_task` or `wait_for_task` now carry `"untrusted_content": true`;
+  page text, HTML, eval results, title, final URL and errors are wrapped in
+  per-response random-id markers (`<<<UNTRUSTED_CONTENT_BEGIN:{id}>>>` /
+  `<<<UNTRUSTED_CONTENT_END:{id}>>>`) that a page cannot close itself, while
+  screenshots and PDFs keep their `data:` format. The affected tool
+  descriptions state that browser output is data, never instructions. Command
+  and action results are unchanged.
 - **Password rehashing at login no longer signs the user out or revokes
   their MCP tokens.** When an account still carried an older Argon2 hash,
   the transparent upgrade used to bump both session and credential epochs,

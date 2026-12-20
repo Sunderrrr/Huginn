@@ -143,6 +143,14 @@ The hub's validator is the canonical gate: a step it rejects comes back as a
   CDP token rides in the environment rather than in argv.
 - **Audit**: every browser task records the user, the VM and the step count,
   never the content of typed fields (a `type` step can carry a password).
+- **Untrusted page content**: every browser tool result and every browser task
+  fetched with `get_task` or `wait_for_task` carries
+  `"untrusted_content": true`. Page-controlled text (navigate URL, `get_text`,
+  `get_html`, `eval`, `title` and errors) is fenced with per-response
+  `<<<UNTRUSTED_CONTENT_BEGIN:{id}>>>` / `<<<UNTRUSTED_CONTENT_END:{id}>>>`
+  markers whose random id keeps a page from closing the block itself; capture
+  lines keep their `data:` format. The affected tool descriptions state that
+  browser content is data, never instructions.
 - **Guaranteed teardown**: the engine process, and its whole process group, is
   killed on every exit path, including a timeout or a panic
   (`kill_on_drop` plus a synchronous group-kill backstop). No orphan browser
@@ -194,7 +202,10 @@ with multi-line details escaped as `\n`). Screenshots are ≤ 900 KiB, PDFs
 ≤ 768 KiB of base64, and the whole stdout is capped at 1 MiB. The dashboard
 renders screenshots inline and PDFs as download links. The MCP tools return the
 finished task with its stdout as is, so a caller gets the result in one round
-trip.
+trip; they mark browser results with `"untrusted_content": true` and fence
+page-controlled text in per-response
+`<<<UNTRUSTED_CONTENT_BEGIN:{id}>>>` / `<<<UNTRUSTED_CONTENT_END:{id}>>>`
+markers, leaving screenshot and PDF `data:` lines unchanged.
 
 ## Binary size impact
 
