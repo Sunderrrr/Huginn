@@ -20,5 +20,6 @@ During the `0.x` series, only the latest minor release receives security fixes.
 
 See [docs/security.md](docs/security.md) for the threat model and the controls
 built into Huginn (auth, timing-safe comparisons, TLS enforcement, no shell
-construction on the worker, audited unrestricted mode, SSRF allowlist, append-only
-audit log).
+construction on the worker, audited unrestricted mode and local exec ceiling,
+SSRF allowlist, signed updates, hash-chained audit log with anchors to store on
+another machine).

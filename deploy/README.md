@@ -38,7 +38,8 @@ See [docs/releases.md](../docs/releases.md).
 
 Open `https://<HUGINN_DOMAIN>/` and sign in with the bootstrap admin
 (`HUGINN_BOOTSTRAP_ADMIN_*`). First login requires enrolling a second factor
-(TOTP).
+(TOTP). The hub refuses to start in production with placeholder secrets,
+including the bootstrap admin password.
 
 ### Engine selection
 
@@ -105,8 +106,8 @@ If the `huginn-postgres` name is taken by a leftover container, remove it first:
 
 `Caddyfile` serves the certificate pair mounted from `./certs/` (generate your
 own CA + server cert: `deploy/certs/huginn.crt` and `deploy/certs/huginn.key`).
-The CA root is `huginn-ca.crt`, also served at `/caddy-root.crt` for
-trust-on-first-use.
+The CA root is `huginn-ca.crt`, also served at `/caddy-root.crt` so the
+installer can fetch it and pin its SHA-256 fingerprint.
 To use Let's Encrypt instead, replace the `tls` directive in the Caddyfile with
 `tls <your-email>` and point `HUGINN_DOMAIN` at a public domain.
 
@@ -133,10 +134,10 @@ stack (worker, installer, MCP) is affected.
 `.env.prod` drives everything (see `.env.prod.example` for the full list):
 domain, database credentials, four `openssl rand -hex 32` secrets, MFA policy,
 proxy trust (`HUGINN_TRUST_FORWARDED_FOR`), bootstrap admin, and the target
-worker version. The hub refuses to boot in `HUGINN_ENV=prod` with placeholder
-secrets.
+worker version. The hub refuses to boot in `HUGINN_ENV=prod` with placeholder secrets,
+including the bootstrap admin password.
 
-If another reverse proxy (Traefik, nginx…) sits in front of Caddy, set
+If another reverse proxy sits in front of Caddy, set
 `HUGINN_EDGE_TRUSTED_PROXIES` to its exact `/32` address(es), space-separated;
 it must send `X-Forwarded-For`. Unset or empty keeps loopback only. Never add
 private or container ranges: Caddy may see the bridge gateway as the peer of
@@ -235,12 +236,14 @@ is consumed. To repair the service alone:
 The installer never starts the service: `Start-Service HuginnWorker` does.
 
 If the hub sits behind a private CA, the installer fetches the CA root only
-after a real certificate verification error and keeps it in the worker state
-directory (`hub-ca.crt`, never the Windows trust store). That first fetch runs
-with the TLS validation **disabled**, so the certificate it returns is not
-proof of the hub's identity by itself: pass `-CaSha256 <fingerprint>` (obtained
-over a trusted channel) to pin the real root — the fetched certificate must
-then match.
+when the TLS handshake fails on certificate validation. A timeout, a DNS error
+or an HTTP error stops the install instead. It requires `-CaSha256 <fingerprint>`
+(shown in the dashboard's install command) and stops if the root does not
+match. `-InsecureTrustOnFirstUse` skips the check for lab use only. The root is
+kept in the worker state directory (`hub-ca.crt`) and trusted by the worker
+only, not added to the LocalMachine Root store. The installers never change the
+system trust store; trust comes from the admin's browser session and the
+fingerprints shown in the install command.
 
 To remove the worker from a machine, the dashboard shows the verified
 uninstall command (it checks the script's SHA-256 before running it):
@@ -250,8 +253,9 @@ $uninstaller = "$env:TEMP\huginn-uninstall.ps1"; Invoke-WebRequest -Uri "https:/
 ```
 
 It stops and deletes the `HuginnWorker` service, removes the binary and the
-state (`C:\ProgramData\Huginn`), and removes the hub CA from the LocalMachine
-Root store. The node stays in the fleet until it is revoked in the dashboard.
+state (`C:\ProgramData\Huginn`), and removes any legacy hub CA entry left in the
+LocalMachine Root store by an older installer. The node stays in the fleet
+until it is revoked in the dashboard.
 
 The worker self-updates toward `HUGINN_TARGET_WORKER_VERSION`. Artifacts are
 served by the hub itself at `/dist` (see `deploy/build-artifacts.sh`, which

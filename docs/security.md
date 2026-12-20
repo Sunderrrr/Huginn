@@ -11,8 +11,8 @@ infrastructure: lock down the hub, use TLS, and keep the audit log.
   issue an `auto_approve` enrollment token for unattended/bulk provisioning, which
   deliberately trades that human gate for convenience — such a token lets anyone
   holding it add a live worker, so it must expire within 7 days, carry a mandatory
-  use limit, be kept secret and be revoked after use. Tokens without both limits no
-  longer auto-approve new VMs.
+  use limit, be kept secret and be revoked after use. Tokens without both limits
+  leave the VM pending instead of auto-approving it.
 - The MCP server is a trusted façade authenticated by a service token and a
   per-user MCP token. A service token alone is refused; the MCP acts **on
   behalf of that token's user with their role capped at operator** — every such
@@ -29,46 +29,55 @@ infrastructure: lock down the hub, use TLS, and keep the audit log.
   other compliant IdPs should work but are unverified.
 - RBAC has three capability tiers:
   - **read-only user** — list/inspect only, and cannot execute.
-  - **operator** (admin or operator user, or an MCP token acting with its
-    owner's role capped at operator) — run actions/commands, trigger updates,
-    read the audit log. A per-user MCP token grants exactly its owner's role, no
-    more (a read-only user's token cannot execute, and an admin's token is
-    capped at operator).
-  - **admin** (human admin user only) — control-plane operations: approve/revoke
-    VMs, toggle unrestricted mode, manage enrollment tokens, change settings.
+  - **operator** — run actions and commands, trigger updates, and read the audit
+    log (only entries for their accessible VMs, plus their own non-VM user or
+    agent rows). Every per-user MCP token is capped here, even an admin's: a
+    read-only user's token cannot execute, and an admin's token acts as operator.
+  - **admin** (human session only) — control-plane operations: approve or revoke
+    VMs, change the exec mode or the browser capability, manage enrollment
+    tokens, change settings, and change any token's rate profile. Users create
+    and revoke their own MCP tokens from the dashboard.
 - **Two-factor authentication** for local accounts: TOTP (with single-use backup
   codes) and WebAuthn **passkeys** (phishing-resistant, passwordless). The
   intermediate post-password "challenge token" is scope-restricted and rejected
   by every business endpoint. Admin 2FA can be enforced. Full details and the
   threat properties are in [auth.md](auth.md).
-- The MCP façade authenticates with a service token and a **per-user MCP
-  token**: a service token alone is refused. Agents create and revoke per-user
-  MCP tokens in the dashboard; they are stored HMAC-hashed and shown once. The
-  hub resolves each to its owner and enforces that user's role capped at
+- The MCP façade authenticates with a service token, which is never enough on
+  its own: every call also carries a **per-user MCP token** (HTTP and stdio). The
+  hub resolves each token to its owner and applies that user's role, capped at
   **operator**, so an MCP token can never approve VMs, enable unrestricted mode,
-  change the release allowlist, or administer the fleet or its own account. A
-  per-user token is only honoured alongside the server-held service token, so a
-  leaked user token cannot reach the hub on its own. Tokens may be pinned to an
-  IP/CIDR. The allow-list is checked against the real client IP (stamped by the
-  edge proxy as `X-Real-IP`, not client-forgeable).
+  change the release allowlist, or administer the fleet or its own account.
+  Users create and revoke their tokens in the dashboard; an MCP principal cannot
+  create, change or revoke tokens. Tokens are stored HMAC-hashed and shown once,
+  expire within 90 days, and are revoked by any credential change (a simple
+  logout does not revoke them). A per-user token is only honoured alongside the
+  server-held service token, so a leaked user token cannot reach the hub on its
+  own. Tokens may be pinned to an IP/CIDR. The allow-list is checked against the
+  client IP resolved by the hub: the last hop of `X-Forwarded-For` when
+  `HUGINN_TRUST_FORWARDED_FOR` is enabled, otherwise the direct peer. It is only
+  as accurate as the trusted proxies in front of the hub and the MCP server.
 - Workers authenticate with their VM id + a per-worker secret on every request.
   PENDING/REVOKED workers are rejected.
 - **The worker routes authenticate before they read the payload.** A request
   without valid worker credentials is answered 401 whatever its body, so an
   anonymous caller cannot probe the endpoints or learn what their body got
   wrong.
-- **Sessions are revocable.** The access token carries a per-user session
-  counter (`users.session_epoch`), compared with the stored value on every
-  request. A logout, a password change or an MFA reset bumps it and kills
-  every token issued before that moment, immediately and with no denylist to
-  keep. The role in a token is not authoritative: the hub reads the account's
-  role from the database, so a tampered claim changes nothing.
+- **Sessions are revocable.** Every user-bound token carries the per-user
+  `session_epoch`, compared with the stored value on every request: access, MFA
+  challenge and MFA setup tokens, including the passkey enrollment routes. A
+  logout, a password change, an MFA reset or the removal of a factor bumps it
+  and kills every token issued before that moment. The role in a token is not
+  authoritative: the hub reads the account's role from the database, so a
+  tampered claim changes nothing.
+- Webhook URLs are masked in `settings_update` audit details.
 
 ### Fail-closed configuration
 - In production (`HUGINN_ENV=prod`) the hub **refuses to start** if any of
   `HUGINN_JWT_SECRET`, `HUGINN_SECRET_HASH_KEY`, `HUGINN_MCP_SERVICE_TOKEN`, or
-  `HUGINN_MFA_ENCRYPTION_KEY` is still a placeholder or shorter than 32 bytes.
-  (`config.validate_for_prod`)
+  `HUGINN_MFA_ENCRYPTION_KEY` is still a placeholder or shorter than 32 bytes,
+  or if `HUGINN_BOOTSTRAP_ADMIN_PASSWORD` is set to a placeholder or a weak
+  password (shorter than 12 characters). A placeholder database password is
+  refused too. (`config.validate_for_prod`)
 
 ### Secrets
 - Passwords are hashed with **Argon2id**. High-entropy secrets (enrollment
@@ -102,15 +111,25 @@ infrastructure: lock down the hub, use TLS, and keep the audit log.
   hub and the worker before they are placed into a separate argv slot.
 - Free-form commands use a shell **by design**, but only in the explicit,
   admin-enabled, audited **unrestricted** mode — off by default, per VM. The
-  worker independently enforces this too: it refuses to run a shell command
-  unless it has itself observed unrestricted mode via heartbeat (defense in
-  depth, so the hub alone cannot enable shell).
+  worker also enforces a **local ceiling** in a root-only file (`worker.json`,
+  field `max_exec_mode`: `/etc/huginn/worker.json` on Linux,
+  `C:\ProgramData\Huginn\worker.json` on Windows, writable only by root or
+  Administrators). It runs `min(local ceiling, mode sent by the hub)`, so the
+  hub alone, or anyone controlling it, cannot raise a VM above its local
+  ceiling. New installations default to `whitelist`; `unrestricted` must be
+  chosen explicitly at install (`MAX_EXEC_MODE=unrestricted` on Linux,
+  `-MaxExecMode unrestricted` on Windows) or with
+  `huginn-worker set-max-exec-mode`. A worker installed before the ceiling
+  existed adopts the first mode received from the hub after the update as its
+  ceiling. The dashboard shows the mode kept by the hub, so it can display a
+  wider mode than the local ceiling.
 - **Custom commands** (admin-defined, `custom` exec mode) are also **fixed argv,
   no shell**. They shift one trust boundary deliberately. An admin can now define
   which binary+args run on a VM. The constraints stay tight. Defining them is
   admin-only and audited. Running them is double-gated (VM in `custom`/`unrestricted`
   mode AND carrying one of the command's tags). The worker also refuses them outside
-  custom mode, mirroring the unrestricted gate. There is no parameter/shell surface.
+  the mode allowed locally, mirroring the unrestricted gate. There is no
+  parameter/shell surface.
 
 ### Transport
 - TLS is enforced for hub↔worker traffic in production (`HUGINN_REQUIRE_TLS`).
@@ -122,25 +141,51 @@ infrastructure: lock down the hub, use TLS, and keep the audit log.
   on the hub, on the worker, and on **every redirect hop**. Allowlist entries are
   validated (no IP literals, no `localhost`/`.local`/`.internal`), and the
   `repo`/`version` used to build release URLs are pattern-checked.
-- Binaries are verified by **SHA-256** against the published checksums before an
-  **atomic, rollback-safe** swap.
+- Each release's `checksums.txt` lists the version and is **signed with minisign**
+  on the maintainer's machine, outside CI. The worker embeds two public key
+  slots (current and next) and refuses an update that is not signed by one of
+  them, an artifact whose SHA-256 does not match, or a version **lower than its
+  own**. The shipped public key files are empty, so a worker built from this
+  repository refuses updates until a production key is provisioned. A deliberate
+  rollback is allowed only through `allow_downgrade_to` in the worker's
+  root-only local file. The swap is atomic and rollback-safe. The host allowlist
+  guards against SSRF; the signature guards against a replaced binary.
 
 ### Abuse protection
 - Execution endpoints are **rate-limited** per principal and reject oversized
-  bodies. Stored output is capped.
+  bodies. Stored output is capped. MCP tokens use one of three rate profiles
+  (`human`, `agent`, `batch`), and every execution also counts against a per-VM
+  cap (`HUGINN_RATE_LIMIT_VM_PER_MINUTE`, default 60) and a global cap
+  (`HUGINN_RATE_LIMIT_GLOBAL_PER_MINUTE`, default 600).
 
 ### Browser automation
 - **Off by default per VM.** An admin arms the capability
   (`PUT /api/vms/{id}/browser-enabled`, audited `toggle_browser`); browser
   tasks are refused with a 403 until then. Operators can run them, read-only
   users never can.
-- **The engine is installed on the node, never embedded.** The hub pins the
-  release (version plus per-arch SHA-256) in the fleet settings, the worker
-  refuses any download that does not hash to the pin, and the extraction is
-  strict (no symlink or path escape). The install is admin-only and audited.
-- **The engine cannot reach the network's private side.** Page navigation to
-  private or link-local addresses is refused by the engine itself, and the
-  install download rides the updater's allowlist-validated client.
+- **Untrusted output.** Text, HTML, evaluated results and captures returned
+  through MCP are flagged `untrusted_content`.
+- **The engine is installed on the node, never embedded.** An admin approves the
+  release (version plus per-arch SHA-256) in the fleet settings; release checks
+  only propose. The worker refuses any download that does not hash to the pin,
+  and the extraction is strict (no symlink or path escape). The install is
+  admin-only and audited.
+- **The engine is confined and cannot reach the private side by default.** Each
+  task runs the engine in a transient systemd unit under a dynamic unprivileged
+  user, with `NoNewPrivileges`, no capabilities, `ProtectSystem=strict`,
+  `ProtectHome`, `PrivateTmp`, `PrivateDevices`, a `@system-service` syscall
+  filter, memory, task and time limits, and no access to `/etc/huginn` or the
+  worker state. Systemd, cgroup v2 and the BPF network filter are required; a
+  worker without them fails the task and never runs the engine as root. The
+  kernel blocks private, link-local, CGNAT (`100.64.0.0/10`), cloud metadata and
+  loopback addresses, except the task's own random address in `127.64.0.0/10`
+  and the allowed DNS resolvers. DNS resolvers are reachable on all their ports.
+  A compromised engine can reach a VM service listening on `0.0.0.0` through the
+  task address; a service bound to `127.0.0.1` stays unreachable. Private LAN
+  access is a root-only local opt-in (`browser_allow_private_network` in
+  `worker.json`, set with `huginn-worker set-browser-allow-private-network
+  true`); the former environment variable is no longer read. Details in
+  [browser.md](browser.md#security-model).
 - **No shell, no secrets in argv.** The engine is spawned as a separated argv
   (never `sh -c`) with the CDP token in the environment.
 - **The audit records the step count, never the content.** A `type` step can
@@ -149,10 +194,21 @@ infrastructure: lock down the hub, use TLS, and keep the audit log.
   every exit path, and no cookie or storage state is carried over.
 
 ### Auditability
-- The audit log is **append-only and hash-chained**: each row commits to the
-  previous one, so tampering is detectable via `GET /api/audit/verify`. There is
-  no update/delete path. Login, enrollment, approval, execution, unrestricted
-  toggles, and updates are all recorded.
+- **The audit log is hash-chained**: each row's SHA-256 covers the previous hash
+  and the row's fields, and rows written since migration 0013 (hash version 2)
+  also commit to their timestamp and hash version. Rows written before that
+  migration do not protect their timestamp. The application has no update or
+  delete path. `GET /api/audit/verify` checks the chain, the row count and its
+  head, stored in `audit_chain_head`. Logins, enrollments, approvals,
+  executions, mode toggles and updates are recorded.
+- **Anchors.** Every 15 minutes, and within 5 seconds after a sensitive event,
+  the hub prints `huginn-audit-anchor v=1 rows=<n> last_id=<id> head=<hash>
+  at=<RFC3339>` to its standard output. An anchor protects the chain only if it
+  leaves the hub. Ship this output to another machine (see the section below).
+  This detects a truncated tail and any rewrite of rows older than the last
+  anchor, even one made directly in the database. It does not detect a rewrite
+  of the rows written since the last anchor, nor an attacker who also controls
+  the anchor host.
 
 ### Audit anchors
 
@@ -216,7 +272,8 @@ longer match. This is normal. Keep the old file and start a new one.**
 ### Supply chain and CI
 - Every GitHub action is pinned to a **commit SHA**, every container base image
   to a **digest** (Dependabot keeps the digests current), and the worker
-  releases to a **SHA-256** published in `checksums.txt`.
+  releases to a **SHA-256** manifest signed with minisign (`checksums.txt` and
+  `checksums.txt.minisig`).
 - `cargo audit` and `npm audit` run on every pull request, and a Trivy scan
   covers the container images and the deployment manifests. The only advisory
   ignored is documented in `audit.toml` with the reason it does not apply.

@@ -101,7 +101,7 @@ The most consequential findings:
 
 ### 4.3 Low / informational
 
-`HUGINN_JWT_ALGORITHM` ignored (hardcoded HS256, strict allow-list) · OIDC without PKCE (confidential client, parity) · `is_active` not re-read at OIDC/LDAP login (re-checked on every request) · `webauthn_challenges` purge · TOTP replay on `totp/disable` and `backup-codes/regenerate` (no extra attacker capability) · `constant_time_equals` leaks the compared length (fixed-length HMACs) · npm dev-only advisories (vitest 5 / vite 8 / typescript-eslint 8 need breaking majors — recommended in a maintenance window).
+`HUGINN_JWT_ALGORITHM` ignored (hardcoded HS256, strict allow-list) · OIDC without PKCE (confidential client, parity) · `is_active` not re-read at OIDC/LDAP login (re-checked on every request) · `webauthn_challenges` purge · TOTP replay on `totp/disable` and `backup-codes/regenerate` (later fixed with one shared replay guard) · `constant_time_equals` leaks the compared length (fixed-length HMACs) · npm dev-only advisories (vitest 5 / vite 8 / typescript-eslint 8 need breaking majors — recommended in a maintenance window).
 
 ## 5. Explicitly verified as NOT vulnerabilities
 
@@ -127,7 +127,9 @@ Challenge-token bypass (scope rejected by all 3 principal implementations) · ro
 
 1. **OIDC path bypasses local MFA** (F-07): the callback issues an access token without the second-factor decision. Fixing it requires a **coordinated hub + dashboard change** (the SPA does a full-page redirect on OIDC, which loses the React challenge state) and breaks the byte-parity contract with the reference hub. **Needs a maintainer decision.**
 2. **npm dev-only advisories** (vitest 5, vite 8, typescript-eslint 8): breaking majors, not in the production bundle. Scheduled for a maintenance window.
-3. **F-10 (TOTP replay on disable/regenerate)**: no extra attacker capability; fixing it would change the parity behaviour. Documented.
+3. **F-10 (TOTP replay on disable/regenerate)**: fixed later. TOTP enrollment,
+   login, disable and backup-code regeneration now share one replay guard
+   (`totp_last_step`).
 
 ### 7.1 Addendum — advisory published after the audit (remediated)
 
@@ -171,12 +173,33 @@ never performs, and the path it does use — signature **verification**
 
 ## 9. Residual risks (by design, documented)
 
-- **The hub is fully trusted**: it provides the exec mode, the custom-command argv, the unrestricted shell command and the update checksums. A compromised hub = root on the fleet. The worker-side checks are defence in depth, not a trust boundary.
-- **Updates are unsigned**: the checksum comes from the hub (protects against a single compromised release host, not a compromised hub).
-- **The worker runs as root** by design (service restarts, self-replacement, engine install). `/opt/huginn/obscura` and `/etc/huginn` must stay root-owned.
-- **Trust-on-first-use for the hub CA** during installation: verify the CA fingerprint out of band, or use the FQDN (public certificate).
-- **`eval` executes arbitrary JavaScript** in the page — admin-only by design.
-- **A compromised release host could serve a malicious engine**: the SHA-256 pin mitigates it; self-hosting the engine on `/dist` removes the exposure entirely.
+- **The hub controls task dispatch**: it provides the exec mode, the
+  custom-command argv, the unrestricted shell command and the update URLs. A
+  compromised hub can run any whitelisted or custom command allowed by each
+  worker's local ceiling (`max_exec_mode` in `worker.json`), but it cannot raise
+  the mode above that ceiling. Updates must also carry a minisign signature
+  from an embedded release key, so the hub cannot replace a worker binary
+  alone.
+- **Worker updates are signed**: the checksums manifest must match an embedded
+  public key, and downgrades are refused unless a root-only local exception is
+  set. The shipped public key files are empty, so workers built from this tree
+  refuse updates until a production key is provisioned.
+- **The worker service runs as root** by design (service restart,
+  self-replacement, engine install). `/opt/huginn/obscura` and `/etc/huginn`
+  must stay root-owned. The browser engine itself runs under a dynamic
+  unprivileged user in a transient systemd unit.
+- **Hub CA trust during installation**: the installer fetches the CA root only
+  on a certificate verification error and requires its SHA-256 fingerprint
+  (`CA_SHA256` / `-CaSha256`). `INSECURE_TRUST_ON_FIRST_USE=1` /
+  `-InsecureTrustOnFirstUse` accepts the first CA with a warning and is meant
+  for lab use only. The CA is kept in the worker state directory, not the
+  system trust store.
+- **`eval` executes arbitrary JavaScript** in the page; any operator can run it
+  on a VM where an admin enabled the browser capability.
+- **A compromised release host could serve a malicious engine**: the
+  admin-approved SHA-256 pin mitigates it, but the first release download
+  trusts the upstream metadata; self-hosting the engine on `/dist` removes
+  that exposure entirely.
 
 ## 10. Commits (branch `security/comprehensive-audit`)
 
@@ -195,7 +218,7 @@ never performs, and the path it does use — signature **verification**
 
 ## 11. Action plan (remaining)
 
-1. Maintainer decision on **OIDC + MFA** (F-07) and **token revocation** (F-08) — both need a coordinated hub + dashboard change and a parity review.
+1. Maintainer decision on **OIDC + MFA** (F-07), which needs a coordinated hub + dashboard change and a parity review.
 2. `npm` maintenance window: vitest 5 / vite 8 / typescript-eslint 8.
 3. Add a DAST job (OWASP ZAP) against a disposable compose stack in CI.
 4. Add fuzz targets for the URL/step validators.
