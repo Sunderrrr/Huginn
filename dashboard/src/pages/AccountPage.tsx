@@ -35,7 +35,7 @@ function Section({ title, children }: { title: string; children: React.ReactNode
 }
 
 export function AccountPage() {
-  const { data: me } = useMe();
+  const { data: me, error: meError } = useMe();
   const toast = useToast();
 
   // --- profile / password ---
@@ -58,7 +58,7 @@ export function AccountPage() {
   const [showDisable, setShowDisable] = useState(false);
 
   // --- passkeys ---
-  const { data: passkeys } = usePasskeys();
+  const { data: passkeys, error: passkeysError } = usePasskeys();
   const registerPasskey = useRegisterPasskey();
   const renamePasskey = useRenamePasskey();
   const deletePasskey = useDeletePasskey();
@@ -75,6 +75,7 @@ export function AccountPage() {
 
   async function saveEmail(e: React.FormEvent) {
     e.preventDefault();
+    if (updateProfile.isPending) return;
     try {
       await updateProfile.mutateAsync({ email: email.trim() || null });
       toast("ok", "email updated");
@@ -85,7 +86,7 @@ export function AccountPage() {
 
   async function doChangePw(e: React.FormEvent) {
     e.preventDefault();
-    if (!me) return;
+    if (!me || changePw.isPending) return;
     try {
       await changePw.mutateAsync({ id: me.id, old_password: oldPw, new_password: newPw });
       toast("ok", "password changed");
@@ -106,6 +107,7 @@ export function AccountPage() {
 
   async function confirmTotp(e: React.FormEvent) {
     e.preventDefault();
+    if (enrollFinish.isPending) return;
     try {
       const res = await enrollFinish.mutateAsync({ code: totpCode });
       setBackupCodes(res.backup_codes);
@@ -119,6 +121,7 @@ export function AccountPage() {
 
   async function doDisable(e: React.FormEvent) {
     e.preventDefault();
+    if (disableTotp.isPending) return;
     try {
       await disableTotp.mutateAsync({ code: disableCode });
       setShowDisable(false);
@@ -130,6 +133,7 @@ export function AccountPage() {
   }
 
   async function addPasskey() {
+    if (registerPasskey.isPending) return;
     try {
       // Runs the OS passkey ceremony straight away — no custom prompt. It gets a
       // default name you can rename inline below.
@@ -143,6 +147,7 @@ export function AccountPage() {
   async function saveName(id: string) {
     const name = editName.trim();
     if (!name) return setEditingId(null);
+    if (renamePasskey.isPending) return;
     try {
       await renamePasskey.mutateAsync({ id, name });
       setEditingId(null);
@@ -159,6 +164,13 @@ export function AccountPage() {
       <h1 className="display" style={{ fontSize: 28, letterSpacing: "0.08em", marginBottom: 20 }}>
         Security
       </h1>
+
+      {meError && (
+        <div role="alert" className="tiny" style={{ color: "var(--blood)", marginBottom: 16 }}>
+          could not load account —{" "}
+          {meError instanceof Error ? meError.message : "request failed"}
+        </div>
+      )}
 
       <div className="stack" style={{ gap: 24 }}>
         {/* Profile */}
@@ -243,6 +255,12 @@ export function AccountPage() {
         {/* Passkeys */}
         <Section title="Passkeys">
           <div className="stack" style={{ gap: 10 }}>
+            {passkeysError && (
+              <div role="alert" className="tiny" style={{ color: "var(--blood)" }}>
+                could not load passkeys —{" "}
+                {passkeysError instanceof Error ? passkeysError.message : "request failed"}
+              </div>
+            )}
             {(passkeys?.length ?? 0) === 0 && <div className="muted tiny">No passkeys registered.</div>}
             {passkeys?.map((p) => (
               <div key={p.id} className="spread">
@@ -260,7 +278,9 @@ export function AccountPage() {
                         value={editName}
                         onChange={(e) => setEditName(e.target.value)}
                       />
-                      <button className="btn btn--sm btn--primary" type="submit">Save</button>
+                      <button className="btn btn--sm btn--primary" type="submit" disabled={renamePasskey.isPending}>
+                        {renamePasskey.isPending ? <span className="spin" /> : "Save"}
+                      </button>
                       <button className="btn btn--sm btn--ghost" type="button" onClick={() => setEditingId(null)}>Cancel</button>
                     </form>
                   ) : (
@@ -281,8 +301,9 @@ export function AccountPage() {
                 </div>
                 <button
                   className="btn btn--sm btn--danger"
-                  disabled={deletePasskey.isPending}
+                  disabled={deletePasskey.isPending && deletePasskey.variables === p.id}
                   onClick={async () => {
+                    if (deletePasskey.isPending) return;
                     try {
                       await deletePasskey.mutateAsync(p.id);
                       toast("ok", "passkey removed");
@@ -291,7 +312,11 @@ export function AccountPage() {
                     }
                   }}
                 >
-                  Remove
+                  {deletePasskey.isPending && deletePasskey.variables === p.id ? (
+                    <span className="spin" />
+                  ) : (
+                    "Remove"
+                  )}
                 </button>
               </div>
             ))}
@@ -337,7 +362,9 @@ export function AccountPage() {
           <button
             type="button"
             className="btn btn--ghost btn--sm"
+            disabled={regen.isPending || !disableCode}
             onClick={async () => {
+              if (regen.isPending) return;
               try {
                 const res = await regen.mutateAsync({ code: disableCode });
                 setBackupCodes(res.backup_codes);
@@ -348,7 +375,7 @@ export function AccountPage() {
               }
             }}
           >
-            …or regenerate backup codes instead
+            {regen.isPending ? <span className="spin" /> : "…or regenerate backup codes instead"}
           </button>
         </form>
       </Modal>

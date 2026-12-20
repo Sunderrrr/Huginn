@@ -45,6 +45,26 @@ describe("request error handling", () => {
     vi.unstubAllGlobals();
   });
 
+  it("does not clear a newer token when an older request gets 401", async () => {
+    setToken("old-token");
+    let resolveFetch!: (response: Response) => void;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveFetch = resolve;
+          }),
+      ),
+    );
+    const pending = api.get("/api/vms");
+    setToken("new-token");
+    resolveFetch(new Response("", { status: 401 }));
+    await expect(pending).rejects.toBeInstanceOf(ApiError);
+    expect(getToken()).toBe("new-token");
+    vi.unstubAllGlobals();
+  });
+
   it("attaches the bearer token when set", async () => {
     setToken("tok123");
     const fetchMock = vi.fn().mockResolvedValue(new Response("[]", { status: 200 }));

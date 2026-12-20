@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setToken } from "../api/client";
@@ -98,7 +99,7 @@ function stubApi(options: StubOptions = {}) {
 
 function renderPage() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(
+  const result = render(
     <QueryClientProvider client={qc}>
       <MemoryRouter initialEntries={[`/fleet/${VM_ID}`]}>
         <AuthProvider>
@@ -111,6 +112,76 @@ function renderPage() {
       </MemoryRouter>
     </QueryClientProvider>,
   );
+  return { ...result, qc };
+}
+
+interface DetailStubOptions {
+  currentVm?: VM;
+  vmError?: { status: number; detail: string };
+  execModeError?: { status: number; detail: string };
+  revokeError?: { status: number; detail: string };
+}
+
+function stubDetail(options: DetailStubOptions = {}) {
+  const calls: { method: string; url: string; body?: unknown }[] = [];
+  const state: {
+    vm: VM;
+    vmError?: { status: number; detail: string };
+  } = { vm: options.currentVm ?? vm("linux"), vmError: options.vmError };
+  const json = (data: unknown, status = 200) =>
+    Promise.resolve(
+      new Response(JSON.stringify(data), {
+        status,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ method, url, body });
+      if (url.includes("/api/auth/me")) return json(ADMIN);
+      if (url.includes("/api/settings")) return json({});
+      if (url.includes("/api/audit")) return json([]);
+      if (url.includes("/api/tags")) return json([]);
+      if (url.includes("/api/actions")) return json([]);
+      if (url.includes(`/api/vms/${VM_ID}/exec-mode`)) {
+        if (options.execModeError) {
+          return json({ detail: options.execModeError.detail }, options.execModeError.status);
+        }
+        state.vm = { ...state.vm, exec_mode: body.exec_mode };
+        return json(state.vm);
+      }
+      if (url.includes(`/api/vms/${VM_ID}/revoke`)) {
+        if (options.revokeError) {
+          return json({ detail: options.revokeError.detail }, options.revokeError.status);
+        }
+        state.vm = { ...state.vm, state: "revoked" };
+        return json(state.vm);
+      }
+      if (url.includes(`/api/vms/${VM_ID}`)) {
+        if (state.vmError) {
+          return json({ detail: state.vmError.detail }, state.vmError.status);
+        }
+        return json(state.vm);
+      }
+      if (url === "/uninstall.sh" || url === "/uninstall.ps1") {
+        return Promise.resolve(
+          new Response("abc", {
+            status: 200,
+            headers: { "Content-Type": "text/x-shellscript" },
+          }),
+        );
+      }
+      if (url === "/caddy-root.crt") {
+        return Promise.resolve(new Response("not found", { status: 404 }));
+      }
+      return Promise.resolve(new Response("", { status: 404 }));
+    }),
+  );
+  return { calls, state };
 }
 
 describe("VMDetailPage uninstall command", () => {
@@ -145,5 +216,122 @@ describe("VMDetailPage uninstall command", () => {
 
     expect(await screen.findByRole("alert")).toHaveTextContent(/500/);
     expect(screen.queryByText(/uninstall\.sh/)).toBeNull();
+  });
+});
+
+describe("VMDetailPage states and actions", () => {
+  beforeEach(() => setToken("test-token"));
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("shows a message and a back link when the VM cannot be loaded", async () => {
+    stubDetail({ vmError: { status: 404, detail: "vm not found" } });
+    renderPage();
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/vm not found/i);
+    expect(screen.getByRole("link", { name: /back to fleet/i })).toHaveAttribute("href", "/fleet");
+  });
+
+  it("keeps the page with a refresh warning when a refresh fails with 500", async () => {
+    const stub = stubDetail();
+    const { qc } = renderPage();
+
+    await screen.findByText("vm-1");
+    stub.state.vmError = { status: 500, detail: "database down" };
+    await act(async () => {
+      await qc.invalidateQueries({ queryKey: ["vm", VM_ID] });
+    });
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /could not refresh — database down/i,
+    );
+    expect(screen.getByText("vm-1")).toBeInTheDocument();
+    expect(screen.queryByText("Could not load this node")).toBeNull();
+  });
+
+  it("shows the error page when a refresh fails with 404", async () => {
+    const stub = stubDetail();
+    const { qc } = renderPage();
+
+    await screen.findByText("vm-1");
+    stub.state.vmError = { status: 404, detail: "vm not found" };
+    await act(async () => {
+      await qc.invalidateQueries({ queryKey: ["vm", VM_ID] });
+    });
+
+    expect(await screen.findByText("Could not load this node")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(/vm not found/i);
+    expect(screen.queryByText("vm-1")).toBeNull();
+  });
+
+  it("resets the action parameter when the action changes", async () => {
+    stubDetail();
+    const user = userEvent.setup();
+    renderPage();
+
+    await screen.findByText("vm-1");
+    const select = screen.getByRole("combobox");
+    await user.selectOptions(select, "restart_service");
+    await user.type(screen.getByPlaceholderText("e.g. nginx"), "nginx");
+    await user.selectOptions(select, "status");
+    await user.selectOptions(select, "restart_service");
+
+    expect(screen.getByPlaceholderText("e.g. nginx")).toHaveValue("");
+  });
+
+  it("confirms the requested mode even when the VM mode changes meanwhile", async () => {
+    const stub = stubDetail();
+    const user = userEvent.setup();
+    const { qc } = renderPage();
+
+    await screen.findByText("vm-1");
+    await user.click(screen.getByRole("button", { name: /^unrestricted$/i }));
+    expect(
+      await screen.findByRole("heading", { name: /enable unrestricted shell/i }),
+    ).toBeInTheDocument();
+
+    stub.state.vm = { ...stub.state.vm, exec_mode: "unrestricted" };
+    await act(async () => {
+      await qc.invalidateQueries({ queryKey: ["vm", VM_ID] });
+    });
+    expect(
+      await screen.findByRole("heading", { name: /enable unrestricted shell/i }),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /^enable unrestricted$/i }));
+    await waitFor(() =>
+      expect(
+        stub.calls.some(
+          (c) =>
+            c.method === "PUT" &&
+            c.url.includes(`/api/vms/${VM_ID}/exec-mode`) &&
+            (c.body as { exec_mode: string }).exec_mode === "unrestricted",
+        ),
+      ).toBe(true),
+    );
+  });
+
+  it("shows the hub detail when a mode change fails", async () => {
+    stubDetail({ execModeError: { status: 422, detail: "exec mode is not allowed" } });
+    const user = userEvent.setup();
+    renderPage();
+
+    await screen.findByText("vm-1");
+    await user.click(screen.getByRole("button", { name: /^custom$/ }));
+
+    expect(await screen.findByText(/exec mode is not allowed/i)).toBeInTheDocument();
+  });
+
+  it("shows the hub detail when revoking fails", async () => {
+    stubDetail({ revokeError: { status: 409, detail: "uninstall task already running" } });
+    const user = userEvent.setup();
+    renderPage();
+
+    await screen.findByText("vm-1");
+    await user.click(screen.getByRole("button", { name: /revoke node/i }));
+    expect(await screen.findByRole("heading", { name: /revoke node/i })).toBeInTheDocument();
+    const buttons = screen.getAllByRole("button", { name: /revoke node/i });
+    await user.click(buttons[buttons.length - 1]);
+
+    expect(await screen.findByText(/uninstall task already running/i)).toBeInTheDocument();
   });
 });

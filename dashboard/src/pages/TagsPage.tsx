@@ -2,7 +2,7 @@ import { motion } from "framer-motion";
 import { useState } from "react";
 import { useCreateTag, useDeleteTag, useTags, useUpdateTag, useVms } from "../api/hooks";
 import { useAuth } from "../auth/AuthContext";
-import { TagBadge } from "../components/badges";
+import { TagBadge, safeTagColor } from "../components/badges";
 import { Modal } from "../components/Dialog";
 import { useToast } from "../components/Toast";
 import type { Tag } from "../api/types";
@@ -14,8 +14,8 @@ const PRESET_COLORS = [
 
 export function TagsPage() {
   const { user } = useAuth();
-  const { data: tags } = useTags();
-  const { data: vms } = useVms();
+  const { data: tags, error: tagsError } = useTags();
+  const { data: vms, error: vmsError } = useVms();
   const toast = useToast();
   const [editing, setEditing] = useState<Tag | "new" | null>(null);
 
@@ -40,6 +40,15 @@ export function TagsPage() {
           + Create tag
         </button>
       </div>
+
+      {(tagsError || vmsError) && (
+        <div role="alert" className="tiny" style={{ color: "var(--blood)", marginBottom: 16 }}>
+          could not load tags —{" "}
+          {(tagsError ?? vmsError) instanceof Error
+            ? ((tagsError ?? vmsError) as Error).message
+            : "request failed"}
+        </div>
+      )}
 
       {tags && tags.length === 0 && (
         <div className="panel" style={{ padding: 32, textAlign: "center", color: "var(--dim)" }}>
@@ -100,7 +109,7 @@ function TagModal({
   const update = useUpdateTag();
   const del = useDeleteTag();
   const [name, setName] = useState(tag?.name ?? "");
-  const [color, setColor] = useState(tag?.color ?? PRESET_COLORS[0]);
+  const [color, setColor] = useState(safeTagColor(tag?.color ?? PRESET_COLORS[0]));
 
   function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -120,6 +129,7 @@ function TagModal({
 
   function remove() {
     if (!tag) return;
+    if (del.isPending) return;
     if (!confirm(`Delete tag "${tag.name}"? It will be removed from all VMs.`)) return;
     del.mutate(tag.id, {
       onSuccess: () => { onToast("ok", "tag deleted"); onClose(); },
@@ -164,8 +174,8 @@ function TagModal({
         </div>
         <div className="spread" style={{ marginTop: 8 }}>
           {tag ? (
-            <button type="button" className="btn btn--danger btn--sm" onClick={remove}>
-              Delete
+            <button type="button" className="btn btn--danger btn--sm" onClick={remove} disabled={del.isPending}>
+              {del.isPending ? <span className="spin" /> : "Delete"}
             </button>
           ) : <span />}
           <div className="row" style={{ gap: 8 }}>

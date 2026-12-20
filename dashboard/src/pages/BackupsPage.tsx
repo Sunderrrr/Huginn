@@ -17,7 +17,7 @@ export function BackupsPage() {
   const isAdmin = user?.role === "admin";
   const toast = useToast();
 
-  const { data: settings } = useSettings();
+  const { data: settings, error: settingsError } = useSettings();
   const update = useUpdateSettings();
   const { data: backups, isLoading: loadingBackups, error: backupsError } = useBackups();
   const create = useCreateBackup();
@@ -131,6 +131,12 @@ export function BackupsPage() {
       </p>
 
       <div className="stack" style={{ gap: 24, maxWidth: 760 }}>
+        {settingsError && (
+          <div role="alert" className="tiny" style={{ color: "var(--blood)" }}>
+            could not load backup settings —{" "}
+            {settingsError instanceof Error ? settingsError.message : "request failed"}
+          </div>
+        )}
         {missingAgeEncryption && (
           <div
             role="alert"

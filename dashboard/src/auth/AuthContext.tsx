@@ -1,7 +1,7 @@
-import { createContext, useContext, useCallback, useState, type ReactNode } from "react";
+import { createContext, useContext, useCallback, useEffect, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { startAuthentication } from "@simplewebauthn/browser";
-import { api, setToken } from "../api/client";
+import { api, setToken, setUnauthorizedHandler } from "../api/client";
 import { useMe } from "../api/hooks";
 import type { LoginChallenge, User } from "../api/types";
 import { loginKind } from "./loginResult";
@@ -44,6 +44,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // API client (module state + tab-scoped sessionStorage).
   const [challengeToken, setChallengeToken] = useState<string | null>(null);
   const [setupToken, setSetupToken] = useState<string | null>(null);
+  const [, setSessionTick] = useState(0);
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      qc.clear();
+      setSessionTick((tick) => tick + 1);
+    });
+    return () => setUnauthorizedHandler(null);
+  }, [qc]);
 
   const adopt = useCallback(
     async (accessToken: string) => {

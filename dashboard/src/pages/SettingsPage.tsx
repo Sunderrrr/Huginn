@@ -14,7 +14,7 @@ import { fmtTime } from "../lib/format";
 
 export function SettingsPage() {
   const { user } = useAuth();
-  const { data: settings } = useSettings();
+  const { data: settings, error: settingsError } = useSettings();
   const update = useUpdateSettings();
   const approveEngine = useApproveBrowserEngine();
   const dismissEngine = useDismissBrowserEngine();
@@ -58,6 +58,7 @@ export function SettingsPage() {
   const [notifyOffline, setNotifyOffline] = useState(true);
   const [notifyRecovered, setNotifyRecovered] = useState(false);
   const [notifyTaskFailure, setNotifyTaskFailure] = useState(false);
+  const [extendedError, setExtendedError] = useState<string | null>(null);
 
   useEffect(() => {
     if (settings) {
@@ -78,6 +79,7 @@ export function SettingsPage() {
     api
       .get<Record<string, unknown>>("/api/settings")
       .then((s) => {
+        setExtendedError(null);
         if (s.oidc_enabled !== undefined) {
           setOidcEnabled(!!s.oidc_enabled);
           setOidcProviderName((s.oidc_provider_name as string) || "SSO");
@@ -104,7 +106,9 @@ export function SettingsPage() {
           setNotifyTaskFailure(!!s.notify_task_failure);
         }
       })
-      .catch(() => {});
+      .catch((err: unknown) => {
+        setExtendedError(err instanceof Error ? err.message : "request failed");
+      });
   }, [isAdmin]);
 
   async function approveProposal() {
@@ -180,6 +184,15 @@ export function SettingsPage() {
       <h1 className="display" style={{ fontSize: 28, letterSpacing: "0.08em", marginBottom: 20 }}>
         Settings
       </h1>
+
+      {(settingsError || extendedError) && (
+        <div role="alert" className="tiny" style={{ color: "var(--blood)", marginBottom: 16 }}>
+          could not load settings —{" "}
+          {settingsError instanceof Error
+            ? settingsError.message
+            : extendedError ?? "request failed"}
+        </div>
+      )}
 
       <div className="stack" style={{ gap: 24 }}>
         {/* Fleet */}
@@ -285,14 +298,14 @@ export function SettingsPage() {
                         onClick={approveProposal}
                         disabled={approveEngine.isPending}
                       >
-                        Approve
+                        {approveEngine.isPending ? <span className="spin" /> : "Approve"}
                       </button>
                       <button
                         className="btn"
                         onClick={dismissProposal}
                         disabled={dismissEngine.isPending}
                       >
-                        Dismiss
+                        {dismissEngine.isPending ? <span className="spin" /> : "Dismiss"}
                       </button>
                     </div>
                   </div>

@@ -42,6 +42,20 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   containers it has just started. Add this line to an existing unit.
 - **Two database backups in the same second no longer overwrite each other**,
   and a failed purge of old dumps prints a warning.
+- **A bulk action only targets the VMs you can see.** A VM hidden by a tag
+  filter stayed selected and received the command. The VMs that the hub refuses
+  are now listed with the reason, until you close the list.
+- **The execution mode dialog applies the mode it shows.** It used to toggle the
+  mode, so a change made elsewhere in the meantime could enable the free shell
+  while the dialog said "Restrict".
+- **An expired session returns to the login page with a message**, and the
+  cached data leaves the screen. A late answer to an old session no longer
+  closes a new one.
+- **The dashboard shows the reason of an error** instead of an endless spinner
+  or an empty page. Buttons wait for the answer, so a double click no longer
+  sends the request twice.
+- **Tag colours must be `#rgb` or `#rrggbb`** in the dashboard too. Any other
+  stored value shows the default colour.
 - **The dashboard keeps its security headers when nginx serves it alone.**
   nginx dropped every `server` security header on the pages that also set a
   cache header (`/index.html` and `/assets/`), so the main page had no CSP

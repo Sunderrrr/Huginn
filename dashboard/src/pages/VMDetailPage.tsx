@@ -15,6 +15,7 @@ import {
   useTriggerUpdate,
   useVm,
 } from "../api/hooks";
+import { ApiError } from "../api/client";
 import { ACTION_CATALOG, type ExecMode, type Task } from "../api/types";
 import { useAuth } from "../auth/AuthContext";
 import { BrowserAutomation } from "../components/BrowserAutomation";
@@ -39,9 +40,9 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
 
 export function VMDetailPage() {
   const { id = "" } = useParams();
-  const { data: vm, isLoading } = useVm(id);
+  const { data: vm, isLoading, error: vmError } = useVm(id);
   const { data: settings } = useSettings();
-  const { data: audit } = useAudit({ vm_id: id, limit: 40 });
+  const { data: audit, error: auditError } = useAudit({ vm_id: id, limit: 40 });
   const { user } = useAuth();
   const toast = useToast();
   const isAdmin = user?.role === "admin";
@@ -53,8 +54,8 @@ export function VMDetailPage() {
   const revoke = useRevokeVm();
   const del = useDeleteVm();
   const navigate = useNavigate();
-  const { data: allTags } = useTags();
-  const { data: customActions } = useCustomActions();
+  const { data: allTags, error: allTagsError } = useTags();
+  const { data: customActions, error: customActionsError } = useCustomActions();
   const setVmTags = useSetVmTags();
   const {
     pins: uninstallPins,
@@ -69,15 +70,34 @@ export function VMDetailPage() {
   const [serviceParam, setServiceParam] = useState("");
   const [command, setCommand] = useState("");
   const [result, setResult] = useState<Task | null>(null);
-  const [confirmMode, setConfirmMode] = useState(false);
+  const [confirmMode, setConfirmMode] = useState<ExecMode | null>(null);
   const [confirmRevoke, setConfirmRevoke] = useState(false);
   const [uninstallBeforeRevoke, setUninstallBeforeRevoke] = useState(true);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
-  if (isLoading || !vm) {
+  if (isLoading) {
     return (
       <div style={{ display: "grid", placeItems: "center", padding: 80 }}>
         <span className="spin" />
+      </div>
+    );
+  }
+
+  const fatalVmError =
+    vmError instanceof ApiError && (vmError.status === 403 || vmError.status === 404);
+  if (!vm || fatalVmError) {
+    const message = vmError instanceof Error ? vmError.message : "node not found";
+    return (
+      <div>
+        <Link to="/fleet" className="eyebrow" style={{ display: "inline-block", marginBottom: 14 }}>
+          ‹ back to fleet
+        </Link>
+        <div role="alert" className="panel" style={{ padding: 32, textAlign: "center" }}>
+          <div className="display" style={{ fontSize: 18, marginBottom: 8 }}>
+            Could not load this node
+          </div>
+          <div className="muted tiny">{message}</div>
+        </div>
       </div>
     );
   }
@@ -94,18 +114,30 @@ export function VMDetailPage() {
         )
       : [];
 
+  async function applyMode(mode: ExecMode) {
+    setConfirmMode(null);
+    try {
+      await setMode.mutateAsync({ id, mode });
+      toast(
+        "ok",
+        mode === "unrestricted"
+          ? "UNRESTRICTED mode enabled"
+          : mode === "whitelist"
+            ? "restricted to whitelist"
+            : `exec mode: ${mode}`,
+      );
+    } catch (e: unknown) {
+      toast("err", e instanceof Error ? e.message : "mode change failed");
+    }
+  }
+
   async function setModeTo(mode: ExecMode) {
     if (mode === vm!.exec_mode) return;
     if (mode === "unrestricted") {
-      setConfirmMode(true); // keep the explicit confirmation for the free shell
+      setConfirmMode("unrestricted"); // keep the explicit confirmation for the free shell
       return;
     }
-    try {
-      await setMode.mutateAsync({ id, mode });
-      toast("ok", `exec mode: ${mode}`);
-    } catch {
-      toast("err", "mode change failed");
-    }
+    await applyMode(mode);
   }
   const stale = vm.worker_version && settings && vm.worker_version !== settings.target_worker_version;
   const isOperator = user?.role === "operator";
@@ -142,14 +174,8 @@ export function VMDetailPage() {
     }
   }
 
-  async function toggleMode() {
-    setConfirmMode(false);
-    try {
-      await setMode.mutateAsync({ id, mode: unrestricted ? "whitelist" : "unrestricted" });
-      toast("ok", unrestricted ? "restricted to whitelist" : "UNRESTRICTED mode enabled");
-    } catch {
-      toast("err", "mode change failed");
-    }
+  function confirmModeChange() {
+    if (confirmMode) void applyMode(confirmMode);
   }
 
   async function doUpdate() {
@@ -166,8 +192,8 @@ export function VMDetailPage() {
     try {
       await revoke.mutateAsync({ id, uninstall: uninstallBeforeRevoke });
       toast("ok", "VM revoked");
-    } catch {
-      toast("err", "revoke failed");
+    } catch (e: unknown) {
+      toast("err", e instanceof Error ? e.message : "revoke failed");
     }
   }
 
@@ -187,6 +213,12 @@ export function VMDetailPage() {
       <Link to="/fleet" className="eyebrow" style={{ display: "inline-block", marginBottom: 14 }}>
         ‹ back to fleet
       </Link>
+      {vmError && (
+        <div role="alert" className="tiny" style={{ color: "var(--blood)", marginBottom: 12 }}>
+          could not refresh —{" "}
+          {vmError instanceof Error ? vmError.message : "request failed"}
+        </div>
+      )}
 
       <div className="spread" style={{ marginBottom: 24, flexWrap: "wrap", gap: 16 }}>
         <div className="row" style={{ gap: 16 }}>
@@ -302,6 +334,12 @@ export function VMDetailPage() {
             {/* Tags */}
             <div style={{ marginTop: 18, paddingTop: 18, borderTop: "1px solid var(--line)" }}>
               <div className="eyebrow" style={{ marginBottom: 8 }}>tags</div>
+              {allTagsError && (
+                <div role="alert" className="tiny" style={{ color: "var(--blood)", marginBottom: 8 }}>
+                  could not load tags —{" "}
+                  {allTagsError instanceof Error ? allTagsError.message : "request failed"}
+                </div>
+              )}
               <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
                 {vm.tags.length === 0 && <span className="muted tiny">no tags</span>}
                 {vm.tags.map((t) => (
@@ -309,10 +347,15 @@ export function VMDetailPage() {
                     key={t.id}
                     tag={t}
                     onRemove={
-                      isAdmin
+                      isAdmin && !setVmTags.isPending
                         ? () => {
                             const next = vm.tags.filter((x) => x.id !== t.id).map((x) => x.id);
-                            setVmTags.mutate({ id: vm.id, tag_ids: next });
+                            setVmTags.mutate(
+                              { id: vm.id, tag_ids: next },
+                              {
+                                onError: (err: Error) => toast("err", err.message),
+                              },
+                            );
                           }
                         : undefined
                     }
@@ -324,12 +367,18 @@ export function VMDetailPage() {
                   className="field"
                   style={{ maxWidth: 220, marginTop: 10 }}
                   value=""
+                  disabled={setVmTags.isPending}
                   onChange={(e) => {
-                    if (!e.target.value) return;
-                    setVmTags.mutate({
-                      id: vm.id,
-                      tag_ids: [...vm.tags.map((x) => x.id), e.target.value],
-                    });
+                    if (!e.target.value || setVmTags.isPending) return;
+                    setVmTags.mutate(
+                      {
+                        id: vm.id,
+                        tag_ids: [...vm.tags.map((x) => x.id), e.target.value],
+                      },
+                      {
+                        onError: (err: Error) => toast("err", err.message),
+                      },
+                    );
                   }}
                 >
                   <option value="">+ add tag…</option>
@@ -362,6 +411,14 @@ export function VMDetailPage() {
                 </div>
               )}
             </div>
+            {customActionsError && (
+              <div role="alert" className="tiny" style={{ color: "var(--blood)", marginBottom: 10 }}>
+                could not load custom commands —{" "}
+                {customActionsError instanceof Error
+                  ? customActionsError.message
+                  : "request failed"}
+              </div>
+            )}
             {!canActOn ? (
               <div className="muted tiny">
                 {isAdmin || isOperator ? "node must be active to run actions" : "read-only — execution disabled"}
@@ -369,7 +426,15 @@ export function VMDetailPage() {
             ) : (
               <>
                 <div className="row" style={{ gap: 10, flexWrap: "wrap" }}>
-                  <select className="field" style={{ maxWidth: 220 }} value={action} onChange={(e) => setAction(e.target.value)}>
+                  <select
+                    className="field"
+                    style={{ maxWidth: 220 }}
+                    value={action}
+                    onChange={(e) => {
+                      setAction(e.target.value);
+                      setServiceParam("");
+                    }}
+                  >
                     {ACTION_CATALOG.map((a) => (
                       <option key={a.name} value={a.name}>
                         {a.label}
@@ -442,6 +507,12 @@ export function VMDetailPage() {
             node activity
           </div>
           <div className="stack" style={{ gap: 0, maxHeight: 540, overflow: "auto" }}>
+            {auditError && (
+              <div role="alert" className="tiny" style={{ color: "var(--blood)", marginBottom: 8 }}>
+                could not load activity —{" "}
+                {auditError instanceof Error ? auditError.message : "request failed"}
+              </div>
+            )}
             {audit?.length === 0 && <div className="muted tiny">no events yet</div>}
             {audit?.map((e) => (
               <div key={e.id} style={{ padding: "10px 0", borderBottom: "1px solid rgba(35,40,48,0.5)" }}>
@@ -463,18 +534,22 @@ export function VMDetailPage() {
       </div>
 
       {/* Confirm: toggle unrestricted */}
-      <Modal open={confirmMode} onClose={() => setConfirmMode(false)} title={unrestricted ? "Restrict node" : "Enable unrestricted shell"}>
-        {!unrestricted ? (
+      <Modal
+        open={confirmMode !== null}
+        onClose={() => setConfirmMode(null)}
+        title={confirmMode === "unrestricted" ? "Enable unrestricted shell" : "Restrict node"}
+      >
+        {confirmMode === "unrestricted" ? (
           <div>
             <p style={{ marginBottom: 16, color: "var(--bone)" }}>
               This allows <strong style={{ color: "var(--blood)" }}>arbitrary shell command execution</strong> on{" "}
               <strong>{vm.name}</strong>. Every command is audited. Enable only when necessary.
             </p>
             <div className="row" style={{ justifyContent: "flex-end" }}>
-              <button className="btn btn--ghost" onClick={() => setConfirmMode(false)}>
+              <button className="btn btn--ghost" onClick={() => setConfirmMode(null)}>
                 Cancel
               </button>
-              <button className="btn btn--danger" onClick={toggleMode}>
+              <button className="btn btn--danger" onClick={confirmModeChange}>
                 Enable unrestricted
               </button>
             </div>
@@ -483,10 +558,10 @@ export function VMDetailPage() {
           <div>
             <p style={{ marginBottom: 16 }}>Return {vm.name} to whitelist-only execution?</p>
             <div className="row" style={{ justifyContent: "flex-end" }}>
-              <button className="btn btn--ghost" onClick={() => setConfirmMode(false)}>
+              <button className="btn btn--ghost" onClick={() => setConfirmMode(null)}>
                 Cancel
               </button>
-              <button className="btn btn--primary" onClick={toggleMode}>
+              <button className="btn btn--primary" onClick={confirmModeChange}>
                 Restrict
               </button>
             </div>
