@@ -1063,6 +1063,17 @@ pub async fn submit_result(
     pool: &PgPool,
     res: SubmitResult,
 ) -> Result<Option<SubmitOutcome>, DbError> {
+    submit_result_for_attempt(pool, res, None).await
+}
+
+/// Record a worker result for a specific attempt (the task's retry counter).
+/// A result whose attempt is not the one in progress is ignored like a
+/// duplicate result, so a late answer cannot finish a newer attempt.
+pub async fn submit_result_for_attempt(
+    pool: &PgPool,
+    res: SubmitResult,
+    attempt: Option<i32>,
+) -> Result<Option<SubmitOutcome>, DbError> {
     let mut tx = pool.begin().await?;
     let row = sqlx::query_as::<_, Task>(&format!(
         "SELECT {COLUMNS} FROM tasks WHERE id = $1 AND vm_id = $2 FOR UPDATE"
@@ -1081,6 +1092,17 @@ pub async fn submit_result(
             task,
             changed: false,
         }));
+    }
+    if let Some(attempt) = attempt {
+        if !matches!(task.status, TaskStatus::Dispatched | TaskStatus::Running)
+            || attempt != task.retries
+        {
+            tx.commit().await?;
+            return Ok(Some(SubmitOutcome {
+                task,
+                changed: false,
+            }));
+        }
     }
     let cap = res.output_cap_bytes;
     let stdout = truncate_output(res.stdout.as_deref(), cap);

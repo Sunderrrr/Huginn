@@ -107,6 +107,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **The MCP server sends its tokens only to the hub.** It no longer follows a
   redirect. VM and task IDs are encoded as one path segment, and an ID such as
   `..` is refused. Its token cache keeps only hashes.
+- **A worker can no longer finish a newer attempt with an old result.** The
+  hub sends each task with its attempt number, and a result for an older
+  attempt is ignored. A revoked VM gets 403 on heartbeat and next-task, and
+  nothing about it is updated. Worker requests are authenticated before their
+  body is read, chunked bodies stop at the size limit, and `os_info` is
+  limited to 4 KB. Older workers keep working: they ignore the new field.
 - **The hub no longer re-queues an automatic worker update that the worker
   refuses or that keeps failing.** It skips automatic update tasks when the
   target version is older than the worker's reported version (semver order,

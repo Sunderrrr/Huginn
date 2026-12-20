@@ -1,7 +1,7 @@
 //! `POST /api/worker/heartbeat` — liveness + version report, and the
 //! best-effort auto-update task creation it triggers.
 
-use axum::extract::{rejection::JsonRejection, OriginalUri, State};
+use axum::extract::{OriginalUri, State};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use axum::Json;
@@ -14,8 +14,8 @@ use crate::models::vm::{VmPatch, VM};
 use crate::models::VMState;
 
 use super::{
-    current_worker, db_err, enforce_body_size, enforce_tls, map_json_rejection,
-    validate_ip_literal, WorkerState,
+    current_worker, db_err, enforce_body_size, enforce_tls, read_json_body, validate_ip_literal,
+    WorkerState,
 };
 
 /// `HeartbeatRequest`.
@@ -102,15 +102,15 @@ pub(super) async fn heartbeat(
     State(state): State<WorkerState>,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
-    body: Result<Json<HeartbeatRequest>, JsonRejection>,
+    body: axum::body::Body,
 ) -> Result<impl IntoResponse, ApiError> {
     enforce_tls(&headers, &uri, &state.config)?;
-    enforce_body_size(&headers, state.config.max_body_bytes)?;
     // Authenticate BEFORE parsing the payload: an unauthenticated caller
     // must get 401/403 whatever it sends, never a 400 that tells it the
     // endpoint is alive and which part of its body was wrong.
     let mut vm = current_worker(&state, &headers).await?;
-    let body = body.map_err(map_json_rejection)?.0;
+    enforce_body_size(&headers, state.config.max_body_bytes)?;
+    let body: HeartbeatRequest = read_json_body(body, state.config.max_body_bytes).await?;
     body.validate()?;
 
     // Recover from OFFLINE on a fresh heartbeat. The conditional transition
@@ -140,25 +140,33 @@ pub(super) async fn heartbeat(
         }
     }
 
-    crate::models::vm::update_heartbeat(&state.pool, vm.id, Utc::now())
+    if crate::models::vm::update_heartbeat(&state.pool, vm.id, Utc::now())
         .await
-        .map_err(db_err)?;
+        .map_err(db_err)?
+        .is_none()
+    {
+        return Err(ApiError::forbidden("worker not approved"));
+    }
     // The engine state the worker reports (migrations/0009): a node with no
     // engine reports an explicit null, which the dashboard shows as "not
     // installed". A worker that does not report at all leaves the stored
     // state untouched (the field is absent).
     if let Some(reported) = &body.browser_engine_version {
-        crate::models::vm::update_browser_engine_state(
+        if crate::models::vm::update_browser_engine_state(
             &state.pool,
             vm.id,
             reported.as_deref(),
             Utc::now(),
         )
         .await
-        .map_err(db_err)?;
+        .map_err(db_err)?
+        .is_none()
+        {
+            return Err(ApiError::forbidden("worker not approved"));
+        }
     }
-    if body.worker_version.is_some() || body.ip_address.is_some() || body.os_info.is_some() {
-        crate::models::vm::update(
+    if (body.worker_version.is_some() || body.ip_address.is_some() || body.os_info.is_some())
+        && crate::models::vm::update(
             &state.pool,
             vm.id,
             VmPatch {
@@ -169,7 +177,10 @@ pub(super) async fn heartbeat(
             },
         )
         .await
-        .map_err(db_err)?;
+        .map_err(db_err)?
+        .is_none()
+    {
+        return Err(ApiError::forbidden("worker not approved"));
     }
     let row = crate::models::setting::get_settings_row(&state.pool)
         .await
@@ -315,6 +326,30 @@ mod tests {
             os_info: None,
         };
         assert!(empty.validate().is_err());
+    }
+
+    #[test]
+    fn heartbeat_validation_bounds_every_reported_field() {
+        let too_long_version = HeartbeatRequest {
+            worker_version: Some("v".repeat(65)),
+            ..Default::default()
+        };
+        assert!(too_long_version.validate().is_err());
+
+        let too_long_engine = HeartbeatRequest {
+            browser_engine_version: Some(Some("v".repeat(65))),
+            ..Default::default()
+        };
+        assert!(too_long_engine.validate().is_err());
+
+        let nested_os_info = HeartbeatRequest {
+            os_info: Some(serde_json::json!({"nested": ["x".repeat(5000)]})),
+            ..Default::default()
+        };
+        assert!(
+            nested_os_info.validate().is_err(),
+            "nested os_info must respect a total bound"
+        );
     }
 
     #[test]
@@ -703,6 +738,193 @@ mod tests {
             1,
             "only the transition winner emits the recovery notification"
         );
+    }
+
+    /// N9: an authenticated chunked body over `max_body_bytes` is refused 413
+    /// once the byte cap is crossed, without reading the rest of the stream.
+    #[tokio::test]
+    async fn heartbeat_rejects_oversized_chunked_bodies() {
+        use axum::http::StatusCode;
+        use tower::ServiceExt;
+
+        let Some((_guard, fx)) = setup_auto_update_fixture("v2.0.0").await else {
+            return;
+        };
+        let (mut request, bytes_read) = crate::routes::worker::testing::chunked_request(
+            "POST",
+            "/api/worker/heartbeat",
+            40,
+            2048,
+        );
+        request
+            .headers_mut()
+            .insert("x-worker-id", fx.vm.id.to_string().parse().unwrap());
+        request
+            .headers_mut()
+            .insert("x-worker-secret", fx.secret.parse().unwrap());
+        let response = fx.app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(
+            bytes_read.load(std::sync::atomic::Ordering::SeqCst) < 40 * 2048,
+            "the handler must stop reading once max_body_bytes is crossed"
+        );
+    }
+
+    #[tokio::test]
+    async fn heartbeat_rejects_oversized_os_info_and_accepts_a_current_worker() {
+        use axum::http::StatusCode;
+        use tower::ServiceExt;
+
+        let Some((_guard, fx)) = setup_auto_update_fixture("v2.0.0").await else {
+            return;
+        };
+        let make_request = |body: serde_json::Value| {
+            let mut request =
+                crate::routes::worker::testing::json_request("POST", "/api/worker/heartbeat", body);
+            request
+                .headers_mut()
+                .insert("x-worker-id", fx.vm.id.to_string().parse().unwrap());
+            request
+                .headers_mut()
+                .insert("x-worker-secret", fx.secret.parse().unwrap());
+            request
+        };
+
+        let oversized = fx
+            .app
+            .clone()
+            .oneshot(make_request(serde_json::json!({
+                "os_info": {"nested": ["x".repeat(5000)]}
+            })))
+            .await
+            .unwrap();
+        assert_eq!(oversized.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let current = fx
+            .app
+            .clone()
+            .oneshot(make_request(serde_json::json!({
+                "worker_version": "v2.0.0",
+                "browser_engine_version": "v0.2.4",
+                "os_info": {
+                    "os": "linux",
+                    "arch": "amd64",
+                    "system": "Ubuntu 24.04.2 LTS"
+                }
+            })))
+            .await
+            .unwrap();
+        assert_eq!(
+            current.status(),
+            StatusCode::OK,
+            "a heartbeat from the current worker format must still succeed"
+        );
+        let after = crate::models::vm::get_by_id(&fx.pool, fx.vm.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.worker_version.as_deref(), Some("v2.0.0"));
+        assert_eq!(after.browser_engine_version.as_deref(), Some("v0.2.4"));
+        assert_eq!(after.os_info["system"], "Ubuntu 24.04.2 LTS");
+    }
+
+    /// N25: a revocation that wins while an ACTIVE VM heartbeat is in flight
+    /// must not be overwritten by the heartbeat writes.
+    #[tokio::test]
+    async fn heartbeat_does_not_modify_a_revoked_vm() {
+        use axum::http::StatusCode;
+        use tower::ServiceExt;
+
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            return;
+        };
+        let _guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = crate::db::connect(&url, 4).await.expect("connect");
+        sqlx::query("DROP SCHEMA public CASCADE")
+            .execute(&pool)
+            .await
+            .expect("drop schema");
+        sqlx::query("CREATE SCHEMA public")
+            .execute(&pool)
+            .await
+            .expect("create schema");
+        crate::db::run_migrations(&pool).await.expect("migrations");
+
+        let config = crate::config::Config {
+            require_tls: false,
+            ..crate::config::Config::default()
+        };
+        let state = WorkerState::new(pool.clone(), config);
+        let app = crate::routes::worker::router(state.clone());
+        let secret = "s3cret";
+        let mut new = crate::models::vm::VmNew::new("worker-active", WorkerArch::Amd64);
+        new.worker_secret_hash = Some(state.security.hash_secret(secret));
+        let vm = crate::models::vm::create(&pool, new).await.expect("vm");
+        let vm = crate::models::vm::approve(&pool, vm.id, None)
+            .await
+            .expect("approve")
+            .expect("vm exists");
+
+        let mut tx = pool.begin().await.expect("tx");
+        sqlx::query("SELECT id FROM vms WHERE id = $1 FOR UPDATE")
+            .bind(vm.id)
+            .execute(&mut *tx)
+            .await
+            .expect("lock vm");
+
+        let mut request = crate::routes::worker::testing::json_request(
+            "POST",
+            "/api/worker/heartbeat",
+            serde_json::json!({
+                "worker_version": "v9.9.9",
+                "ip_address": "10.0.0.2",
+                "browser_engine_version": "v0.2.4",
+                "os_info": {"os": "linux"}
+            }),
+        );
+        request
+            .headers_mut()
+            .insert("x-worker-id", vm.id.to_string().parse().unwrap());
+        request
+            .headers_mut()
+            .insert("x-worker-secret", secret.parse().unwrap());
+        let handle = tokio::spawn(async move { app.oneshot(request).await.unwrap() });
+
+        let mut blocked = false;
+        for _ in 0..500 {
+            let count: (i64,) = sqlx::query_as(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("pg_stat_activity");
+            if count.0 > 0 {
+                blocked = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(blocked, "heartbeat must block on the locked VM row");
+
+        sqlx::query("UPDATE vms SET state = 'revoked'::vm_state WHERE id = $1")
+            .bind(vm.id)
+            .execute(&mut *tx)
+            .await
+            .expect("revoke");
+        tx.commit().await.expect("commit");
+
+        let response = handle.await.expect("heartbeat task");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let after = crate::models::vm::get_by_id(&pool, vm.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.state, VMState::Revoked);
+        assert_eq!(after.worker_version, None);
+        assert_eq!(after.browser_engine_version, None);
+        assert_eq!(after.os_info, serde_json::json!({}));
+        assert!(after.last_heartbeat_at.is_none());
     }
 
     // ---- auto-update -------------------------------------------------------

@@ -28,6 +28,8 @@ pub struct WorkerTask {
     pub task_type: TaskType,
     pub action_name: Option<String>,
     pub payload: serde_json::Value,
+    // Legacy workers ignore this unknown field (their Task has no deny_unknown_fields).
+    pub attempt: i32,
 }
 
 impl From<Task> for WorkerTask {
@@ -37,6 +39,7 @@ impl From<Task> for WorkerTask {
             task_type: task.task_type,
             action_name: task.action_name,
             payload: task.payload,
+            attempt: task.retries,
         }
     }
 }
@@ -74,9 +77,13 @@ pub(super) async fn next_task(
 
     // The long-poll records the heartbeat up front (Python sets
     // `vm.last_heartbeat_at` and commits the session inside the loop).
-    crate::models::vm::update_heartbeat(&state.pool, vm.id, Utc::now())
+    if crate::models::vm::update_heartbeat(&state.pool, vm.id, Utc::now())
         .await
-        .map_err(db_err)?;
+        .map_err(db_err)?
+        .is_none()
+    {
+        return Err(ApiError::forbidden("worker not approved"));
+    }
 
     let vm_id = vm.id;
     let task = long_poll(

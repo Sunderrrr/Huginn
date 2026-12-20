@@ -24,8 +24,8 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::extract::{rejection::JsonRejection, DefaultBodyLimit};
-use axum::http::{HeaderMap, StatusCode, Uri};
+use axum::extract::DefaultBodyLimit;
+use axum::http::{HeaderMap, Uri};
 use axum::routing::{get, post};
 use axum::Router;
 use uuid::Uuid;
@@ -113,7 +113,7 @@ pub fn router(state: WorkerState) -> Router {
     // Global request-body cap, sized like `app/main.py`: the largest legitimate
     // body is a worker result carrying stdout+stderr each up to
     // `max_output_bytes`.
-    let global_cap = state.config.max_output_bytes * 2 + 65_536;
+    let global_cap = result_body_cap(&state.config);
     Router::new()
         .route("/api/worker/enroll", post(enroll))
         .route("/api/worker/heartbeat", post(heartbeat))
@@ -121,6 +121,12 @@ pub fn router(state: WorkerState) -> Router {
         .route("/api/worker/tasks/{id}/result", post(submit_task_result))
         .layer(DefaultBodyLimit::max(global_cap))
         .with_state(state)
+}
+
+/// Body cap for task results: stdout and stderr may each reach
+/// `max_output_bytes`, plus JSON framing and the other fields.
+fn result_body_cap(config: &Config) -> usize {
+    config.max_output_bytes * 2 + 65_536
 }
 
 fn validate_ip_literal(value: &str) -> Result<(), ApiError> {
@@ -132,7 +138,11 @@ fn validate_ip_literal(value: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// `_validate_os_info`: at most 20 keys, keys ≤ 64 chars, string values ≤ 256.
+/// Serialized size cap for `os_info`, bounding nested values.
+const MAX_OS_INFO_BYTES: usize = 4096;
+
+/// `_validate_os_info`: at most 20 keys, keys ≤ 64 chars, string values ≤ 256,
+/// and a bounded serialized size.
 fn validate_os_info(value: &serde_json::Value) -> Result<(), ApiError> {
     let Some(obj) = value.as_object() else {
         return Err(ApiError::unprocessable_entity(
@@ -143,6 +153,9 @@ fn validate_os_info(value: &serde_json::Value) -> Result<(), ApiError> {
         return Err(ApiError::unprocessable_entity(
             "os_info has too many keys (max 20)",
         ));
+    }
+    if value.to_string().len() > MAX_OS_INFO_BYTES {
+        return Err(ApiError::unprocessable_entity("os_info is too large"));
     }
     for (k, v) in obj {
         if k.chars().count() > 64 {
@@ -255,15 +268,24 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
 
-/// Axum JSON rejections mapped onto FastAPI semantics: oversized bodies are
-/// 413 ("request body too large", like the global body cap middleware), every
-/// parse/shape failure is 422 (pydantic's status).
-fn map_json_rejection(err: JsonRejection) -> ApiError {
-    if err.status() == StatusCode::PAYLOAD_TOO_LARGE {
-        ApiError::payload_too_large("request body too large")
-    } else {
-        ApiError::unprocessable_entity(err.body_text())
+/// Read a JSON body only after the caller is authenticated, stopping as soon
+/// as the byte cap is crossed. Oversized bodies are 413, parse errors 422.
+async fn read_json_body<T: serde::de::DeserializeOwned>(
+    body: axum::body::Body,
+    max_bytes: usize,
+) -> Result<T, ApiError> {
+    use tokio_stream::StreamExt;
+
+    let mut buf = Vec::new();
+    let mut stream = body.into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| ApiError::bad_request("could not read request body"))?;
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(ApiError::payload_too_large("request body too large"));
+        }
+        buf.extend_from_slice(&chunk);
     }
+    serde_json::from_slice(&buf).map_err(|e| ApiError::unprocessable_entity(e.to_string()))
 }
 
 /// Data-layer failures surface as a bare 500 (L-2): the sqlx detail can
@@ -294,9 +316,57 @@ pub use crate::routes::authapi::RateLimiter;
 #[cfg(test)]
 pub(crate) mod testing {
     use super::*;
-    use axum::body::Body;
+    use axum::body::{Body, Bytes};
     use http_body_util::BodyExt;
     use serde_json::json;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::task::{Context, Poll};
+
+    /// A streaming request body without `Content-Length` that records how many
+    /// bytes the handler actually polls (a chunked body on the wire).
+    pub(crate) struct CountingBody {
+        remaining: usize,
+        chunk: Vec<u8>,
+        bytes_read: Arc<AtomicUsize>,
+    }
+
+    impl tokio_stream::Stream for CountingBody {
+        type Item = Result<Bytes, std::io::Error>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            if self.remaining == 0 {
+                return Poll::Ready(None);
+            }
+            self.remaining -= 1;
+            self.bytes_read
+                .fetch_add(self.chunk.len(), Ordering::SeqCst);
+            Poll::Ready(Some(Ok(Bytes::from(self.chunk.clone()))))
+        }
+    }
+
+    pub(crate) fn chunked_request(
+        method: &str,
+        uri: &str,
+        chunks: usize,
+        chunk_size: usize,
+    ) -> (axum::http::Request<Body>, Arc<AtomicUsize>) {
+        let bytes_read = Arc::new(AtomicUsize::new(0));
+        let body = Body::from_stream(CountingBody {
+            remaining: chunks,
+            chunk: vec![b'x'; chunk_size],
+            bytes_read: bytes_read.clone(),
+        });
+        let request = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .header("x-forwarded-proto", "https")
+            .body(body)
+            .unwrap();
+        (request, bytes_read)
+    }
 
     pub(crate) fn test_state(require_tls: bool) -> WorkerState {
         let pool = crate::db::pool_options(1)
@@ -336,6 +406,7 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::*;
     use super::*;
+    use axum::http::StatusCode;
     use serde_json::json;
     use tower::ServiceExt;
 
@@ -450,6 +521,46 @@ mod tests {
         assert_eq!(
             body_json(response).await,
             json!({"detail": "worker credentials required"})
+        );
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_chunked_bodies_are_not_read() {
+        for uri in [
+            "/api/worker/heartbeat",
+            "/api/worker/tasks/11111111-1111-1111-1111-111111111111/result",
+        ] {
+            let app = router(test_state(false));
+            let (request, bytes_read) = chunked_request("POST", uri, 64, 2048);
+            let response = app.oneshot(request).await.unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{uri} must authenticate before reading the body"
+            );
+            assert_eq!(
+                bytes_read.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "{uri} must not read any chunk before authenticating"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_task_id_without_credentials_is_401() {
+        let app = router(test_state(false));
+        let response = app
+            .oneshot(json_request(
+                "POST",
+                "/api/worker/tasks/not-a-uuid/result",
+                json!({"status": "succeeded"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "authentication must happen before the task id is parsed"
         );
     }
 
