@@ -50,6 +50,9 @@ jobs:
       - name: Run install CA pin test
         run: |
           bash scripts/tests/install-ca-pin.test.sh
+      - name: Run sign release test
+        run: |
+          bash scripts/tests/sign-release.test.sh
       - name: Parse the PowerShell scripts
         # The Windows scripts are parsed with the real PowerShell parser
         # (pwsh is preinstalled on the runner): a syntax error is caught here

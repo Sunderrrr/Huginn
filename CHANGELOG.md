@@ -19,7 +19,16 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   <version|--clear>` and erased under the state lock after a successful update.
   Workers built without a provisioned release key refuse updates with a clear
   message pointing to the documentation and keep running. `enroll` now also
-  takes the `worker.json.lock` around its state write.
+  takes the `worker.json.lock` around its state write. Tagging a release now
+  fails before anything is built unless `worker-rs/release-keys/current.pub`
+  holds a key, the GitHub release is created as a draft, and CI never signs or
+  holds a signing secret. A maintainer signs the draft checksums from an
+  offline workstation with `scripts/sign-release.sh`, which verifies the
+  binary hashes and uploads `checksums.txt.minisig` before the manual
+  publication command. Self-hosted `/dist` artifacts are signed the same way,
+  `deploy/build-artifacts.sh` defaults to the latest git tag and removes a
+  stale signature, and `docs/releases.md` documents key creation, rotation,
+  loss, compromise and intentional rollbacks.
 - **Auto-approving enrollment tokens now require a short expiry and a use
   limit.** `auto_approve` tokens must set `ttl_seconds` between 1 second and 7
   days and `max_uses` above 0 (other tokens still allow never-expiring or

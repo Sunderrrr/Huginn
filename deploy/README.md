@@ -21,6 +21,21 @@ cp .env.prod.example .env.prod        # set HUGINN_DOMAIN + real secrets (openss
 ./manage.sh up                        # Docker or Podman — auto-detected
 ```
 
+The manifest served at `/dist/checksums.txt` must be signed with the offline
+private key, which is never on the hub. The safest way is to build and sign on
+your workstation, then copy `deploy/artifacts/` to the hub. If you build on the
+hub, copy the files to your workstation, sign there, and send back only the
+signature. You then trust the hub for the content of these files.
+
+```bash
+# if the artifacts were built on the hub:
+scp -r user@hub:/path/to/deploy/artifacts deploy/
+scripts/sign-release.sh --file deploy/artifacts/checksums.txt --version vX.Y.Z
+scp deploy/artifacts/checksums.txt.minisig user@hub:/path/to/deploy/artifacts/
+```
+
+See [docs/releases.md](../docs/releases.md).
+
 Open `https://<HUGINN_DOMAIN>/` and sign in with the bootstrap admin
 (`HUGINN_BOOTSTRAP_ADMIN_*`). First login requires enrolling a second factor
 (TOTP).
