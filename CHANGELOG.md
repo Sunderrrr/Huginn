@@ -13,6 +13,19 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and no frame protection without Caddy in front. The headers now live in one
   file included at each level. `server_tokens off` hides the nginx version,
   and the Caddy CSP also sets `frame-src 'none'` and `form-action 'self'`.
+- **The operations scripts no longer delete the other containers of the
+  machine.** `deploy/manage.sh up` and `scripts/ensure-stack.sh` removed every
+  container on the host. They now remove only the five Huginn containers, and
+  a Podman pod only when it holds nothing else. All scripts follow
+  `CONTAINER_ENGINE`, and `ensure-stack.sh` no longer recreates a Docker stack
+  every two minutes.
+- **Database dumps from `scripts/backup-db.sh` are readable by root only.** A
+  failed dump leaves no file, and the purge always keeps the newest backup.
+- **`scripts/smoke.sh` has no built-in address.** Without a URL or
+  `HUGINN_DOMAIN` it exits with code 2. Its temporary files are private.
+- **`deploy/build-artifacts.sh` refuses a version that is not `vX.Y.Z`** (with
+  an optional pre-release suffix), and no longer lists old worker files in
+  `checksums.txt`.
 - **The hub no longer re-queues an automatic worker update that the worker
   refuses or that keeps failing.** It skips automatic update tasks when the
   target version is older than the worker's reported version (semver order,
