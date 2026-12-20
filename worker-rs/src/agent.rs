@@ -523,7 +523,7 @@ impl Agent {
         });
         let updater =
             match Updater::try_new(allowed_domains, None, Some(health), ca_cert_path.as_deref()) {
-                Ok(updater) => updater,
+                Ok(updater) => updater.with_state_path(config::state_path(self.state_dir.as_str())),
                 Err(e) => return (failure(&format!("update failed: {e}")), false),
             };
         match updater.apply(spec).await {

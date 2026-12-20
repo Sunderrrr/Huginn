@@ -157,6 +157,10 @@ pub struct State {
     /// IP/localhost hub. Set by install.sh from HUB_CA_CERT / HUB_URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca_cert_path: Option<String>,
+    /// Root-only local one-shot exception allowing an update to this exact
+    /// older version. Never changed by the hub; cleared after a successful use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_downgrade_to: Option<String>,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -404,15 +408,7 @@ pub fn save(path: &Path, state: &State) -> Result<(), Error> {
     Ok(())
 }
 
-/// Locks the sibling `worker.json.lock` (separate because `save` replaces
-/// `worker.json` by rename), loads the state, runs `f`, and saves it when `f`
-/// asks to persist. With `wait` false, returns `Ok(None)` without running `f`
-/// when another process holds the lock.
-pub fn with_state_lock<T>(
-    path: &Path,
-    wait: bool,
-    f: impl FnOnce(&mut State) -> Result<(T, bool), Error>,
-) -> Result<Option<T>, Error> {
+fn open_state_lock(path: &Path) -> Result<std::fs::File, Error> {
     let mut lock_name = path.as_os_str().to_os_string();
     lock_name.push(".lock");
     let lock_path = PathBuf::from(lock_name);
@@ -422,7 +418,19 @@ pub fn with_state_lock<T>(
     {
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    let lock_file = options.open(&lock_path)?;
+    Ok(options.open(&lock_path)?)
+}
+
+/// Locks the sibling `worker.json.lock` (separate because `save` replaces
+/// `worker.json` by rename), loads the state, runs `f`, and saves it when `f`
+/// asks to persist. With `wait` false, returns `Ok(None)` without running `f`
+/// when another process holds the lock.
+pub fn with_state_lock<T>(
+    path: &Path,
+    wait: bool,
+    f: impl FnOnce(&mut State) -> Result<(T, bool), Error>,
+) -> Result<Option<T>, Error> {
+    let lock_file = open_state_lock(path)?;
     if wait {
         lock_file.lock()?;
     } else {
@@ -439,6 +447,24 @@ pub fn with_state_lock<T>(
     }
     let _ = lock_file.unlock();
     Ok(Some(out))
+}
+
+/// Saves worker state while holding the same sibling `worker.json.lock` as
+/// `with_state_lock`, creating the state directory first so this also works
+/// before the first state file exists.
+pub fn save_locked(path: &Path, state: &State) -> Result<(), Error> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !dir.exists() {
+        ensure_state_dir(dir)?;
+    }
+    let lock_file = open_state_lock(path)?;
+    lock_file.lock()?;
+    let result = save(path, state);
+    let _ = lock_file.unlock();
+    result
 }
 
 #[cfg(test)]
