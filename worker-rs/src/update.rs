@@ -541,6 +541,19 @@ pub(crate) fn parse_worker_version(raw: &str) -> Result<semver::Version, String>
     semver::Version::parse(without_v).map_err(|e| format!("invalid version {raw:?}: {e}"))
 }
 
+pub(crate) fn normalize_downgrade_version(raw: &str) -> Result<String, String> {
+    let version = parse_worker_version(raw)?;
+    if !version.pre.is_empty() || !version.build.is_empty() {
+        return Err(format!(
+            "invalid version {raw:?}: expected vX.Y.Z; pre-release and build metadata are not supported"
+        ));
+    }
+    Ok(format!(
+        "v{}.{}.{}",
+        version.major, version.minor, version.patch
+    ))
+}
+
 fn expected_checksum_from(data: &[u8], asset: &str) -> Result<String, Error> {
     for line in String::from_utf8_lossy(data).lines() {
         let fields: Vec<&str> = line.split_whitespace().collect();

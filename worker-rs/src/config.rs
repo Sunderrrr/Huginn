@@ -449,22 +449,61 @@ pub fn with_state_lock<T>(
     Ok(Some(out))
 }
 
-/// Saves worker state while holding the same sibling `worker.json.lock` as
-/// `with_state_lock`, creating the state directory first so this also works
-/// before the first state file exists.
-pub fn save_locked(path: &Path, state: &State) -> Result<(), Error> {
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    if !dir.exists() {
-        ensure_state_dir(dir)?;
+/// Holds the same sibling `worker.json.lock` as `with_state_lock`, creating
+/// the state directory first so this also works before the first state file
+/// exists. Dropping it releases the lock.
+pub struct StateLock {
+    lock_file: std::fs::File,
+}
+
+impl StateLock {
+    /// Blocks until the sibling state lock is acquired.
+    pub fn acquire(path: &Path) -> Result<Self, Error> {
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if !dir.exists() {
+            ensure_state_dir(dir)?;
+        }
+        let lock_file = open_state_lock(path)?;
+        lock_file.lock()?;
+        Ok(Self { lock_file })
     }
-    let lock_file = open_state_lock(path)?;
-    lock_file.lock()?;
-    let result = save(path, state);
-    let _ = lock_file.unlock();
-    result
+
+    fn load_existing(&self, path: &Path) -> Option<State> {
+        match load(path) {
+            Ok(state) => Some(state),
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                eprintln!(
+                    "huginn-worker: warning: could not read existing state {}: {e}",
+                    path.display()
+                );
+                None
+            }
+        }
+    }
+
+    /// Runs `f` with the existing state (None when the file is missing or
+    /// unreadable), saves the state it returns, and returns the caller's value
+    /// while keeping the lock held until this call completes.
+    pub fn save_locked<T>(
+        self,
+        path: &Path,
+        f: impl FnOnce(Option<State>) -> Result<(State, T), Error>,
+    ) -> Result<T, Error> {
+        let existing = self.load_existing(path);
+        let (state, out) = f(existing)?;
+        save(path, &state)?;
+        Ok(out)
+    }
+}
+
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        let _ = self.lock_file.unlock();
+    }
 }
 
 #[cfg(test)]
