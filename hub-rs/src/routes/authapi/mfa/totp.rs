@@ -3,6 +3,7 @@
 
 use std::net::SocketAddr;
 
+use axum::body::Bytes;
 use axum::extract::{rejection::JsonRejection, ConnectInfo, Extension, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
@@ -17,9 +18,10 @@ use crate::models::user::User;
 use super::backup_codes::store_backup_codes;
 use super::{
     backup_code_hash, claim_totp_code, client_ip, db_err, decrypt_totp_secret, encrypt_totp_secret,
-    enrolling_actor, generate_backup_codes, map_json_rejection, mfa_throttle, now_unix, peer_addr,
-    present, record_audit, set_pending_totp_secret, token_response, validate_len,
-    validate_optional_len, AuthState, TotpCodeClaim,
+    enrolling_actor, generate_backup_codes, map_json_rejection, mfa_throttle, now_unix,
+    parse_optional_json, peer_addr, present, record_audit, require_recent_auth,
+    set_pending_totp_secret, token_response, validate_len, validate_optional_len,
+    validate_recent_auth_if_provided, AuthState, ReauthProof, TotpCodeClaim,
 };
 
 /// `TotpEnrollBeginResponse`.
@@ -29,15 +31,43 @@ pub struct TotpEnrollBeginResponse {
     pub otpauth_uri: String,
 }
 
+/// Body of `POST /api/auth/mfa/totp/enroll/begin` (optional proof fields).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct TotpEnrollBeginRequest {
+    #[serde(flatten)]
+    pub reauth: ReauthProof,
+}
+
 /// `TotpEnrollFinishRequest` (also the body of backup-code regeneration).
 #[derive(Debug, Clone, Deserialize)]
 pub struct TotpEnrollFinishRequest {
     pub code: String,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub backup_code: Option<String>,
+    #[serde(
+        default,
+        alias = "assertion",
+        alias = "credential",
+        alias = "reauth_credential",
+        alias = "passkey"
+    )]
+    pub reauth_credential: Option<serde_json::Value>,
 }
 
 impl TotpEnrollFinishRequest {
     pub(super) fn validate(&self) -> Result<(), ApiError> {
         validate_len("code", &self.code, 10)
+    }
+
+    fn reauth_proof(&self) -> ReauthProof {
+        ReauthProof {
+            password: self.password.clone(),
+            code: None,
+            backup_code: self.backup_code.clone(),
+            credential: self.reauth_credential.clone(),
+        }
     }
 }
 
@@ -74,8 +104,13 @@ pub(super) async fn totp_enroll_begin(
     State(state): State<AuthState>,
     headers: HeaderMap,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    body: Bytes,
 ) -> Result<Json<TotpEnrollBeginResponse>, ApiError> {
-    let (user, _is_setup) = enrolling_actor(&state, &headers, peer_addr(peer), true).await?;
+    let (user, is_setup) = enrolling_actor(&state, &headers, peer_addr(peer), true).await?;
+    let body = parse_optional_json::<TotpEnrollBeginRequest>(&body)?;
+    if !is_setup {
+        validate_recent_auth_if_provided(&state, &user, &body.reauth).await?;
+    }
     if user.totp_enabled {
         return Err(ApiError::conflict("TOTP already enabled"));
     }
@@ -116,6 +151,9 @@ pub(super) async fn totp_enroll_finish(
     body.validate()?;
     if user.totp_enabled {
         return Err(ApiError::conflict("TOTP already enabled"));
+    }
+    if !is_setup {
+        require_recent_auth(&state, &user, &body.reauth_proof()).await?;
     }
     let Some(secret_enc) = user.totp_secret_enc.clone() else {
         return Err(ApiError::bad_request("no pending enrollment"));
@@ -293,12 +331,18 @@ mod tests {
     #[test]
     fn totp_enroll_finish_request_bounds_match_the_pydantic_field() {
         assert!(TotpEnrollFinishRequest {
-            code: "0123456789".into()
+            code: "0123456789".into(),
+            password: None,
+            backup_code: None,
+            reauth_credential: None,
         }
         .validate()
         .is_ok());
         assert!(TotpEnrollFinishRequest {
-            code: "01234567890".into()
+            code: "01234567890".into(),
+            password: None,
+            backup_code: None,
+            reauth_credential: None,
         }
         .validate()
         .is_err());

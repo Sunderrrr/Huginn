@@ -231,13 +231,21 @@ pub fn session_is_current(payload: &serde_json::Value, user_epoch: i64) -> bool 
 ///
 /// The `epoch` claim carries the user's session generation (audit finding
 /// C15): the hub compares it with `users.session_epoch`, so a logout, a
-/// password change or an MFA reset invalidates the challenge too. It is
-/// appended last, so the first four claims keep the reference layout.
-fn challenge_payload(user_id: &str, scope: &str, epoch: i64, iat: i64, exp: i64) -> String {
+/// password change or an MFA reset invalidates the challenge too. `jti` makes
+/// every challenge unique so a successful exchange can be consumed once.
+fn challenge_payload(
+    user_id: &str,
+    scope: &str,
+    epoch: i64,
+    iat: i64,
+    exp: i64,
+    jti: &str,
+) -> String {
     format!(
-        r#"{{"sub":{},"scope":{},"iat":{iat},"exp":{exp},"epoch":{epoch}}}"#,
+        r#"{{"sub":{},"scope":{},"iat":{iat},"exp":{exp},"epoch":{epoch},"jti":{}}}"#,
         py_json_string(user_id),
-        py_json_string(scope)
+        py_json_string(scope),
+        py_json_string(jti)
     )
 }
 
@@ -292,9 +300,10 @@ pub fn create_mfa_challenge_token_at(
         return Err(TokenError::InvalidScope(scope.to_owned()));
     }
     let exp = now_unix + ttl_min * 60;
+    let jti = uuid::Uuid::new_v4().to_string();
     encode_hs256(
         secret,
-        &challenge_payload(user_id, scope, epoch, now_unix, exp),
+        &challenge_payload(user_id, scope, epoch, now_unix, exp, &jti),
     )
 }
 
@@ -651,6 +660,24 @@ mod tests {
             decode_access_token_at(secret, &bad_exp, now),
             Err(TokenError::InvalidPayload)
         ));
+    }
+
+    #[test]
+    fn challenge_tokens_carry_a_unique_jti() {
+        let secret = "jti-secret";
+        let first =
+            create_mfa_challenge_token_at(secret, "u", MFA_SCOPE, 5, 0, 1_700_000_000).unwrap();
+        let second =
+            create_mfa_challenge_token_at(secret, "u", MFA_SCOPE, 5, 0, 1_700_000_000).unwrap();
+        assert_ne!(first, second);
+        let first_payload =
+            decode_mfa_challenge_token_at(secret, &first, MFA_SCOPE, 1_700_000_000).unwrap();
+        let second_payload =
+            decode_mfa_challenge_token_at(secret, &second, MFA_SCOPE, 1_700_000_000).unwrap();
+        let first_jti = first_payload["jti"].as_str().unwrap();
+        let second_jti = second_payload["jti"].as_str().unwrap();
+        assert!(!first_jti.is_empty());
+        assert_ne!(first_jti, second_jti);
     }
 
     #[test]

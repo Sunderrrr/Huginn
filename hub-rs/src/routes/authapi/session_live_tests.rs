@@ -1467,3 +1467,85 @@ async fn oidc_production_refuses_plain_http_issuer() {
         "production must refuse a plain http issuer"
     );
 }
+
+#[tokio::test]
+async fn non_admins_get_the_same_403_for_known_and_unknown_password_targets() {
+    let Some((state, _guard)) = fresh_state().await else {
+        return;
+    };
+    let make_user = |username: &str, role: UserRole| {
+        let state = state.clone();
+        let username = username.to_owned();
+        async move {
+            let password_hash = crate::security::hash_password_with(
+                PASSWORD,
+                crate::security::PasswordParams {
+                    time_cost: 1,
+                    memory_cost: 4096,
+                    parallelism: 1,
+                    hash_len: 32,
+                    salt_len: 16,
+                },
+            )
+            .unwrap();
+            crate::models::user::create(
+                &state.pool,
+                UserNew {
+                    username,
+                    password_hash: Some(password_hash),
+                    role,
+                    is_active: true,
+                    ..UserNew::default()
+                },
+            )
+            .await
+            .unwrap()
+            .id
+        }
+    };
+    async fn send_json(
+        state: &AuthState,
+        req: axum::http::Request<Body>,
+    ) -> (StatusCode, serde_json::Value) {
+        let response =
+            tower::ServiceExt::oneshot(crate::routes::authapi::router(state.clone()), req)
+                .await
+                .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or(json!(null)),
+        )
+    }
+
+    let _operator_id = make_user("operator", UserRole::Operator).await;
+    let target_id = make_user("target", UserRole::Readonly).await;
+    let (status, body) = password_login(&state, "operator", PASSWORD).await;
+    assert_eq!(status, StatusCode::OK);
+    let token = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let attempt = |id: Uuid| {
+        request(
+            "PUT",
+            &format!("/api/users/{id}/password"),
+            json!({"new_password": "new-new-new-new"}),
+            Some(&token),
+        )
+    };
+    let (known_status, known_body) = send_json(&state, attempt(target_id)).await;
+    let (unknown_status, unknown_body) = send_json(&state, attempt(Uuid::new_v4())).await;
+    assert_eq!(known_status, StatusCode::FORBIDDEN);
+    assert_eq!(unknown_status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        known_body,
+        json!({"detail": "admin role required to reset other passwords"})
+    );
+    assert_eq!(
+        known_body, unknown_body,
+        "the response must not reveal whether the target account exists"
+    );
+}

@@ -63,6 +63,22 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   sends the request twice.
 - **Tag colours must be `#rgb` or `#rrggbb`** in the dashboard too. Any other
   stored value shows the default colour.
+- **Two concurrent passkey logins can no longer both accept the same signature
+  counter.** The counter update is now conditional in SQL, so a stale or
+  replayed count returns the clone error. Synchronized passkeys with a zero
+  counter stay accepted.
+- **MFA challenge tokens are now single-use after a successful verification.**
+  Each challenge carries a unique `jti` tracked in a bounded expiring in-memory
+  guard. Replaying a completed challenge answers 401, while a failed code
+  attempt leaves the token usable for a retry.
+- **Adding a passkey or enabling TOTP now requires a recent proof of identity.**
+  Both actions accept the account password, a current TOTP or backup code, or an
+  assertion from an existing passkey. A passwordless SSO-only account with no
+  factor yet can still enrol its first factor, and forced first-time setup
+  tokens keep working. The dashboard now prompts for this proof.
+- **A non-admin can no longer tell whether a password-reset target exists.** The
+  role check now runs before the account lookup, so a known and an unknown
+  account id receive the same 403.
 - **LDAP login refuses ambiguous directories and unchecked filters.** The
   user search must return exactly one entry, otherwise the login is refused
   and logged without entry names. The search filter must contain

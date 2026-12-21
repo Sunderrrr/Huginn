@@ -207,7 +207,10 @@ pub async fn create_credential(
 }
 
 /// Persist the signature counter and usage time after a successful assertion
-/// (clone detection reads the counter back on the next ceremony).
+/// (clone detection reads the counter back on the next ceremony). The advance
+/// is conditional in SQL so two concurrent logins with the same counter cannot
+/// both win; a synchronized zero counter is always accepted. Returns `None`
+/// when the counter did not advance (or regressed).
 pub async fn update_credential_usage(
     pool: &PgPool,
     id: Uuid,
@@ -216,7 +219,8 @@ pub async fn update_credential_usage(
 ) -> Result<Option<WebAuthnCredential>, DbError> {
     let row = sqlx::query_as::<_, WebAuthnCredential>(&format!(
         "UPDATE webauthn_credentials SET sign_count = $2, last_used_at = $3, updated_at = $3 \
-         WHERE id = $1 RETURNING {CREDENTIAL_COLUMNS}"
+         WHERE id = $1 AND (sign_count < $2 OR (sign_count = 0 AND $2 = 0)) \
+         RETURNING {CREDENTIAL_COLUMNS}"
     ))
     .bind(id)
     .bind(sign_count)
@@ -473,6 +477,44 @@ mod live_tests {
             .unwrap()
             .expect("user")
             .credential_epoch
+    }
+
+    #[tokio::test]
+    async fn stale_and_concurrent_sign_counters_are_rejected() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let user = make_user(&pool, "counter", Some("hash-of-password")).await;
+        let cred = add_passkey(&pool, &user, "key").await;
+        let now = Utc::now();
+
+        // Synchronized passkeys keep a zero counter; zero is always accepted.
+        assert!(update_credential_usage(&pool, cred.id, 0, now)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(update_credential_usage(&pool, cred.id, 0, now)
+            .await
+            .unwrap()
+            .is_some());
+
+        // Two concurrent authentications with the same advance: only one wins.
+        let (a, b) = tokio::join!(
+            update_credential_usage(&pool, cred.id, 5, now),
+            update_credential_usage(&pool, cred.id, 5, now),
+        );
+        let wins = a.unwrap().is_some() as u8 + b.unwrap().is_some() as u8;
+        assert_eq!(wins, 1, "exactly one concurrent counter update wins");
+
+        // A replayed or regressed counter matches no row.
+        assert!(update_credential_usage(&pool, cred.id, 5, now)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(update_credential_usage(&pool, cred.id, 4, now)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]

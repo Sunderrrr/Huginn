@@ -3,6 +3,7 @@
 
 use std::net::SocketAddr;
 
+use axum::body::Bytes;
 use axum::extract::{rejection::JsonRejection, ConnectInfo, Extension, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
@@ -16,10 +17,18 @@ use crate::models::enums::ActorType;
 use crate::services::webauthn::{self, AuthenticationOptions, RegistrationOptions};
 
 use super::{
-    client_ip, db_err, enrolling_actor, get_principal, map_json_rejection, peer_addr,
-    purge_expired_webauthn_challenges, record_audit, reject_mcp_principal, require_human,
-    token_response, validate_len, validate_optional_len, AuthState, TokenResponse,
+    client_ip, db_err, enrolling_actor, get_principal, map_json_rejection, parse_optional_json,
+    peer_addr, purge_expired_webauthn_challenges, record_audit, reject_mcp_principal,
+    require_human, require_recent_auth, token_response, validate_len, validate_optional_len,
+    validate_recent_auth_if_provided, AuthState, ReauthProof, TokenResponse,
 };
+
+/// Optional body of `register/begin` (recent-identity proof fields).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct WebAuthnRegisterBeginRequest {
+    #[serde(flatten)]
+    pub reauth: ReauthProof,
+}
 
 /// `WebAuthnRegisterFinishRequest`.
 #[derive(Debug, Clone, Deserialize)]
@@ -27,11 +36,28 @@ pub struct WebAuthnRegisterFinishRequest {
     #[serde(default)]
     pub name: String,
     pub credential: serde_json::Value,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub backup_code: Option<String>,
+    #[serde(default, alias = "assertion", alias = "passkey")]
+    pub reauth_credential: Option<serde_json::Value>,
 }
 
 impl WebAuthnRegisterFinishRequest {
     fn validate(&self) -> Result<(), ApiError> {
         validate_len("name", &self.name, 255)
+    }
+
+    fn reauth_proof(&self) -> ReauthProof {
+        ReauthProof {
+            password: self.password.clone(),
+            code: self.code.clone(),
+            backup_code: self.backup_code.clone(),
+            credential: self.reauth_credential.clone(),
+        }
     }
 }
 
@@ -113,8 +139,13 @@ pub(super) async fn webauthn_register_begin(
     State(state): State<AuthState>,
     headers: HeaderMap,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    body: Bytes,
 ) -> Result<Json<RegistrationOptions>, ApiError> {
-    let (user, _is_setup) = enrolling_actor(&state, &headers, peer_addr(peer), true).await?;
+    let (user, is_setup) = enrolling_actor(&state, &headers, peer_addr(peer), true).await?;
+    let body = parse_optional_json::<WebAuthnRegisterBeginRequest>(&body)?;
+    if !is_setup {
+        validate_recent_auth_if_provided(&state, &user, &body.reauth).await?;
+    }
     webauthn_guard(&state, &headers, peer_addr(peer))?;
     // Opportunistic cleanup of the challenges that can no longer be used.
     purge_expired_webauthn_challenges(&state).await;
@@ -136,6 +167,9 @@ pub(super) async fn webauthn_register_finish(
     let body = body.map_err(map_json_rejection)?.0;
     body.validate()?;
     webauthn_guard(&state, &headers, peer_addr(peer))?;
+    if !is_setup {
+        require_recent_auth(&state, &user, &body.reauth_proof()).await?;
+    }
     let cred = webauthn::finish_registration(
         &state.pool,
         &state.config,

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { motion } from "framer-motion";
 import QRCode from "qrcode";
+import { api } from "../api/client";
 import {
   useChangePassword,
   useDeletePasskey,
@@ -13,6 +14,7 @@ import {
   useTotpEnrollBegin,
   useTotpEnrollFinish,
   useUpdateProfile,
+  type ReauthProof,
 } from "../api/hooks";
 import { Modal } from "../components/Dialog";
 import { Spinner } from "../components/Spinner";
@@ -58,6 +60,12 @@ export function AccountPage() {
   const [disableCode, setDisableCode] = useState("");
   const [showDisable, setShowDisable] = useState(false);
 
+  // --- recent-identity proof before enabling a factor ---
+  const [reauthAction, setReauthAction] = useState<"totp" | "passkey" | null>(null);
+  const [reauthPassword, setReauthPassword] = useState("");
+  const [reauthCode, setReauthCode] = useState("");
+  const [totpProof, setTotpProof] = useState<ReauthProof>({});
+
   // --- passkeys ---
   const { data: passkeys, error: passkeysError } = usePasskeys();
   const registerPasskey = useRegisterPasskey();
@@ -99,10 +107,56 @@ export function AccountPage() {
   }
 
   async function startTotp() {
+    setReauthAction("totp");
+    setReauthPassword("");
+    setReauthCode("");
+  }
+
+  function closeReauth() {
+    setReauthAction(null);
+    setReauthPassword("");
+    setReauthCode("");
+  }
+
+  function formProof(): ReauthProof {
+    const proof: ReauthProof = {};
+    if (reauthPassword) proof.password = reauthPassword;
+    if (reauthCode) proof.code = reauthCode;
+    return proof;
+  }
+
+  async function applyReauth(proof: ReauthProof) {
+    if (enrollBegin.isPending || registerPasskey.isPending) return;
     try {
-      setSecret(await enrollBegin.mutateAsync());
+      if (reauthAction === "totp") {
+        setSecret(await enrollBegin.mutateAsync(proof));
+        setTotpProof(proof);
+      } else if (reauthAction === "passkey") {
+        await registerPasskey.mutateAsync(proof);
+        toast("ok", "passkey added — rename it below if you like");
+      }
+      closeReauth();
     } catch (err) {
-      toast("err", err instanceof Error ? err.message : "failed");
+      toast("err", err instanceof Error ? err.message : "re-authentication failed");
+    }
+  }
+
+  async function confirmReauth(e: React.FormEvent) {
+    e.preventDefault();
+    await applyReauth(formProof());
+  }
+
+  async function confirmReauthWithPasskey() {
+    try {
+      const { startAuthentication } = await import("@simplewebauthn/browser");
+      const options = await api.post<Record<string, unknown>>(
+        "/api/auth/mfa/webauthn/login/begin",
+        {},
+      );
+      const assertion = await startAuthentication({ optionsJSON: options as never });
+      await applyReauth({ reauth_credential: assertion });
+    } catch (err) {
+      toast("err", err instanceof Error ? err.message : "passkey confirmation failed");
     }
   }
 
@@ -110,10 +164,11 @@ export function AccountPage() {
     e.preventDefault();
     if (enrollFinish.isPending) return;
     try {
-      const res = await enrollFinish.mutateAsync({ code: totpCode });
+      const res = await enrollFinish.mutateAsync({ code: totpCode, ...totpProof });
       setBackupCodes(res.backup_codes);
       setSecret(null);
       setTotpCode("");
+      setTotpProof({});
       toast("ok", "2FA enabled");
     } catch (err) {
       toast("err", err instanceof Error ? err.message : "invalid code");
@@ -135,14 +190,9 @@ export function AccountPage() {
 
   async function addPasskey() {
     if (registerPasskey.isPending) return;
-    try {
-      // Runs the OS passkey ceremony straight away — no custom prompt. It gets a
-      // default name you can rename inline below.
-      await registerPasskey.mutateAsync(undefined);
-      toast("ok", "passkey added — rename it below if you like");
-    } catch (err) {
-      toast("err", err instanceof Error ? err.message : "could not add passkey");
-    }
+    setReauthAction("passkey");
+    setReauthPassword("");
+    setReauthCode("");
   }
 
   async function saveName(id: string) {
@@ -241,8 +291,8 @@ export function AccountPage() {
               <div className="muted tiny">Scan with your authenticator, or enter the key manually:</div>
               <div className="codeblock" style={{ userSelect: "all", fontSize: 12 }}>{secret.secret}</div>
               <div>
-                <label className="lbl">6-digit code</label>
-                <input className="field" value={totpCode} onChange={(e) => setTotpCode(e.target.value)} placeholder="123456" inputMode="numeric" />
+                <label className="lbl" htmlFor="totp-enroll-code">6-digit code</label>
+                <input id="totp-enroll-code" className="field" value={totpCode} onChange={(e) => setTotpCode(e.target.value)} placeholder="123456" inputMode="numeric" />
               </div>
               <div className="row" style={{ gap: 8 }}>
                 <button
@@ -364,6 +414,68 @@ export function AccountPage() {
           </div>
         </Section>
       </div>
+
+      {/* Recent-identity proof before installing a new factor */}
+      <Modal
+        open={reauthAction !== null}
+        onClose={closeReauth}
+        title="Confirm your identity"
+        width={420}
+      >
+        <form onSubmit={confirmReauth} className="stack" style={{ gap: 14 }}>
+          <p className="muted tiny">
+            Adding a factor needs a recent proof of identity: your password, a current
+            authenticator code, or an existing passkey.
+          </p>
+          <div>
+            <label className="lbl" htmlFor="reauth-password">Account password</label>
+            <input
+              id="reauth-password"
+              className="field"
+              type="password"
+              autoComplete="current-password"
+              placeholder="Enter your password"
+              value={reauthPassword}
+              onChange={(e) => setReauthPassword(e.target.value)}
+              autoFocus
+            />
+          </div>
+          <div>
+            <label className="lbl" htmlFor="reauth-code">Current authenticator code</label>
+            <input
+              id="reauth-code"
+              className="field"
+              placeholder="123456"
+              inputMode="numeric"
+              value={reauthCode}
+              onChange={(e) => setReauthCode(e.target.value)}
+            />
+          </div>
+          <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
+            <button type="button" className="btn btn--ghost" onClick={closeReauth}>
+              Cancel
+            </button>
+            <button
+              className="btn btn--primary"
+              disabled={enrollBegin.isPending || registerPasskey.isPending}
+            >
+              {enrollBegin.isPending || registerPasskey.isPending ? (
+                <span className="spin" />
+              ) : (
+                "Confirm"
+              )}
+            </button>
+          </div>
+          <button
+            type="button"
+            className="btn btn--ghost btn--sm"
+            disabled={enrollBegin.isPending || registerPasskey.isPending}
+            onClick={confirmReauthWithPasskey}
+          >
+            Use an existing passkey
+          </button>
+        </form>
+      </Modal>
 
       {/* Backup codes shown once */}
       <Modal open={!!backupCodes} onClose={() => setBackupCodes(null)} title="Backup codes" width={420}>

@@ -212,7 +212,7 @@ async fn webauthn_register_and_login_ceremonies_end_to_end() {
         request(
             "POST",
             "/api/auth/mfa/webauthn/register/finish",
-            json!({"name": "Test Key", "credential": credential}),
+            json!({"name": "Test Key", "credential": credential, "password": "correct horse battery"}),
             auth,
         ),
     )
@@ -231,7 +231,11 @@ async fn webauthn_register_and_login_ceremonies_end_to_end() {
         request(
             "POST",
             "/api/auth/mfa/webauthn/register/finish",
-            json!({"name": "Again", "credential": credential}),
+            json!({
+                "name": "Again",
+                "credential": credential,
+                "password": "correct horse battery"
+            }),
             auth,
         ),
     )
@@ -275,7 +279,11 @@ async fn webauthn_register_and_login_ceremonies_end_to_end() {
             request(
                 "POST",
                 "/api/auth/mfa/webauthn/register/finish",
-                json!({"name": kind, "credential": att}),
+                json!({
+                    "name": kind,
+                    "credential": att,
+                    "password": "correct horse battery"
+                }),
                 auth,
             ),
         )
@@ -423,7 +431,11 @@ async fn webauthn_challenges_are_bound_to_their_user() {
         request(
             "POST",
             "/api/auth/mfa/webauthn/register/finish",
-            json!({"name": "stolen", "credential": credential}),
+            json!({
+                "name": "stolen",
+                "credential": credential,
+                "password": "correct horse battery"
+            }),
             Some(&token_b),
         ),
     )
@@ -787,7 +799,7 @@ async fn enrollment_code_is_consumed_on_activation() {
         request(
             "POST",
             "/api/auth/mfa/totp/enroll/finish",
-            json!({"code": code}),
+            json!({"code": code, "password": "correct horse battery"}),
             Some(&access),
         ),
     )
@@ -846,4 +858,369 @@ async fn webauthn_settings_row_overrides_the_env_config() {
     assert_eq!(status, StatusCode::OK, "{options}");
     // DB row wins over env, exactly like `webauthn.rp_config`.
     assert_eq!(options["rp"], json!({"name": "Fleet", "id": RP_ID}));
+}
+
+#[tokio::test]
+async fn mfa_challenge_token_cannot_be_reused_after_success() {
+    let Some((state, _guard)) = fresh_state(Config::default()).await else {
+        return;
+    };
+    let (user_id, secret) = make_totp_user(&state, "challenge-replay").await;
+    let (_access, challenge) = totp_tokens(&state, user_id);
+    let code = crate::security::totp_code_at(&secret, now_unix()).unwrap();
+    let next_code = crate::security::totp_code_at(&secret, now_unix() + 30).unwrap();
+
+    let (status, body) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/verify",
+            json!({"code": code}),
+            Some(&challenge),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Even with a fresh, still-valid TOTP code the same challenge is dead.
+    let (status, body) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/verify",
+            json!({"code": next_code}),
+            Some(&challenge),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body, json!({"detail": "invalid challenge token"}));
+}
+
+#[tokio::test]
+async fn enabling_totp_requires_recent_identity_proof() {
+    let Some((state, _guard)) = fresh_state(wa_config()).await else {
+        return;
+    };
+    let user_id = make_user(&state, "totp-reauth").await;
+    let access = state
+        .security
+        .jwt()
+        .create_access_token(&user_id.to_string(), "readonly", 5, 0)
+        .unwrap();
+    let (status, begin) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/totp/enroll/begin",
+            json!({}),
+            Some(&access),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{begin}");
+    let secret = begin["secret"].as_str().unwrap();
+    let code = crate::security::totp_code_at(secret, now_unix()).unwrap();
+
+    for proof in [json!({}), json!({"password": "wrong password"})] {
+        let mut body = proof;
+        body["code"] = json!(code);
+        let (status, resp) = send(
+            &state,
+            request(
+                "POST",
+                "/api/auth/mfa/totp/enroll/finish",
+                body,
+                Some(&access),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{resp}");
+    }
+
+    let (status, resp) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/totp/enroll/finish",
+            json!({"code": code, "password": "correct horse battery"}),
+            Some(&access),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+}
+
+#[tokio::test]
+async fn adding_a_passkey_accepts_password_totp_or_backup_code_as_proof() {
+    let Some((state, _guard)) = fresh_state(wa_config()).await else {
+        return;
+    };
+    let (user_id, secret) = make_totp_user(&state, "passkey-reauth").await;
+    let (access, _challenge) = totp_tokens(&state, user_id);
+    let key = FabricatedKey::es256();
+
+    // No proof at all → 401.
+    let (status, options) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/webauthn/register/begin",
+            json!({}),
+            Some(&access),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{options}");
+    let attestation = make_attestation(
+        &key,
+        &challenge_bytes(&options),
+        b"reauth-totp-credential-32bytes!!",
+        0,
+    );
+    let (status, body) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/webauthn/register/finish",
+            json!({"name": "second", "credential": attestation}),
+            Some(&access),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+
+    // TOTP code is accepted (the same credential was not consumed by the 401).
+    let code = crate::security::totp_code_at(&secret, now_unix()).unwrap();
+    let (status, body) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/webauthn/register/finish",
+            json!({"name": "second", "credential": attestation, "code": code}),
+            Some(&access),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // A backup code also proves identity for a new passkey.
+    let (status, options) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/webauthn/register/begin",
+            json!({}),
+            Some(&access),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{options}");
+    let backup_code = "12345-67890";
+    let hash = backup_code_hash(&state, backup_code);
+    crate::models::webauthn::replace_backup_codes(&state.pool, user_id, &[hash])
+        .await
+        .unwrap();
+    let attestation = make_attestation(
+        &key,
+        &challenge_bytes(&options),
+        b"reauth-backup-credential-32byte!",
+        0,
+    );
+    let (status, body) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/webauthn/register/finish",
+            json!({"name": "third", "credential": attestation, "backup_code": backup_code}),
+            Some(&access),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn adding_a_factor_accepts_an_existing_passkey_as_proof() {
+    let Some((state, _guard)) = fresh_state(wa_config()).await else {
+        return;
+    };
+    let user = crate::models::user::create(
+        &state.pool,
+        UserNew {
+            username: "sso-passkey".into(),
+            password_hash: None,
+            role: crate::models::enums::UserRole::Readonly,
+            is_active: true,
+            ..UserNew::default()
+        },
+    )
+    .await
+    .unwrap();
+    let existing_key = FabricatedKey::es256();
+    let existing_id = b"sso-existing-passkey-32bytes!!!!";
+    crate::models::webauthn::create_credential(
+        &state.pool,
+        crate::models::webauthn::CredentialNew {
+            user_id: user.id,
+            name: "existing".into(),
+            credential_id: crate::services::webauthn::b64u_encode(existing_id),
+            public_key: existing_key.cose().to_vec(),
+            sign_count: 5,
+            transports: None,
+            aaguid: None,
+        },
+    )
+    .await
+    .unwrap();
+    let access = state
+        .security
+        .jwt()
+        .create_access_token(&user.id.to_string(), "readonly", 5, 0)
+        .unwrap();
+
+    let (status, begin) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/totp/enroll/begin",
+            json!({}),
+            Some(&access),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{begin}");
+    let secret = begin["secret"].as_str().unwrap();
+    let code = crate::security::totp_code_at(secret, now_unix()).unwrap();
+    let (status, options) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/webauthn/login/begin",
+            json!({}),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{options}");
+    let assertion = make_assertion(&existing_key, &challenge_bytes(&options), existing_id, 6);
+
+    let (status, body) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/totp/enroll/finish",
+            json!({"code": code}),
+            Some(&access),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+
+    let (status, body) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/totp/enroll/finish",
+            json!({"code": code, "assertion": assertion}),
+            Some(&access),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn an_sso_only_account_can_enrol_its_first_factor() {
+    let Some((state, _guard)) = fresh_state(wa_config()).await else {
+        return;
+    };
+    let totp_user = crate::models::user::create(
+        &state.pool,
+        UserNew {
+            username: "sso-first-totp".into(),
+            password_hash: None,
+            role: crate::models::enums::UserRole::Readonly,
+            is_active: true,
+            ..UserNew::default()
+        },
+    )
+    .await
+    .unwrap();
+    let access = state
+        .security
+        .jwt()
+        .create_access_token(&totp_user.id.to_string(), "readonly", 5, 0)
+        .unwrap();
+    let (status, begin) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/totp/enroll/begin",
+            json!({}),
+            Some(&access),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{begin}");
+    let secret = begin["secret"].as_str().unwrap();
+    let code = crate::security::totp_code_at(secret, now_unix()).unwrap();
+    let (status, body) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/totp/enroll/finish",
+            json!({"code": code}),
+            Some(&access),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let passkey_user = crate::models::user::create(
+        &state.pool,
+        UserNew {
+            username: "sso-first-passkey".into(),
+            password_hash: None,
+            role: crate::models::enums::UserRole::Readonly,
+            is_active: true,
+            ..UserNew::default()
+        },
+    )
+    .await
+    .unwrap();
+    let access = state
+        .security
+        .jwt()
+        .create_access_token(&passkey_user.id.to_string(), "readonly", 5, 0)
+        .unwrap();
+    let (status, options) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/webauthn/register/begin",
+            json!({}),
+            Some(&access),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{options}");
+    let key = FabricatedKey::es256();
+    let attestation = make_attestation(
+        &key,
+        &challenge_bytes(&options),
+        b"sso-first-passkey-credential-32!",
+        0,
+    );
+    let (status, body) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/webauthn/register/finish",
+            json!({"name": "first", "credential": attestation}),
+            Some(&access),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }

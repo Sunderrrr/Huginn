@@ -553,16 +553,25 @@ export function useDeleteSchedule() {
 
 // --- MFA: TOTP + passkeys ---
 
+/// Recent-identity proof required before sensitive factor changes.
+export interface ReauthProof {
+  password?: string;
+  code?: string;
+  backup_code?: string;
+  reauth_credential?: unknown;
+}
+
 export function useTotpEnrollBegin() {
   return useMutation({
-    mutationFn: () => api.post<TotpEnrollBegin>("/api/auth/mfa/totp/enroll/begin"),
+    mutationFn: (proof?: ReauthProof) =>
+      api.post<TotpEnrollBegin>("/api/auth/mfa/totp/enroll/begin", proof ?? {}),
   });
 }
 
 export function useTotpEnrollFinish() {
   const invalidate = useInvalidate(["me"]);
   return useMutation({
-    mutationFn: (vars: { code: string }) =>
+    mutationFn: (vars: { code: string } & ReauthProof) =>
       api.post<{ backup_codes: string[] }>("/api/auth/mfa/totp/enroll/finish", vars),
     onSuccess: invalidate,
   });
@@ -596,16 +605,19 @@ export function useRegisterPasskey() {
   return useMutation({
     // No name needed up front — the OS ceremony runs straight away and we apply a
     // sensible default; the user can rename it inline afterwards.
-    mutationFn: async (vars?: { name?: string }) => {
+    mutationFn: async (vars?: { name?: string } & ReauthProof) => {
+      const { name: requestedName, ...proof } = vars ?? {};
       const { startRegistration } = await import("@simplewebauthn/browser");
       const options = await api.post<Record<string, unknown>>(
         "/api/auth/mfa/webauthn/register/begin",
+        proof,
       );
       const attestation = await startRegistration({ optionsJSON: options as never });
-      const name = vars?.name || `Passkey · ${new Date().toLocaleDateString()}`;
+      const name = requestedName || `Passkey · ${new Date().toLocaleDateString()}`;
       return api.post<{ id: string; name: string }>("/api/auth/mfa/webauthn/register/finish", {
         name,
         credential: attestation,
+        ...proof,
       });
     },
     onSuccess: invalidate,

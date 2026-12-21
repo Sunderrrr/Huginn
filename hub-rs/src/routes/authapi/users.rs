@@ -391,10 +391,18 @@ async fn change_password(
     let user_id = parse_user_id(&user_id)?;
     let body = body.map_err(map_json_rejection)?.0;
     body.validate()?;
+
+    // Check the caller's rights BEFORE looking the target up: a non-admin
+    // must get the same 403 for an existing and an unknown account id.
+    let is_self = principal.user.as_ref().map(|u| u.id) == Some(user_id);
+    if !is_self && !principal.is_admin() {
+        return Err(ApiError::forbidden(
+            "admin role required to reset other passwords",
+        ));
+    }
     let user = get_user_or_404(&state, user_id).await?;
 
     // Self-change requires old_password; admin reset does not.
-    let is_self = principal.user.as_ref().map(|u| u.id) == Some(user_id);
     if is_self {
         let Some(old_password) = body.old_password.as_deref().filter(|s| !s.is_empty()) else {
             return Err(ApiError::bad_request(
@@ -404,10 +412,6 @@ async fn change_password(
         if !security::verify_password(old_password, user.password_hash.as_deref()) {
             return Err(ApiError::bad_request("incorrect old password"));
         }
-    } else if !principal.is_admin() {
-        return Err(ApiError::forbidden(
-            "admin role required to reset other passwords",
-        ));
     }
 
     let password_hash = security::hash_password(&body.new_password)

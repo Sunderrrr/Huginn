@@ -246,12 +246,25 @@ pub fn require_operator(principal: &Principal) -> Result<(), ApiError> {
 
 /// Resolve the user behind an MFA challenge token (scope-checked) —
 /// `mfa._challenge_user`.
+#[allow(dead_code)]
 pub(crate) async fn challenge_user(
     state: &AuthState,
     headers: &HeaderMap,
     peer: Option<SocketAddr>,
     expected_scope: &str,
 ) -> Result<User, ApiError> {
+    let (user, _payload) = challenge_claims(state, headers, peer, expected_scope).await?;
+    Ok(user)
+}
+
+/// Same as [`challenge_user`], also returning the verified JWT claims (so the
+/// caller can consume the challenge `jti` once).
+pub(crate) async fn challenge_claims(
+    state: &AuthState,
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+    expected_scope: &str,
+) -> Result<(User, serde_json::Value), ApiError> {
     reject_mcp_principal(state, headers, peer).await?;
     let Some(token) = bearer_token(headers) else {
         return Err(ApiError::unauthorized("challenge token required"));
@@ -267,7 +280,7 @@ pub(crate) async fn challenge_user(
             if !crate::security::session_is_current(&payload, user.session_epoch) {
                 return Err(ApiError::unauthorized("invalid challenge token"));
             }
-            Ok(user)
+            Ok((user, payload))
         }
         _ => Err(ApiError::unauthorized("user not found or inactive")),
     }

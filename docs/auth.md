@@ -37,8 +37,11 @@ POST /api/auth/login {username, password}
 ```
 
 The `challenge_token` is a **short-lived, scoped** JWT (`scope=mfa` /
-`mfa_setup`, ~5 min). `get_principal` **rejects it on every business endpoint** —
-it is only accepted by the `/api/auth/mfa/*` routes. The client exchanges it:
+`mfa_setup`, ~5 min), carrying a unique `jti`. `get_principal` **rejects it on
+every business endpoint** so it is only accepted by the `/api/auth/mfa/*`
+routes. A successful exchange consumes the challenge. A failed code attempt
+leaves the token usable for a retry, while replaying a token that already
+succeeded answers 401. The client exchanges it:
 
 ```
 POST /api/auth/mfa/verify   (Authorization: Bearer <challenge_token>)
@@ -68,6 +71,16 @@ button in the top-right header) lets a user:
 Admins can clear a locked-out user's factors from **Users → Reset 2FA**
 (`POST /api/users/{id}/mfa/reset`). This only ever *removes* factors, so it
 can't brick an account.
+
+Adding a passkey or enabling TOTP requires a recent proof of identity. The
+dashboard asks for the account password or a current authenticator code, and
+also accepts an assertion from an existing passkey. A passwordless SSO-only
+account with no factor yet can still enrol its first factor. Forced first-time
+setup tokens work as before.
+
+Changing another user's password requires an admin. A non-admin receives the
+same 403 whether the target account exists or not, so the endpoint cannot be
+used to guess account ids.
 
 ## Admin-MFA enforcement
 
@@ -146,7 +159,9 @@ registrations keep working and no provider setting needs to change.
   YubiKey with no PIN) or `required` (enforces a PIN/biometric, making the
   passkey a genuine multi-factor rather than mere possession).
 - Challenges are server-generated, single-use, and expiring. The signature
-  counter is persisted to detect cloned authenticators.
+  counter is persisted with a conditional update, so two concurrent logins
+  cannot both accept the same counter. A zero counter is still accepted for
+  synchronized passkeys.
 
 ## Session revocation
 

@@ -25,6 +25,7 @@ use axum::http::HeaderMap;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -40,10 +41,10 @@ use self::webauthn::{
     webauthn_register_begin, webauthn_register_finish,
 };
 use super::{
-    backup_code_hash, challenge_user, client_ip, db_err, decrypt_totp_secret, encrypt_totp_secret,
-    enrolling_actor, generate_backup_codes, get_principal, map_json_rejection, peer_addr,
-    purge_expired_webauthn_challenges, record_audit, reject_mcp_principal, require_human,
-    set_pending_totp_secret, token_response, AuthState, TokenResponse,
+    backup_code_hash, challenge_claims, client_ip, db_err, decrypt_totp_secret,
+    encrypt_totp_secret, enrolling_actor, generate_backup_codes, get_principal, map_json_rejection,
+    peer_addr, purge_expired_webauthn_challenges, record_audit, reject_mcp_principal,
+    require_human, set_pending_totp_secret, token_response, AuthState, TokenResponse,
 };
 
 // ---------------------------------------------------------------------------
@@ -139,6 +140,135 @@ pub(super) fn mfa_throttle(state: &AuthState, ip: &str, user_id: Uuid) -> Result
     Ok(())
 }
 
+/// A recent-identity proof for sensitive factor changes: the account
+/// password, a current TOTP code, a backup code, or an assertion from an
+/// existing passkey.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ReauthProof {
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub backup_code: Option<String>,
+    #[serde(
+        default,
+        alias = "assertion",
+        alias = "reauth_credential",
+        alias = "passkey"
+    )]
+    pub credential: Option<serde_json::Value>,
+}
+
+impl ReauthProof {
+    fn validate(&self) -> Result<(), ApiError> {
+        validate_optional_len("password", &self.password, 128)?;
+        validate_optional_len("code", &self.code, 10)?;
+        validate_optional_len("backup_code", &self.backup_code, 16)
+    }
+
+    fn is_empty(&self) -> bool {
+        present(&self.password).is_none()
+            && present(&self.code).is_none()
+            && present(&self.backup_code).is_none()
+            && self.credential.as_ref().is_none_or(|v| v.is_null())
+    }
+}
+
+/// Whether a sensitive factor change needs a recent-identity proof. A
+/// passwordless SSO-only account with no factor yet may enrol its first one.
+pub(super) async fn reauth_required(
+    state: &AuthState,
+    user: &crate::models::user::User,
+) -> Result<bool, ApiError> {
+    if user.password_hash.is_some() || user.totp_enabled {
+        return Ok(true);
+    }
+    let passkeys = crate::models::webauthn::count_credentials(&state.pool, user.id)
+        .await
+        .map_err(db_err)?;
+    Ok(passkeys > 0)
+}
+
+async fn reauth_proof_valid(
+    state: &AuthState,
+    user: &crate::models::user::User,
+    proof: &ReauthProof,
+) -> Result<bool, ApiError> {
+    if let Some(password) = present(&proof.password) {
+        if crate::security::verify_password(password, user.password_hash.as_deref()) {
+            return Ok(true);
+        }
+    }
+    if let Some(code) = present(&proof.code) {
+        if user.totp_enabled && user.totp_secret_enc.is_some() {
+            match claim_totp_code(state, user, code).await? {
+                TotpCodeClaim::Accepted => return Ok(true),
+                TotpCodeClaim::Rejected | TotpCodeClaim::Undecryptable => {}
+            }
+        }
+    }
+    if let Some(code) = present(&proof.backup_code) {
+        let hash = backup_code_hash(state, code);
+        if crate::models::webauthn::consume_backup_code(&state.pool, user.id, &hash)
+            .await
+            .map_err(db_err)?
+        {
+            return Ok(true);
+        }
+    }
+    if let Some(credential) = proof.credential.as_ref().filter(|v| !v.is_null()) {
+        match crate::services::webauthn::verify_reauth_assertion(
+            &state.pool,
+            &state.config,
+            user,
+            credential,
+        )
+        .await
+        {
+            Ok(()) => return Ok(true),
+            Err(crate::services::webauthn::WebAuthnError::Db(err)) => return Err(db_err(err)),
+            Err(_) => {}
+        }
+    }
+    Ok(false)
+}
+
+/// Require a recent-identity proof before installing a durable factor.
+pub(super) async fn require_recent_auth(
+    state: &AuthState,
+    user: &crate::models::user::User,
+    proof: &ReauthProof,
+) -> Result<(), ApiError> {
+    proof.validate()?;
+    if !reauth_required(state, user).await? {
+        return Ok(());
+    }
+    if reauth_proof_valid(state, user, proof).await? {
+        Ok(())
+    } else {
+        Err(ApiError::unauthorized("re-authentication required"))
+    }
+}
+
+/// Validate a proof only when one was supplied (used at enroll/begin so a
+/// wrong password fails early without making proof mandatory there).
+pub(super) async fn validate_recent_auth_if_provided(
+    state: &AuthState,
+    user: &crate::models::user::User,
+    proof: &ReauthProof,
+) -> Result<(), ApiError> {
+    proof.validate()?;
+    if proof.is_empty() {
+        return Ok(());
+    }
+    if reauth_proof_valid(state, user, proof).await? {
+        Ok(())
+    } else {
+        Err(ApiError::unauthorized("re-authentication required"))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Wire schemas (app/schemas/auth.py)
 // ---------------------------------------------------------------------------
@@ -180,6 +310,17 @@ fn present(value: &Option<String>) -> Option<&str> {
     value.as_deref().filter(|s| !s.is_empty())
 }
 
+/// Parse an optional JSON body: empty means the schema defaults.
+pub(super) fn parse_optional_json<T: DeserializeOwned + Default>(
+    bytes: &[u8],
+) -> Result<T, ApiError> {
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(bytes)
+        .map_err(|err| ApiError::unprocessable_entity(format!("invalid request body: {err}")))
+}
+
 // ---------------------------------------------------------------------------
 // POST /api/auth/mfa/verify — two-step login verification
 // ---------------------------------------------------------------------------
@@ -195,7 +336,16 @@ async fn verify_mfa(
 
     let ip =
         client_ip(&headers, &state.config, peer_addr(peer)).unwrap_or_else(|| "unknown".into());
-    let user = challenge_user(&state, &headers, peer_addr(peer), MFA_SCOPE).await?;
+    let (user, payload) = challenge_claims(&state, &headers, peer_addr(peer), MFA_SCOPE).await?;
+    let jti = payload
+        .get("jti")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ApiError::unauthorized("invalid challenge token"))?;
+    let replay_key = format!("mfa-jti:{jti}");
+    if !state.mfa_replay.check(&replay_key) {
+        return Err(ApiError::unauthorized("invalid challenge token"));
+    }
     mfa_throttle(&state, &ip, user.id)?;
     if !user.totp_enabled || user.totp_secret_enc.is_none() {
         return Err(ApiError::bad_request("TOTP not enabled"));
@@ -234,6 +384,11 @@ async fn verify_mfa(
         return Err(ApiError::unauthorized("invalid code"));
     }
 
+    // Consume the challenge once it actually succeeded: a failed code leaves
+    // the challenge usable for a retry, a successful exchange cannot be reused.
+    if state.mfa_replay.reserve(&replay_key).is_none() {
+        return Err(ApiError::unauthorized("invalid challenge token"));
+    }
     crate::models::user::touch_last_login(&state.pool, user.id)
         .await
         .map_err(db_err)?;
