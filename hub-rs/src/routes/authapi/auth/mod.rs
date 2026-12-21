@@ -140,14 +140,11 @@ pub(crate) fn decide_second_factor(
 /// both travel in clear text, so the LDAP fallback is refused in that case:
 /// use `ldaps://` (or enable StartTLS) instead.
 fn ldap_transport_is_encrypted(config: &LdapConfig) -> bool {
-    if config.use_ldaps || config.start_tls {
-        return true;
+    match ldap::ldap_scheme(&config.server_url) {
+        Some(scheme) if scheme.eq_ignore_ascii_case("ldaps") => true,
+        Some(_) => config.use_ldaps || config.start_tls,
+        None => false,
     }
-    config
-        .server_url
-        .trim()
-        .to_ascii_lowercase()
-        .starts_with("ldaps://")
 }
 
 /// Key part of the per-account login limiter: directories such as LDAP are
@@ -236,10 +233,20 @@ async fn login(
         let client = LdapClient::new(ldap_config);
         let (username, password) = (body.username.clone(), body.password.clone());
         // ldap3 is blocking — run it on a blocking thread (Python's
-        // `run_in_threadpool(client.authenticate, ...)`).
-        let claims = tokio::task::spawn_blocking(move || client.authenticate(&username, &password))
-            .await
-            .map_err(|e| ApiError::internal(e.to_string()))?;
+        // `run_in_threadpool(client.authenticate, ...)`), with a total bound.
+        let claims = match tokio::time::timeout(
+            ldap::AUTH_TIMEOUT,
+            tokio::task::spawn_blocking(move || client.authenticate(&username, &password)),
+        )
+        .await
+        {
+            Ok(Ok(claims)) => claims,
+            Ok(Err(e)) => return Err(ApiError::internal(e.to_string())),
+            Err(_) => {
+                tracing::warn!("LDAP authentication timed out");
+                None
+            }
+        };
         if let Some(claims) = claims {
             match ldap::upsert_ldap_user(
                 &state.pool,
@@ -839,6 +846,40 @@ mod tests {
             ..plain
         };
         assert!(!ldap_transport_is_encrypted(&schemeless));
+    }
+
+    #[test]
+    fn ldap_scheme_is_case_insensitive_and_other_schemes_are_refused() {
+        let plain = LdapConfig {
+            enabled: true,
+            server_url: "ldap://dir.example.com:389".into(),
+            ..ldap_config_stub()
+        };
+        let mixed_ldaps = LdapConfig {
+            server_url: "LDAPS://dir.example.com:636".into(),
+            ..plain.clone()
+        };
+        assert!(ldap_transport_is_encrypted(&mixed_ldaps));
+        let mixed_ldap_upgrade = LdapConfig {
+            server_url: "Ldap://dir.example.com:389".into(),
+            use_ldaps: true,
+            ..plain.clone()
+        };
+        assert!(ldap_transport_is_encrypted(&mixed_ldap_upgrade));
+
+        // Flags do not make an unrelated scheme acceptable.
+        let other_with_flag = LdapConfig {
+            server_url: "http://dir.example.com:389".into(),
+            use_ldaps: true,
+            ..plain.clone()
+        };
+        assert!(!ldap_transport_is_encrypted(&other_with_flag));
+        let other_with_starttls = LdapConfig {
+            server_url: "ldapi://%2Frun%2Fldapi".into(),
+            start_tls: true,
+            ..plain
+        };
+        assert!(!ldap_transport_is_encrypted(&other_with_starttls));
     }
 
     fn ldap_config_stub() -> LdapConfig {

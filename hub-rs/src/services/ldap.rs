@@ -14,9 +14,10 @@
 //! gating, fallback ordering and user-reconciliation decisions are unit-tested
 //! here (see `tests` and the note at the bottom of this file).
 
-use std::time::Duration;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
-use ldap3::{LdapConn, LdapConnSettings, Scope, SearchEntry, SearchResult};
+use ldap3::{LdapConn, LdapConnSettings, Scope, SearchEntry, SearchOptions};
 
 use crate::db::DbError;
 use crate::models::enums::UserRole;
@@ -25,6 +26,10 @@ use crate::models::user::{self, User, UserNew};
 
 /// Mirrors `_CONNECT_TIMEOUT` in `ldap.py`.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound for a single bind, search or unbind operation.
+const OPERATION_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound for the whole bind-search-bind attempt.
+pub(crate) const AUTH_TIMEOUT: Duration = Duration::from_secs(15);
 
 // ---------------------------------------------------------------------------
 // Configuration (DB settings row)
@@ -126,6 +131,99 @@ pub(crate) fn ldap_fallback_needed(local_matched: bool, ldap_enabled: bool) -> b
     !local_matched && ldap_enabled
 }
 
+/// A filter without the placeholder would substitute the same value (nothing)
+/// for every login and could match an arbitrary account.
+pub(crate) fn filter_has_username_placeholder(template: &str) -> bool {
+    template.contains("{username}")
+}
+
+/// The directory attribute the filter compares with `{username}`.
+fn filter_username_attribute(template: &str) -> Option<&str> {
+    let before = template.split_once("{username}")?.0;
+    let equals = before.rfind('=')?;
+    let attr = before[..equals]
+        .rsplit(['(', ')', '&', '|', '!'])
+        .next()?
+        .trim();
+    if attr.is_empty()
+        || !attr
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ';' | '_'))
+    {
+        return None;
+    }
+    Some(attr)
+}
+
+/// The canonical username comes from the attribute used by the search filter
+/// when it has a single value equal to the typed name ignoring case. Otherwise
+/// the typed name is stored in lowercase.
+fn resolve_ldap_username(
+    template: &str,
+    typed_username: &str,
+    attrs: &HashMap<String, Vec<String>>,
+) -> String {
+    let fallback = typed_username.to_lowercase();
+    let Some(attr) = filter_username_attribute(template) else {
+        return fallback;
+    };
+    let mut values = attrs
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case(attr))
+        .flat_map(|(_, values)| values.iter());
+    let Some(value) = values.next() else {
+        return fallback;
+    };
+    if values.next().is_some() {
+        return fallback;
+    }
+    if value.to_lowercase() == typed_username.to_lowercase() {
+        value.clone()
+    } else {
+        fallback
+    }
+}
+
+/// Exactly one search entry is required. Returns the count otherwise.
+fn single_search_entry<T>(mut entries: Vec<T>) -> Result<T, usize> {
+    if entries.len() == 1 {
+        Ok(entries.remove(0))
+    } else {
+        Err(entries.len())
+    }
+}
+
+/// Refuse an empty DN or password before a user bind (an empty DN would be an
+/// anonymous bind accepted by many directories).
+fn user_bind_target<'a>(dn: &'a str, password: &'a str) -> Option<(&'a str, &'a str)> {
+    if dn.trim().is_empty() || password.is_empty() {
+        None
+    } else {
+        Some((dn, password))
+    }
+}
+
+/// Returns the scheme when it is `ldap` or `ldaps`, ignoring ASCII case.
+pub(crate) fn ldap_scheme(url: &str) -> Option<&str> {
+    let scheme = url.trim().split_once("://")?.0;
+    if scheme.eq_ignore_ascii_case("ldap") || scheme.eq_ignore_ascii_case("ldaps") {
+        Some(scheme)
+    } else {
+        None
+    }
+}
+
+fn remaining_timeout(deadline: Instant) -> Duration {
+    deadline
+        .saturating_duration_since(Instant::now())
+        .min(OPERATION_TIMEOUT)
+}
+
+fn unbind_with_timeout(conn: &mut LdapConn, deadline: Instant) {
+    conn.with_timeout(remaining_timeout(deadline));
+    let _ = conn.unbind();
+}
+
 // ---------------------------------------------------------------------------
 // Client (bind-search-bind)
 // ---------------------------------------------------------------------------
@@ -151,6 +249,13 @@ impl LdapClient {
         if !self.is_enabled() || password.is_empty() {
             return None;
         }
+        if !filter_has_username_placeholder(&self.config.user_search_filter) {
+            tracing::warn!(
+                "LDAP authentication refused: the user search filter is missing \
+                 the {{username}} placeholder"
+            );
+            return None;
+        }
         match self.try_authenticate(username, password) {
             Ok(claims) => claims,
             Err(err) => {
@@ -166,63 +271,111 @@ impl LdapClient {
         password: &str,
     ) -> Result<Option<LdapClaims>, ldap3::LdapError> {
         let c = &self.config;
+        let deadline = Instant::now() + AUTH_TIMEOUT;
         let filter = build_search_filter(&c.user_search_filter, username);
 
         // 1. Bind as the service account.
-        let mut conn = self.connect()?;
+        let mut conn = self.connect(deadline)?;
+        conn.with_timeout(remaining_timeout(deadline));
         if conn
             .simple_bind(&c.bind_dn, &c.bind_password)
             .map(|r| r.success())?
             .is_err()
         {
             tracing::warn!("LDAP service bind failed");
-            let _ = conn.unbind();
+            unbind_with_timeout(&mut conn, deadline);
             return Ok(None);
         }
 
-        // 2. Search for the user.
-        let SearchResult(entries, _res) = conn.search(
-            &c.user_search_base,
-            Scope::Subtree,
-            &filter,
-            ["mail", "cn", "uid"],
-        )?;
-        let _ = conn.unbind();
-        let entries: Vec<SearchEntry> = entries.into_iter().map(SearchEntry::construct).collect();
-        let Some(entry) = entries.into_iter().next() else {
+        // 2. Search for the user, asking for at most two entries to detect
+        // ambiguity without downloading a large result set.
+        let mut attrs = vec!["mail", "cn", "uid"];
+        if let Some(attr) = filter_username_attribute(&c.user_search_filter) {
+            if !attrs.iter().any(|a| a.eq_ignore_ascii_case(attr)) {
+                attrs.push(attr);
+            }
+        }
+        conn.with_search_options(SearchOptions::new().sizelimit(2));
+        conn.with_timeout(remaining_timeout(deadline));
+        let mut stream =
+            conn.streaming_search(&c.user_search_base, Scope::Subtree, &filter, attrs)?;
+        let mut raw_entries = Vec::new();
+        let mut search_deadline_hit = false;
+        loop {
+            if Instant::now() >= deadline {
+                search_deadline_hit = true;
+                break;
+            }
+            match stream.next()? {
+                Some(raw) => {
+                    raw_entries.push(SearchEntry::construct(raw));
+                    if raw_entries.len() > 2 {
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+        let _result = stream.result();
+        unbind_with_timeout(&mut conn, deadline);
+        if search_deadline_hit {
+            tracing::warn!("LDAP search exceeded the total timeout; refusing login");
             return Ok(None);
+        }
+        let entry = match single_search_entry(raw_entries) {
+            Ok(entry) => entry,
+            Err(count) if count > 2 => {
+                tracing::warn!("LDAP search returned more than 2 entries; refusing login");
+                return Ok(None);
+            }
+            Err(count) => {
+                tracing::warn!("LDAP search returned {count} entries; refusing login");
+                return Ok(None);
+            }
         };
-        let user_dn = entry.dn.clone();
-        let email = entry
-            .attrs
+        let SearchEntry { dn, attrs, .. } = entry;
+        let email = attrs
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("mail"))
             .and_then(|(_, v)| v.first())
             .cloned();
+        let resolved_username = resolve_ldap_username(&c.user_search_filter, username, &attrs);
+        let Some((user_dn, password)) = user_bind_target(&dn, password) else {
+            tracing::warn!("LDAP entry has an empty DN or the password is empty; refusing login");
+            return Ok(None);
+        };
 
         // 3. Re-bind as the user to verify the password.
-        let mut user_conn = self.connect()?;
+        let mut user_conn = self.connect(deadline)?;
+        user_conn.with_timeout(remaining_timeout(deadline));
         if user_conn
-            .simple_bind(&user_dn, password)
+            .simple_bind(user_dn, password)
             .map(|r| r.success())?
             .is_err()
         {
-            let _ = user_conn.unbind();
+            unbind_with_timeout(&mut user_conn, deadline);
             return Ok(None);
         }
-        let _ = user_conn.unbind();
+        unbind_with_timeout(&mut user_conn, deadline);
+        if Instant::now() >= deadline {
+            tracing::warn!("LDAP authentication exceeded the total timeout; refusing login");
+            return Ok(None);
+        }
 
         Ok(Some(LdapClaims {
-            dn: user_dn,
-            username: username.to_owned(),
+            dn: dn.clone(),
+            username: resolved_username,
             email,
         }))
     }
 
     /// Open a connection honouring LDAPS / StartTLS (`_build_server`).
-    fn connect(&self) -> Result<LdapConn, ldap3::LdapError> {
+    fn connect(&self, deadline: Instant) -> Result<LdapConn, ldap3::LdapError> {
         let c = &self.config;
-        let mut settings = LdapConnSettings::new().set_conn_timeout(CONNECT_TIMEOUT);
+        let timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .min(CONNECT_TIMEOUT);
+        let mut settings = LdapConnSettings::new().set_conn_timeout(timeout);
         if c.start_tls && !c.use_ldaps {
             settings = settings.set_starttls(true);
         }
@@ -231,17 +384,27 @@ impl LdapClient {
         } else {
             c.server_url.clone()
         };
+        if ldap_scheme(&url).is_none() {
+            let scheme = url
+                .trim()
+                .split_once("://")
+                .map(|(scheme, _)| scheme.to_owned())
+                .unwrap_or_default();
+            return Err(ldap3::LdapError::UnknownScheme(scheme));
+        }
         LdapConn::with_settings(settings, &url)
     }
 }
 
-/// Rewrite `ldap://` → `ldaps://` (idempotent for already-`ldaps://` URLs).
+/// Rewrite `ldap://` → `ldaps://` (idempotent for already-`ldaps://` URLs),
+/// comparing the scheme without regard to case.
 fn to_ldaps(url: &str) -> String {
-    if let Some(rest) = url.strip_prefix("ldap://") {
-        format!("ldaps://{rest}")
-    } else {
-        url.to_owned()
+    if let Some((scheme, rest)) = url.trim().split_once("://") {
+        if scheme.eq_ignore_ascii_case("ldap") || scheme.eq_ignore_ascii_case("ldaps") {
+            return format!("ldaps://{rest}");
+        }
     }
+    url.to_owned()
 }
 
 // ---------------------------------------------------------------------------
@@ -377,6 +540,133 @@ mod tests {
     fn ldaps_url_rewrite() {
         assert_eq!(to_ldaps("ldap://d:389"), "ldaps://d:389");
         assert_eq!(to_ldaps("ldaps://d:636"), "ldaps://d:636");
+    }
+
+    #[test]
+    fn ldaps_url_rewrite_is_case_insensitive_and_refuses_other_schemes() {
+        assert_eq!(to_ldaps("LDAP://d:389"), "ldaps://d:389");
+        assert_eq!(to_ldaps("Ldap://d:389"), "ldaps://d:389");
+        assert_eq!(to_ldaps("LDAPS://d:636"), "ldaps://d:636");
+        // An unrelated scheme is not silently turned into LDAPS.
+        assert_eq!(to_ldaps("http://d:389"), "http://d:389");
+    }
+
+    #[test]
+    fn search_must_return_exactly_one_entry() {
+        assert_eq!(single_search_entry(vec![7]), Ok(7));
+        assert_eq!(single_search_entry(Vec::<i32>::new()), Err(0));
+        assert_eq!(
+            single_search_entry(vec![1, 2]),
+            Err(2),
+            "multiple matches must be refused, not resolved to the first one"
+        );
+    }
+
+    #[test]
+    fn filter_requires_username_placeholder() {
+        assert!(filter_has_username_placeholder("(uid={username})"));
+        assert!(filter_has_username_placeholder(
+            "(&(objectClass=person)(cn={username}))"
+        ));
+        assert!(
+            !filter_has_username_placeholder("(uid=*)"),
+            "a filter without {{username}} would match everyone"
+        );
+        assert!(!filter_has_username_placeholder(""));
+    }
+
+    #[test]
+    fn username_comes_from_matching_filter_attribute() {
+        let cn_alice = HashMap::from([("cn".to_owned(), vec!["Alice".to_owned()])]);
+        assert_eq!(
+            resolve_ldap_username("(cn={username})", "alice", &cn_alice),
+            "Alice"
+        );
+        assert_eq!(
+            resolve_ldap_username("(cn={username})", "ALICE", &cn_alice),
+            "Alice"
+        );
+        // Attribute name lookup is case-insensitive too.
+        let upper_key = HashMap::from([("CN".to_owned(), vec!["Alice".to_owned()])]);
+        assert_eq!(
+            resolve_ldap_username("(cn={username})", "alice", &upper_key),
+            "Alice"
+        );
+
+        // Not unique, or not equal to the typed name, falls back to lowercased typed.
+        let multi = HashMap::from([("cn".to_owned(), vec!["Alice".to_owned(), "Bob".to_owned()])]);
+        assert_eq!(
+            resolve_ldap_username("(cn={username})", "Alice", &multi),
+            "alice"
+        );
+        let different = HashMap::from([("cn".to_owned(), vec!["Bob".to_owned()])]);
+        assert_eq!(
+            resolve_ldap_username("(cn={username})", "Alice", &different),
+            "alice"
+        );
+        let other_attr = HashMap::from([("uid".to_owned(), vec!["Alice".to_owned()])]);
+        assert_eq!(
+            resolve_ldap_username("(cn={username})", "Alice", &other_attr),
+            "alice",
+            "only the attribute used by the filter is considered"
+        );
+
+        let sam = HashMap::from([("sAMAccountName".to_owned(), vec!["Carol".to_owned()])]);
+        assert_eq!(
+            resolve_ldap_username(
+                "(&(objectClass=person)(sAMAccountName={username}))",
+                "carol",
+                &sam
+            ),
+            "Carol"
+        );
+    }
+
+    #[test]
+    fn empty_dn_or_password_is_refused_before_bind() {
+        assert_eq!(user_bind_target("", "secret"), None);
+        assert_eq!(user_bind_target("   ", "secret"), None);
+        assert_eq!(user_bind_target("uid=alice,dc=x", ""), None);
+        assert_eq!(
+            user_bind_target("uid=alice,dc=x", "secret"),
+            Some(("uid=alice,dc=x", "secret"))
+        );
+    }
+
+    #[test]
+    fn silent_server_times_out() {
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let _server = thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                thread::sleep(Duration::from_secs(10));
+                drop(stream);
+            }
+        });
+        let client = LdapClient::new(LdapConfig {
+            enabled: true,
+            server_url: format!("ldap://{addr}"),
+            bind_dn: "cn=svc,dc=example".into(),
+            bind_password: "service-secret".into(),
+            user_search_base: "dc=example".into(),
+            user_search_filter: "(uid={username})".into(),
+            start_tls: false,
+            use_ldaps: false,
+        });
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(client.authenticate("alice", "user-secret"));
+        });
+        let result = rx.recv_timeout(Duration::from_secs(8));
+        assert_eq!(
+            result,
+            Ok(None),
+            "an LDAP server that accepts and never answers must not hang a thread"
+        );
     }
 
     #[test]

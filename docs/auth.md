@@ -115,6 +115,27 @@ registrations keep working and no provider setting needs to change.
   password and no existing OIDC or LDAP identity. A new identity never relinks
   an account that already has a subject or a distinguished name.
 
+### LDAP flow hardening
+
+- The user search must return exactly one entry. A missing entry or more than
+  one entry is refused and logged without the entry names, and the server is
+  asked for at most two entries.
+- The search filter must contain `{username}`. Saving settings with a filter
+  that lacks the placeholder returns 422 unless the filter is empty and LDAP
+  is disabled. A login attempt with an invalid stored filter is refused and
+  logged.
+- Every LDAP operation has a timeout. The whole connection attempt is also
+  bounded by a total timeout, so a silent server cannot block a login thread.
+- The URL scheme is compared without regard to case. Only `ldap://` and
+  `ldaps://` are accepted.
+- The stored username comes from the directory attribute used in the search
+  filter when that attribute has a single value equal to the typed username
+  without regard to case. Otherwise the typed username is stored in lowercase.
+  Accounts already linked by `ldap_dn` keep their username. With Authentik the
+  `cn` attribute continues to supply the username.
+- An empty distinguished name or an empty password is refused before the user
+  bind.
+
 ## WebAuthn / passkey constraints
 
 - `HUGINN_WEBAUTHN_RP_ID` **must be a registrable domain, not a bare IP** — the
