@@ -80,8 +80,7 @@ let token: string | null = readStoredToken();
   const params = new URLSearchParams(window.location.hash.slice(1));
   const fromHash = params.get("access_token");
   if (fromHash) {
-    token = fromHash;
-    writeStoredToken(fromHash);
+    setToken(fromHash);
     history.replaceState(null, "", window.location.pathname + window.location.search);
   }
 })();

@@ -41,12 +41,19 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
 
 export function VMDetailPage() {
   const { id = "" } = useParams();
+  const { user } = useAuth();
+  const isAdmin = user?.role === "admin";
+  const isOperator = user?.role === "operator";
+  const canViewAudit = isAdmin || isOperator;
+  const canListTags = isAdmin || isOperator;
   const { data: vm, isLoading, error: vmError } = useVm(id);
   const { data: settings } = useSettings();
-  const { data: audit, error: auditError } = useAudit({ vm_id: id, limit: 40 });
-  const { user } = useAuth();
+  const { data: audit, error: auditError } = useAudit({
+    vm_id: id,
+    limit: 40,
+    enabled: canViewAudit,
+  });
   const toast = useToast();
-  const isAdmin = user?.role === "admin";
 
   const runAction = useRunAction();
   const runCommand = useRunCommand();
@@ -55,7 +62,7 @@ export function VMDetailPage() {
   const revoke = useRevokeVm();
   const del = useDeleteVm();
   const navigate = useNavigate();
-  const { data: allTags, error: allTagsError } = useTags();
+  const { data: allTags, error: allTagsError } = useTags({ enabled: canListTags });
   const { data: customActions, error: customActionsError } = useCustomActions();
   const setVmTags = useSetVmTags();
   const {
@@ -141,7 +148,6 @@ export function VMDetailPage() {
     await applyMode(mode);
   }
   const stale = vm.worker_version && settings && vm.worker_version !== settings.target_worker_version;
-  const isOperator = user?.role === "operator";
   const canActOn = (isAdmin || isOperator) && (vm.state === "active" || vm.state === "offline");
 
   let uninstallCmd: string | null = null;
@@ -339,7 +345,7 @@ export function VMDetailPage() {
             {/* Tags */}
             <div style={{ marginTop: 18, paddingTop: 18, borderTop: "1px solid var(--line)" }}>
               <div className="eyebrow" style={{ marginBottom: 8 }}>tags</div>
-              {allTagsError && (
+              {canListTags && allTagsError && (
                 <div role="alert" className="tiny" style={{ color: "var(--blood)", marginBottom: 8 }}>
                   could not load tags —{" "}
                   {allTagsError instanceof Error ? allTagsError.message : "request failed"}
@@ -524,7 +530,7 @@ export function VMDetailPage() {
             node activity
           </div>
           <div className="stack" style={{ gap: 0, maxHeight: 540, overflow: "auto" }}>
-            {auditError && (
+            {canViewAudit && auditError && (
               <div role="alert" className="tiny" style={{ color: "var(--blood)", marginBottom: 8 }}>
                 could not load activity —{" "}
                 {auditError instanceof Error ? auditError.message : "request failed"}

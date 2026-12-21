@@ -126,7 +126,7 @@ export function SchedulesPage() {
                       </button>
                       <button
                         className="btn btn--danger btn--sm"
-                        disabled={del.isPending && del.variables === s.id}
+                        disabled={del.isPending}
                         aria-busy={del.isPending && del.variables === s.id}
                         aria-label="Delete"
                         onClick={() => {

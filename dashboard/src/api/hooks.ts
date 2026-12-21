@@ -93,7 +93,7 @@ export function useTask(id: string | null) {
   });
 }
 
-export function useAudit(params?: { vm_id?: string; event_type?: string; limit?: number }) {
+export function useAudit(params?: { vm_id?: string; event_type?: string; limit?: number; enabled?: boolean }) {
   const search = new URLSearchParams();
   if (params?.vm_id) search.set("vm_id", params.vm_id);
   if (params?.event_type) search.set("event_type", params.event_type);
@@ -101,6 +101,7 @@ export function useAudit(params?: { vm_id?: string; event_type?: string; limit?:
   return useQuery({
     queryKey: ["audit", params],
     queryFn: () => api.get<AuditEntry[]>(`/api/audit?${search.toString()}`),
+    enabled: params?.enabled ?? true,
     refetchInterval: 8_000,
   });
 }
@@ -426,10 +427,11 @@ export function useRevokeMcpToken() {
 
 // --- Tags ---
 
-export function useTags() {
+export function useTags(opts?: { enabled?: boolean }) {
   return useQuery({
     queryKey: ["tags"],
     queryFn: () => api.get<Tag[]>("/api/tags"),
+    enabled: opts?.enabled ?? true,
   });
 }
 

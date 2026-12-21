@@ -327,7 +327,7 @@ export function AccountPage() {
                 </div>
                 <button
                   className="btn btn--sm btn--danger"
-                  disabled={deletePasskey.isPending && deletePasskey.variables === p.id}
+                  disabled={deletePasskey.isPending}
                   aria-busy={deletePasskey.isPending && deletePasskey.variables === p.id}
                   aria-label="Remove"
                   onClick={async () => {

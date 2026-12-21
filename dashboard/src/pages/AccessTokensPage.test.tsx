@@ -56,7 +56,11 @@ interface RecordedCall {
   body?: unknown;
 }
 
-function stubApi(tokens: unknown[] = TOKENS, role = "operator"): RecordedCall[] {
+function stubApi(
+  tokens: unknown[] = TOKENS,
+  role = "operator",
+  options: { deletePending?: boolean; updatePending?: boolean; profilePending?: boolean } = {},
+): RecordedCall[] {
   const calls: RecordedCall[] = [];
   vi.stubGlobal(
     "fetch",
@@ -93,10 +97,17 @@ function stubApi(tokens: unknown[] = TOKENS, role = "operator"): RecordedCall[] 
         );
       }
       if (url.includes("/rate-profile") && method === "PUT") {
+        if (options.profilePending) return new Promise<Response>(() => {});
         const body = JSON.parse(String(init?.body)) as { rate_profile: string };
         return json({ ...(tokens[0] as Record<string, unknown>), rate_profile: body.rate_profile });
       }
+      if (url.includes("/api/mcp/tokens/") && method === "PATCH") {
+        if (options.updatePending) return new Promise<Response>(() => {});
+        const body = JSON.parse(String(init?.body)) as { allowed_ip: string | null };
+        return json({ ...(tokens[0] as Record<string, unknown>), allowed_ip: body.allowed_ip });
+      }
       if (url.includes("/api/mcp/tokens/") && method === "DELETE") {
+        if (options.deletePending) return new Promise<Response>(() => {});
         return Promise.resolve(new Response("", { status: 204 }));
       }
       return Promise.resolve(new Response("", { status: 404 }));
@@ -224,5 +235,69 @@ describe("AccessTokensPage", () => {
         ),
       ).toBe(true),
     );
+  });
+
+  it("disables every revoke button while a revoke is pending", async () => {
+    stubApi(
+      [
+        { ...TOKENS[0], id: "t-one", name: "first-token" },
+        { ...TOKENS[0], id: "t-two", name: "second-token" },
+      ],
+      "operator",
+      { deletePending: true },
+    );
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const user = userEvent.setup();
+    renderPage();
+
+    await screen.findByText("first-token");
+    const buttons = screen.getAllByRole("button", { name: /revoke/i });
+    expect(buttons).toHaveLength(2);
+
+    await user.click(buttons[0]);
+    await waitFor(() => expect(buttons[0]).toBeDisabled());
+    expect(buttons[1]).toBeDisabled();
+    confirmSpy.mockRestore();
+  });
+
+  it("disables saving the IP on another row while an update is pending", async () => {
+    stubApi(
+      [
+        { ...TOKENS[0], id: "t-one", name: "first-token" },
+        { ...TOKENS[0], id: "t-two", name: "second-token" },
+      ],
+      "operator",
+      { updatePending: true },
+    );
+    const user = userEvent.setup();
+    renderPage();
+
+    await screen.findByText("first-token");
+    const editButtons = screen.getAllByTitle("Edit IP restriction");
+    await user.click(editButtons[0]);
+    await user.click(screen.getByRole("button", { name: "save" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "save" })).toBeDisabled());
+
+    await user.click(screen.getByTitle("Edit IP restriction"));
+    await waitFor(() => expect(screen.getByRole("button", { name: "save" })).toBeDisabled());
+  });
+
+  it("disables changing another row's rate profile while a profile update is pending", async () => {
+    stubApi(
+      [
+        { ...TOKENS[0], id: "t-one", name: "first-token" },
+        { ...TOKENS[0], id: "t-two", name: "second-token" },
+      ],
+      "admin",
+      { profilePending: true },
+    );
+    const user = userEvent.setup();
+    renderPage();
+
+    const first = await screen.findByLabelText(/rate profile for first-token/i);
+    const second = screen.getByLabelText(/rate profile for second-token/i);
+    await user.selectOptions(first, "batch");
+    await waitFor(() => expect(first).toBeDisabled());
+    expect(second).toBeDisabled();
   });
 });

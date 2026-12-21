@@ -39,7 +39,7 @@ interface RecordedCall {
   body?: unknown;
 }
 
-function stubApi(options: { deletePending?: boolean } = {}) {
+function stubApi(options: { deletePending?: boolean; schedules?: unknown[] } = {}) {
   const calls: RecordedCall[] = [];
   const json = (data: unknown, status = 200) =>
     Promise.resolve(
@@ -55,7 +55,7 @@ function stubApi(options: { deletePending?: boolean } = {}) {
       const method = init?.method ?? "GET";
       calls.push({ method, url, body: init?.body ? JSON.parse(String(init.body)) : undefined });
       if (url.includes("/api/auth/me")) return json(ADMIN);
-      if (url.includes("/api/schedules") && method === "GET") return json([SCHEDULE]);
+      if (url.includes("/api/schedules") && method === "GET") return json(options.schedules ?? [SCHEDULE]);
       if (url.includes("/api/schedules") && method === "DELETE") {
         if (options.deletePending) return new Promise<Response>(() => {});
         return Promise.resolve(new Response("", { status: 204 }));
@@ -115,6 +115,28 @@ describe("SchedulesPage", () => {
     await user.click(deleteButton);
 
     await waitFor(() => expect(deleteButton).toBeDisabled());
+    confirmSpy.mockRestore();
+  });
+
+  it("disables delete on every row while a shared delete is pending", async () => {
+    stubApi({
+      deletePending: true,
+      schedules: [
+        SCHEDULE,
+        { ...SCHEDULE, id: "s2", name: "weekly" },
+      ],
+    });
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const user = userEvent.setup();
+    renderPage();
+
+    await screen.findByText("nightly");
+    const buttons = screen.getAllByRole("button", { name: /delete/i });
+    expect(buttons).toHaveLength(2);
+
+    await user.click(buttons[0]);
+    await waitFor(() => expect(buttons[0]).toBeDisabled());
+    expect(buttons[1]).toBeDisabled();
     confirmSpy.mockRestore();
   });
 });
