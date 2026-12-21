@@ -233,6 +233,24 @@ pub(crate) fn truncate_chars(text: &str, max: usize) -> String {
 /// every path — success, step failure, validation failure, timeout, panic or
 /// cancellation (Drop is the backstop).
 pub async fn run_browser_task(task: &Task, state_dir: &str) -> TaskResult {
+    run_browser_task_with_host(task, state_dir, None).await
+}
+
+/// [`run_browser_task`] with an injected host environment (tests only).
+#[cfg(test)]
+pub(crate) async fn run_browser_task_in(
+    task: &Task,
+    state_dir: &str,
+    host: &process::HostEnvironment,
+) -> TaskResult {
+    run_browser_task_with_host(task, state_dir, Some(host)).await
+}
+
+async fn run_browser_task_with_host(
+    task: &Task,
+    state_dir: &str,
+    host: Option<&process::HostEnvironment>,
+) -> TaskResult {
     let (steps, timeout) = match parse_steps(&task.payload) {
         Ok(parsed) => parsed,
         Err(e) => return failed(&e),
@@ -260,7 +278,13 @@ pub async fn run_browser_task(task: &Task, state_dir: &str) -> TaskResult {
             attempt: None,
         }
     };
-    let obscura = match tokio::time::timeout_at(deadline, spawn_obscura(spawn, state_dir)).await {
+    let launched = async {
+        match host {
+            Some(host) => process::spawn_obscura_in(spawn, state_dir, host).await,
+            None => spawn_obscura(spawn, state_dir).await,
+        }
+    };
+    let obscura = match tokio::time::timeout_at(deadline, launched).await {
         Ok(Ok(obscura)) => obscura,
         Ok(Err(e)) => return failed(&e),
         Err(_) => return timeout_result(),
