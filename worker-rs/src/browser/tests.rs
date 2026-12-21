@@ -1405,6 +1405,48 @@ fn sandbox_args_default_and_private_network_modes() {
 }
 
 #[test]
+fn sandbox_properties_keep_dollar_and_percent_literals() {
+    let mut spec = sandbox_spec(false);
+    spec.state_dir = "/etc/kq$state".into();
+    spec.engine_dir = PathBuf::from("/opt/kq%engine");
+    spec.env_file = PathBuf::from("/run/env dir$%/env");
+    let args = build_launch_plan(&spec);
+    let prop = |name: &str| {
+        args.iter()
+            .find(|a| a.starts_with(&format!("--property={name}=")))
+            .unwrap_or_else(|| panic!("missing property {name}"))
+    };
+    let inaccessible = prop("InaccessiblePaths");
+    assert!(
+        inaccessible.contains("-/etc/kq$state"),
+        "the $ must be kept literally in a systemd-run property: {inaccessible}"
+    );
+    let bind = prop("BindReadOnlyPaths");
+    assert!(
+        bind.contains("/opt/kq%engine:/run/huginn-obscura-engine"),
+        "the % must be kept literally in a systemd-run property: {bind}"
+    );
+    let env_file = prop("EnvironmentFile");
+    assert_eq!(
+        env_file, "--property=EnvironmentFile=\"/run/env dir$%/env\"",
+        "spaces are quoted and $/% stay literal"
+    );
+    assert!(
+        !args.iter().any(|a| a.contains("$$") || a.contains("%%")),
+        "property paths must never double $ or %"
+    );
+
+    // A single quote also forces double quotes around the value.
+    spec.env_file = PathBuf::from("/run/it's/env");
+    let args = build_launch_plan(&spec);
+    assert!(
+        args.iter()
+            .any(|a| a == "--property=EnvironmentFile=\"/run/it's/env\""),
+        "a single quote must be wrapped in double quotes: {args:?}"
+    );
+}
+
+#[test]
 fn env_file_is_private_and_cleaned_up() {
     use std::os::unix::fs::PermissionsExt;
     let parent = crate::config::testutil::temp_dir("obscura-env");

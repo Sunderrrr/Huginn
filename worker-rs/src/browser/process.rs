@@ -16,7 +16,7 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::process::Command;
 
 use super::ensure_obscura_installed;
-use crate::service::quote_systemd_path;
+use crate::service::quote_systemd_property_path;
 
 /// How long `spawn_obscura` waits for the port to accept connections.
 const PORT_READY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -488,12 +488,12 @@ pub(crate) fn build_launch_plan(spec: &SandboxSpec) -> Vec<String> {
 
     let inaccessible = inaccessible_paths(&spec.state_dir)
         .iter()
-        .map(|p| format!("-{}", quote_systemd_path(p)))
+        .map(|p| format!("-{}", quote_systemd_property_path(p)))
         .collect::<Vec<_>>()
         .join(" ");
     let bind = format!(
         "{}:{}",
-        quote_systemd_path(&spec.engine_dir),
+        quote_systemd_property_path(&spec.engine_dir),
         ENGINE_BIND_PATH
     );
     let mut allow = vec![format!("{}/32", spec.address)];
@@ -533,7 +533,10 @@ pub(crate) fn build_launch_plan(spec: &SandboxSpec) -> Vec<String> {
         "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6".to_owned(),
         format!("InaccessiblePaths={inaccessible}"),
         format!("BindReadOnlyPaths={bind}"),
-        format!("EnvironmentFile={}", quote_systemd_path(&spec.env_file)),
+        format!(
+            "EnvironmentFile={}",
+            quote_systemd_property_path(&spec.env_file)
+        ),
         format!("MemoryMax={}M", spec.max_rss_mb),
         "MemorySwapMax=0".to_owned(),
         "TasksMax=256".to_owned(),

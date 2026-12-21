@@ -85,6 +85,27 @@ pub(crate) fn quote_systemd_path(path: &std::path::Path) -> String {
     }
 }
 
+/// Quote a path for a `--property=` value passed to `systemd-run`.
+///
+/// Unlike a unit-file value, a systemd-run property is not re-parsed for
+/// `%` specifiers or `$` environment expansion: doubling them makes the
+/// transient unit fail to start (code 226). Only backslash and double quote
+/// are escaped, and values containing whitespace, quotes or a backslash are
+/// wrapped in double quotes.
+#[cfg(unix)]
+pub(crate) fn quote_systemd_property_path(path: &std::path::Path) -> String {
+    let text = path.display().to_string();
+    let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
+    if text
+        .chars()
+        .any(|c| c.is_whitespace() || c == '"' || c == '\\' || c == '\'')
+    {
+        format!("\"{escaped}\"")
+    } else {
+        escaped
+    }
+}
+
 /// UnitContent renders the unit file for the given binary path and state dir.
 ///
 /// The two interpolated values land in a systemd unit file: a newline (or
@@ -251,6 +272,35 @@ mod tests {
         assert_eq!(
             quote_systemd_path(std::path::Path::new("/opt/it's/huginn-worker")),
             "\"/opt/it's/huginn-worker\""
+        );
+        assert_eq!(
+            quote_systemd_path(std::path::Path::new("/var/lib/kq$x/kq%y")),
+            "/var/lib/kq$$x/kq%%y"
+        );
+    }
+
+    #[test]
+    fn test_quote_systemd_property_path_keeps_specifiers_and_quotes_when_needed() {
+        use std::path::Path;
+        assert_eq!(
+            quote_systemd_property_path(Path::new("/etc/kq$x")),
+            "/etc/kq$x"
+        );
+        assert_eq!(
+            quote_systemd_property_path(Path::new("/etc/kq%x")),
+            "/etc/kq%x"
+        );
+        assert_eq!(
+            quote_systemd_property_path(Path::new("/etc/kq x")),
+            "\"/etc/kq x\""
+        );
+        assert_eq!(
+            quote_systemd_property_path(Path::new("/etc/it's")),
+            "\"/etc/it's\""
+        );
+        assert_eq!(
+            quote_systemd_property_path(Path::new("/etc/a\"b\\c")),
+            "\"/etc/a\\\"b\\\\c\""
         );
     }
 
