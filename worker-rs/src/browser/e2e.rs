@@ -12,6 +12,7 @@
 //! failing run, a panic, or the uninstall cleanup.
 
 use super::install::run_browser_install_task;
+use super::process::{spawn_obscura_in, HostEnvironment};
 use super::{uninstall_cleanup, ObscuraSpawn, ENV_MUTEX};
 
 use crate::config;
@@ -299,6 +300,11 @@ async fn e2e_install_drives_every_step_and_cleans_up() {
         return;
     }
     let scratch = crate::config::testutil::temp_dir("obscura-e2e");
+    let env_parent = crate::config::testutil::temp_dir("obscura-e2e-env");
+    let host = HostEnvironment {
+        env_parent,
+        ..HostEnvironment::current()
+    };
     let root = scratch.join("install");
     std::fs::create_dir_all(&root).unwrap();
     let state_dir = scratch.join("state");
@@ -369,7 +375,7 @@ async fn e2e_install_drives_every_step_and_cleans_up() {
     // unreachable-address cases, so a dead engine cannot pass them.
     write_state(false);
     let witness = json!([{ "action": "eval", "js": "1+1" }]);
-    let result = super::run_browser_task(&browser_task(witness, 15), &state_dir).await;
+    let result = super::run_browser_task_in(&browser_task(witness, 15), &state_dir, &host).await;
     assert_eq!(
         result.status, "succeeded",
         "the engine must run a short network-free task: error: {} | stdout: {}",
@@ -378,10 +384,12 @@ async fn e2e_install_drives_every_step_and_cleans_up() {
 
     // ---- default mode: private and loopback services are unreachable ----
     let blocked_private = json!([{ "action": "navigate", "url": page_url }]);
-    let result = super::run_browser_task(&browser_task(blocked_private, 15), &state_dir).await;
+    let result =
+        super::run_browser_task_in(&browser_task(blocked_private, 15), &state_dir, &host).await;
     assert_navigate_blocked(&result, "private address");
     let blocked_loopback = json!([{ "action": "navigate", "url": loopback_url }]);
-    let result = super::run_browser_task(&browser_task(blocked_loopback, 15), &state_dir).await;
+    let result =
+        super::run_browser_task_in(&browser_task(blocked_loopback, 15), &state_dir, &host).await;
     assert_navigate_blocked(&result, "127.0.0.1");
     assert_no_obscura_units("after default-mode blocked navigations").await;
     wait_no_obscura_pids("after default-mode blocked navigations").await;
@@ -389,7 +397,8 @@ async fn e2e_install_drives_every_step_and_cleans_up() {
     // ---- private network allowed: the private fixture is reachable ------
     write_state(true);
     let allowed_loopback = json!([{ "action": "navigate", "url": loopback_url }]);
-    let result = super::run_browser_task(&browser_task(allowed_loopback, 5), &state_dir).await;
+    let result =
+        super::run_browser_task_in(&browser_task(allowed_loopback, 5), &state_dir, &host).await;
     assert_navigate_blocked(&result, "127.0.0.1 with private networking allowed");
     assert_no_obscura_units("after loopback blocked navigation").await;
     wait_no_obscura_pids("after loopback blocked navigation").await;
@@ -435,7 +444,7 @@ async fn e2e_install_drives_every_step_and_cleans_up() {
         { "action": "screenshot", "format": "png", "full_page": true },
         { "action": "pdf" }
     ]);
-    let result = super::run_browser_task(&browser_task(steps, 180), &state_dir).await;
+    let result = super::run_browser_task_in(&browser_task(steps, 180), &state_dir, &host).await;
     assert_eq!(
         result.status, "succeeded",
         "error: {} | stdout: {}",
@@ -583,7 +592,7 @@ async fn e2e_install_drives_every_step_and_cleans_up() {
     // ---- failure paths: still no leftover process ------------------------
     // Unreachable page (the private address is reachable, port 1 is closed).
     let bad = json!([{ "action": "navigate", "url": format!("http://{private_ip}:1/") }]);
-    let result = super::run_browser_task(&browser_task(bad, 60), &state_dir).await;
+    let result = super::run_browser_task_in(&browser_task(bad, 60), &state_dir, &host).await;
     assert_eq!(result.status, "failed", "error: {}", result.error);
     assert!(result.error.contains("navigate"), "{}", result.error);
 
@@ -592,7 +601,7 @@ async fn e2e_install_drives_every_step_and_cleans_up() {
         { "action": "navigate", "url": page_url },
         { "action": "wait_for", "selector": "#never-there", "timeout_ms": 500 }
     ]);
-    let result = super::run_browser_task(&browser_task(bad, 60), &state_dir).await;
+    let result = super::run_browser_task_in(&browser_task(bad, 60), &state_dir, &host).await;
     assert_eq!(result.status, "failed", "error: {}", result.error);
     assert!(
         result.error.contains("timeout waiting for selector"),
@@ -605,7 +614,7 @@ async fn e2e_install_drives_every_step_and_cleans_up() {
         { "action": "navigate", "url": page_url },
         { "action": "wait_for_text", "text": "never-happens", "timeout_ms": 500 }
     ]);
-    let result = super::run_browser_task(&browser_task(bad, 60), &state_dir).await;
+    let result = super::run_browser_task_in(&browser_task(bad, 60), &state_dir, &host).await;
     assert_eq!(result.status, "failed", "error: {}", result.error);
     assert!(
         result.error.contains("timeout waiting for text"),
@@ -618,7 +627,7 @@ async fn e2e_install_drives_every_step_and_cleans_up() {
         { "action": "navigate", "url": page_url },
         { "action": "hover", "selector": "#nope" }
     ]);
-    let result = super::run_browser_task(&browser_task(bad, 60), &state_dir).await;
+    let result = super::run_browser_task_in(&browser_task(bad, 60), &state_dir, &host).await;
     assert_eq!(result.status, "failed", "error: {}", result.error);
     assert!(
         result.error.contains("selector not found"),
@@ -631,14 +640,14 @@ async fn e2e_install_drives_every_step_and_cleans_up() {
         { "action": "navigate", "url": page_url },
         { "action": "wait_for", "selector": "#never-there", "timeout_ms": 30000 }
     ]);
-    let result = super::run_browser_task(&browser_task(bad, 2), &state_dir).await;
+    let result = super::run_browser_task_in(&browser_task(bad, 2), &state_dir, &host).await;
     assert_eq!(result.status, "timeout", "error: {}", result.error);
     assert!(result.error.contains("timeout"), "{}", result.error);
     assert_no_obscura_units("after timeout path").await;
     wait_no_obscura_pids("after timeout path").await;
 
     // ---- sandbox inspection + panic path: Drop stops the unit ------------
-    let spawned = super::spawn_obscura(
+    let spawned = spawn_obscura_in(
         ObscuraSpawn {
             allow_private_network: true,
             max_rss_mb: 512,
@@ -646,6 +655,7 @@ async fn e2e_install_drives_every_step_and_cleans_up() {
             task_id: String::new(),
         },
         &state_dir,
+        &host,
     )
     .await
     .expect("spawn for panic path");

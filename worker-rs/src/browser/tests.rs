@@ -1499,6 +1499,17 @@ async fn slow_start_is_inside_the_task_deadline() {
     let version = root.join("v0.2.4");
     std::fs::create_dir_all(&version).unwrap();
     std::fs::write(version.join("obscura"), b"#!/bin/sh\n").unwrap();
+    let env_parent = crate::config::testutil::temp_dir("slow-start-env");
+    let resolv_conf = dir.join("resolv.conf");
+    std::fs::write(&resolv_conf, "nameserver 1.1.1.1\n").unwrap();
+    let systemd_dir = dir.join("systemd");
+    std::fs::create_dir_all(&systemd_dir).unwrap();
+    let host = HostEnvironment {
+        env_parent: env_parent.clone(),
+        resolv_conf,
+        systemd_system_dir: systemd_dir,
+        cgroup_v2: true,
+    };
     let old_path = with_fake_systemctl_path(&dir);
     std::env::set_var("HUGINN_OBSCURA_DIR", &root);
 
@@ -1513,7 +1524,7 @@ async fn slow_start_is_inside_the_task_deadline() {
         attempt: None,
     };
     let started = std::time::Instant::now();
-    let result = super::run_browser_task(&task, "").await;
+    let result = super::run_browser_task_in(&task, "", &host).await;
     let elapsed = started.elapsed();
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
