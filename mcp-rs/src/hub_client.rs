@@ -88,7 +88,7 @@ impl HubClient {
     }
 
     pub async fn get_vm(&self, ctx: &CallCtx, vm_id: &str) -> Result<Value, HubError> {
-        self.get(ctx, &format!("/api/vms/{}", encode_segment(vm_id)))
+        self.get(ctx, &format!("/api/vms/{}", encode_segment(vm_id)?))
             .await
     }
 
@@ -105,7 +105,7 @@ impl HubClient {
         let body = serde_json::json!({"action": action, "params": params});
         self.post(
             ctx,
-            &format!("/api/vms/{}/actions", encode_segment(vm_id)),
+            &format!("/api/vms/{}/actions", encode_segment(vm_id)?),
             &body,
         )
         .await
@@ -135,7 +135,7 @@ impl HubClient {
         let body = serde_json::json!({"command": command});
         self.post(
             ctx,
-            &format!("/api/vms/{}/commands", encode_segment(vm_id)),
+            &format!("/api/vms/{}/commands", encode_segment(vm_id)?),
             &body,
         )
         .await
@@ -158,7 +158,7 @@ impl HubClient {
         let headers = ctx_headers(ctx);
         self.request_with_timeout(
             Method::POST,
-            &format!("/api/vms/{}/browser", encode_segment(vm_id)),
+            &format!("/api/vms/{}/browser", encode_segment(vm_id)?),
             Some(&body),
             &headers,
             true,
@@ -170,7 +170,7 @@ impl HubClient {
     pub async fn trigger_update(&self, ctx: &CallCtx, vm_id: &str) -> Result<Value, HubError> {
         self.post(
             ctx,
-            &format!("/api/vms/{}/update", encode_segment(vm_id)),
+            &format!("/api/vms/{}/update", encode_segment(vm_id)?),
             &Value::Null,
         )
         .await
@@ -181,7 +181,7 @@ impl HubClient {
     }
 
     pub async fn get_task(&self, ctx: &CallCtx, task_id: &str) -> Result<Value, HubError> {
-        self.get(ctx, &format!("/api/tasks/{}", encode_segment(task_id)))
+        self.get(ctx, &format!("/api/tasks/{}", encode_segment(task_id)?))
             .await
     }
 
@@ -197,7 +197,7 @@ impl HubClient {
         let timeout = timeout.min(300);
         let path = format!(
             "/api/tasks/{}/wait?timeout={timeout}",
-            encode_segment(task_id)
+            encode_segment(task_id)?
         );
         let headers = ctx_headers(ctx);
         self.request_with_timeout(
@@ -337,7 +337,18 @@ impl HubClient {
 }
 
 /// Percent-encode one URL path segment (unreserved characters are kept).
-fn encode_segment(segment: &str) -> String {
+/// Empty and dot segments are refused: `.` / `..` (or an encoded form) would
+/// let a hostile id climb to another hub route with the service token.
+fn encode_segment(segment: &str) -> Result<String, HubError> {
+    if segment.is_empty() || segment == "." || segment == ".." {
+        return Err(HubError {
+            status_code: 0,
+            detail: format!(
+                "invalid resource id {segment:?}: must not be empty or a dot path segment"
+            ),
+            retry_after_seconds: None,
+        });
+    }
     let mut out = String::with_capacity(segment.len());
     for byte in segment.as_bytes() {
         match byte {
@@ -347,7 +358,7 @@ fn encode_segment(segment: &str) -> String {
             _ => out.push_str(&format!("%{byte:02X}")),
         }
     }
-    out
+    Ok(out)
 }
 
 fn parse_retry_after(resp: &reqwest::Response) -> u64 {
@@ -407,6 +418,36 @@ mod tests {
             reqs.iter().map(|r| r.url.path()).collect::<Vec<_>>()
         );
         assert!(result.is_err(), "the encoded path must not match /api/evil");
+    }
+
+    #[test]
+    fn encode_segment_rejects_empty_and_dot_segments_but_keeps_valid_ids() {
+        for bad in ["", ".", ".."] {
+            assert!(
+                encode_segment(bad).is_err(),
+                "segment {bad:?} must be rejected"
+            );
+        }
+        for ok in ["a.b", "..a", "550e8400-e29b-41d4-a716-446655440000"] {
+            assert_eq!(encode_segment(ok).unwrap(), ok);
+        }
+    }
+
+    #[tokio::test]
+    async fn dot_segment_id_is_rejected_before_any_hub_request() {
+        let server = MockServer::start().await;
+        let hub = HubClient::new(&test_settings(server.uri()));
+        let err = hub.get_vm(&CallCtx::default(), "..").await.unwrap_err();
+        assert!(
+            !err.detail.is_empty(),
+            "the rejection must carry a clear detail for the agent: {err:?}"
+        );
+        let reqs = server.received_requests().await.unwrap();
+        assert!(
+            reqs.is_empty(),
+            "the hub must receive no request for a dot segment, got {}",
+            reqs.len()
+        );
     }
 
     #[tokio::test]

@@ -104,7 +104,10 @@ impl Settings {
         };
         Self {
             hub_url: std::env::var("HUGINN_MCP_HUB_URL")
-                .unwrap_or_else(|_| "http://hub:8000".into()),
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "http://hub:8000".into()),
             service_token: std::env::var("HUGINN_MCP_SERVICE_TOKEN")
                 .unwrap_or_default()
                 .trim()
@@ -114,7 +117,11 @@ impl Settings {
                 .trim()
                 .to_string(),
             transport,
-            host: std::env::var("HUGINN_MCP_HOST").unwrap_or_else(|_| "127.0.0.1".into()),
+            host: std::env::var("HUGINN_MCP_HOST")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "127.0.0.1".into()),
             port,
             trust_proxy,
             trusted_proxy_cidrs: std::env::var("HUGINN_MCP_TRUSTED_PROXY_CIDRS")
@@ -423,6 +430,25 @@ mod tests {
         let s = Settings::from_env();
         assert_eq!(s.transport, "streamable-http");
         assert!(s.validate().is_ok(), "{:?}", s.validate());
+        clear_mcp_env();
+    }
+
+    #[test]
+    fn from_env_treats_empty_hub_url_as_default() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_mcp_env();
+        std::env::set_var("HUGINN_MCP_SERVICE_TOKEN", "a".repeat(32));
+        std::env::set_var("HUGINN_MCP_USER_TOKEN", "user-token");
+
+        std::env::set_var("HUGINN_MCP_HUB_URL", "");
+        assert_eq!(Settings::from_env().hub_url, "http://hub:8000");
+
+        std::env::set_var("HUGINN_MCP_HUB_URL", "   ");
+        assert_eq!(Settings::from_env().hub_url, "http://hub:8000");
+
+        std::env::set_var("HUGINN_MCP_HOST", "  ");
+        assert_eq!(Settings::from_env().host, "127.0.0.1");
+
         clear_mcp_env();
     }
 
