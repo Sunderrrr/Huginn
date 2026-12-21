@@ -21,7 +21,7 @@ use std::net::SocketAddr;
 use uuid::Uuid;
 
 use super::{
-    audit_record, authenticate, enforce_body_size, json_body, path_uuid, peer_addr, AdminState,
+    audit_entry, authenticate, enforce_body_size, json_body, path_uuid, peer_addr, AdminState,
     RouteError,
 };
 use crate::models::enrollment::{EnrollmentToken, EnrollmentTokenNew};
@@ -167,33 +167,27 @@ async fn create_token(
     let plaintext = crate::security::generate_secret();
     let token = state
         .store
-        .create_enrollment_token(EnrollmentTokenNew {
-            token_hash: state.security.hash_secret(&plaintext),
-            label: body.label.clone(),
-            // The service falls back to the nil UUID for a user-less principal.
-            created_by: caller
-                .principal
-                .user
-                .as_ref()
-                .map(|u| u.id)
-                .unwrap_or(Uuid::nil()),
-            ttl_seconds: body.ttl_seconds,
-            max_uses: body.max_uses,
-            auto_approve: body.auto_approve,
-            install_browser: body.install_browser,
-        })
+        .create_enrollment_token_audited(
+            EnrollmentTokenNew {
+                token_hash: state.security.hash_secret(&plaintext),
+                label: body.label.clone(),
+                // The service falls back to the nil UUID for a user-less principal.
+                created_by: caller
+                    .principal
+                    .user
+                    .as_ref()
+                    .map(|u| u.id)
+                    .unwrap_or(Uuid::nil()),
+                ttl_seconds: body.ttl_seconds,
+                max_uses: body.max_uses,
+                auto_approve: body.auto_approve,
+                install_browser: body.install_browser,
+            },
+            caller.principal.actor_type,
+            caller.principal.actor_id.clone(),
+            caller.source_ip.clone(),
+        )
         .await?;
-    audit_record(
-        &state,
-        &caller,
-        "token_create",
-        serde_json::json!({
-            "token_id": token.id.to_string(),
-            "max_uses": body.max_uses,
-            "auto_approve": body.auto_approve,
-        }),
-    )
-    .await?;
 
     Ok((
         StatusCode::CREATED,
@@ -243,21 +237,19 @@ async fn revoke_token(
     caller.require_admin()?;
     let token_id = path_uuid(&token_id, "token id")?;
 
+    let entry = audit_entry(
+        &caller,
+        "token_revoke",
+        serde_json::json!({"token_id": token_id.to_string()}),
+    );
     if state
         .store
-        .revoke_enrollment_token(token_id)
+        .revoke_enrollment_token_audited(token_id, entry)
         .await?
         .is_none()
     {
         return Err(RouteError::not_found("token not found"));
     }
-    audit_record(
-        &state,
-        &caller,
-        "token_revoke",
-        serde_json::json!({"token_id": token_id.to_string()}),
-    )
-    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

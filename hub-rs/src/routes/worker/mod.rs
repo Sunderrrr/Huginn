@@ -70,6 +70,8 @@ pub struct WorkerState {
     /// Dashboard SSE bus (`app/core/events.py`), shared with `routes/fleet` so
     /// task results published here reach connected dashboards.
     pub bus: Arc<crate::routes::fleet::events::EventBus>,
+    /// Shared graceful-shutdown signal for long-polls.
+    pub shutdown: crate::services::shutdown::Shutdown,
     enroll_limiter: RateLimiter,
 }
 
@@ -103,6 +105,7 @@ impl WorkerState {
             security,
             events,
             bus,
+            shutdown: crate::services::shutdown::Shutdown::new(),
             enroll_limiter,
         }
     }

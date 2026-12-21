@@ -178,7 +178,9 @@ pub async fn append_chained(pool: &PgPool, new: AuditNew) -> Result<AuditLog, Db
 }
 
 /// Append one entry inside an existing transaction (or savepoint). The caller
-/// owns the commit and the post-commit notification.
+/// owns the commit and the post-commit notification. The advisory lock is
+/// taken here, so call this after every other row lock (VM, task, user or
+/// token) to keep one lock order.
 pub async fn append_chained_on(
     conn: &mut sqlx::PgConnection,
     mut new: AuditNew,
@@ -580,6 +582,7 @@ mod tests {
         assert_eq!(ok.rows, 5000);
         assert_eq!(ok.last_id, last_id);
 
+        crate::db::disable_audit_log_mutation_trigger(&pool).await;
         sqlx::query("UPDATE audit_log SET event_type = 'tampered' WHERE id = $1")
             .bind(tamper_id)
             .execute(&pool)
@@ -608,5 +611,63 @@ mod tests {
         let legacy = new.hash_fields_versioned(ts, HASH_VERSION_LEGACY);
         assert!(legacy.get("ts").is_none());
         assert!(legacy.get("hash_version").is_none());
+    }
+
+    #[tokio::test]
+    async fn audit_log_is_append_only_at_the_database_layer() {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let _guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = crate::db::connect(&url, 2).await.expect("connect");
+        sqlx::query("DROP SCHEMA public CASCADE")
+            .execute(&pool)
+            .await
+            .expect("drop schema");
+        sqlx::query("CREATE SCHEMA public")
+            .execute(&pool)
+            .await
+            .expect("create schema");
+        crate::db::run_migrations(&pool).await.expect("migrations");
+
+        let row = append_chained(&pool, AuditNew::new(ActorType::User, "alice", "login"))
+            .await
+            .expect("insert accepted");
+
+        let update = sqlx::query("UPDATE audit_log SET event_type = 'tampered' WHERE id = $1")
+            .bind(row.id)
+            .execute(&pool)
+            .await
+            .expect_err("UPDATE must be refused");
+        assert!(
+            update.to_string().contains("append-only"),
+            "clear update error: {update}"
+        );
+
+        let delete = sqlx::query("DELETE FROM audit_log WHERE id = $1")
+            .bind(row.id)
+            .execute(&pool)
+            .await
+            .expect_err("DELETE must be refused");
+        assert!(
+            delete.to_string().contains("append-only"),
+            "clear delete error: {delete}"
+        );
+
+        let truncate = sqlx::query("TRUNCATE audit_log")
+            .execute(&pool)
+            .await
+            .expect_err("TRUNCATE must be refused");
+        assert!(
+            truncate.to_string().contains("append-only"),
+            "clear truncate error: {truncate}"
+        );
+
+        let (count,): (i64,) = sqlx::query_as("SELECT count(*) FROM audit_log")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1, "the inserted row is intact");
     }
 }

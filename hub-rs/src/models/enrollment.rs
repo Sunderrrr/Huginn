@@ -8,7 +8,7 @@
 
 use chrono::{DateTime, Datelike, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::{PgExecutor, PgPool};
+use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::db::DbError;
@@ -112,6 +112,17 @@ pub async fn create_token(
     pool: &PgPool,
     new: EnrollmentTokenNew,
 ) -> Result<EnrollmentToken, DbError> {
+    let mut tx = pool.begin().await?;
+    let token = create_token_tx(&mut tx, new).await?;
+    tx.commit().await?;
+    Ok(token)
+}
+
+/// Create a token row using the caller's transaction.
+pub async fn create_token_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    new: EnrollmentTokenNew,
+) -> Result<EnrollmentToken, DbError> {
     let now = Utc::now();
     // ttl_seconds == 0 → never expires (parity: datetime(9999, 12, 31, ...)).
     let expires_at = if new.ttl_seconds == 0 {
@@ -136,7 +147,7 @@ pub async fn create_token(
     .bind(now)
     .bind(new.auto_approve)
     .bind(new.install_browser)
-    .fetch_one(pool)
+    .fetch_one(&mut **tx)
     .await?;
     Ok(row)
 }
@@ -179,13 +190,24 @@ pub async fn revoke_token(
     pool: &PgPool,
     token_id: Uuid,
 ) -> Result<Option<EnrollmentToken>, DbError> {
+    let mut tx = pool.begin().await?;
+    let token = revoke_token_tx(&mut tx, token_id).await?;
+    tx.commit().await?;
+    Ok(token)
+}
+
+/// Revoke a token using the caller's transaction.
+pub async fn revoke_token_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    token_id: Uuid,
+) -> Result<Option<EnrollmentToken>, DbError> {
     let row = sqlx::query_as::<_, EnrollmentToken>(&format!(
         "UPDATE enrollment_tokens SET revoked_at = COALESCE(revoked_at, $2), updated_at = $2 \
          WHERE id = $1 RETURNING {TOKEN_COLUMNS}"
     ))
     .bind(token_id)
     .bind(Utc::now())
-    .fetch_optional(pool)
+    .fetch_optional(&mut **tx)
     .await?;
     Ok(row)
 }

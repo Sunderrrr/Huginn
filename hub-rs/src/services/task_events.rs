@@ -47,6 +47,8 @@ use std::time::Duration;
 use tokio::sync::{watch, Notify};
 use tokio::time::Instant;
 
+use crate::services::shutdown::ShutdownSignal;
+
 /// Queue waiters are filed under their VM id and, additionally, under this
 /// broadcast key so broadcast wakes reach everyone; VM ids are UUIDs, so the
 /// key cannot collide.
@@ -305,6 +307,61 @@ impl TaskEvents {
                 break;
             }
             if !waiter.wait(remaining).await {
+                break;
+            }
+            // Re-read the worker's committed row.
+            if let Some(latest) = load().await {
+                task = latest;
+            }
+            if is_terminal(&task) {
+                return Some(task);
+            }
+        }
+        if let Some(latest) = load().await {
+            task = latest;
+        }
+        Some(task)
+    }
+
+    /// Like [`TaskEvents::wait_for_terminal_checked`], but also returns when
+    /// the shared shutdown signal fires (with the last observed row).
+    pub async fn wait_for_terminal_checked_shutdown<T, F, Fut>(
+        self: &Arc<Self>,
+        task_id: &str,
+        timeout: Duration,
+        shutdown: Option<ShutdownSignal>,
+        mut load: F,
+        is_terminal: impl Fn(&T) -> bool,
+    ) -> Option<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Option<T>>,
+    {
+        let waiter = self.subscribe_task(task_id);
+        let mut task = load().await?;
+        if is_terminal(&task) {
+            return Some(task);
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            if shutdown
+                .as_ref()
+                .is_some_and(ShutdownSignal::is_shutting_down)
+            {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let woken = match &shutdown {
+                Some(signal) => tokio::select! {
+                    _ = signal.wait() => None,
+                    woke = waiter.wait(remaining) => Some(woke),
+                },
+                None => Some(waiter.wait(remaining).await),
+            };
+            if !matches!(woken, Some(true)) {
                 break;
             }
             // Re-read the worker's committed row.

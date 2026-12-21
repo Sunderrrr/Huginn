@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::db::DbError;
 
-use super::enums::{ExecMode, TaskStatus, TaskType, UserRole, VMState};
+use super::enums::{ActorType, ExecMode, TaskStatus, TaskType, UserRole, VMState};
 
 /// Internal task authors allowed without a user row.
 pub const INTERNAL_TASK_AUTHORS: &[&str] = &[
@@ -848,8 +848,9 @@ pub async fn create_uninstall_task(
     vm_id: Uuid,
     created_by: impl Into<String>,
 ) -> Result<Task, DbError> {
-    insert_idempotent(
-        pool,
+    let mut tx = pool.begin().await?;
+    let task = insert_idempotent_in(
+        &mut tx,
         TaskNew {
             vm_id,
             task_type: TaskType::Uninstall,
@@ -859,7 +860,9 @@ pub async fn create_uninstall_task(
             idempotency_key: None,
         },
     )
-    .await
+    .await?;
+    tx.commit().await?;
+    Ok(task)
 }
 
 fn schedule_params_match(schedule: &serde_json::Value, task: Option<&serde_json::Value>) -> bool {
@@ -1076,12 +1079,32 @@ async fn task_still_authorized(
     Ok(None)
 }
 
+fn pending_task_expired_reason(max_age_hours: u64) -> String {
+    format!("pending task exceeded max age of {max_age_hours} hours")
+}
+
+/// Atomically hand the oldest PENDING task for this VM to the worker, using
+/// the default pending expiry.
+pub async fn claim_next_task(pool: &PgPool, vm_id: Uuid) -> Result<ClaimResult, DbError> {
+    claim_next_task_with_max_age(
+        pool,
+        vm_id,
+        crate::config::DEFAULT_PENDING_TASK_MAX_AGE_HOURS,
+    )
+    .await
+}
+
 /// Atomically hand the oldest PENDING task for this VM to the worker:
 /// `SELECT ... FOR UPDATE SKIP LOCKED` + status → dispatched (parity with
 /// `tasks_service.claim_next_task`). Lock the VM row first (same order as
 /// revocation), then re-authorize each candidate task; refused tasks are
 /// cancelled and the next one is considered in the same transaction.
-pub async fn claim_next_task(pool: &PgPool, vm_id: Uuid) -> Result<ClaimResult, DbError> {
+/// Pending tasks older than `max_age_hours` are cancelled; `0` disables expiry.
+pub async fn claim_next_task_with_max_age(
+    pool: &PgPool,
+    vm_id: Uuid,
+    max_age_hours: u64,
+) -> Result<ClaimResult, DbError> {
     let mut tx = pool.begin().await?;
     let vm_row: Option<(VMState, ExecMode, bool)> =
         sqlx::query_as("SELECT state, exec_mode, browser_enabled FROM vms WHERE id = $1 FOR SHARE")
@@ -1117,9 +1140,15 @@ pub async fn claim_next_task(pool: &PgPool, vm_id: Uuid) -> Result<ClaimResult, 
             });
         };
         let now = Utc::now();
-        if let Some(reason) =
+        let too_old = max_age_hours > 0
+            && now.signed_duration_since(task.created_at)
+                > chrono::Duration::hours(max_age_hours as i64);
+        let reason = if too_old {
+            Some(pending_task_expired_reason(max_age_hours))
+        } else {
             task_still_authorized(&mut tx, vm_id, exec_mode, browser_enabled, &task).await?
-        {
+        };
+        if let Some(reason) = reason {
             let error = format!("cancelled: {reason}");
             sqlx::query(
                 "UPDATE tasks SET status = 'cancelled'::task_status, finished_at = $2, \
@@ -1530,6 +1559,64 @@ pub async fn sweep_timeouts(pool: &PgPool, cfg: SweepConfig) -> Result<SweepResu
         }
     }
     Ok(out)
+}
+
+/// A pending task cancelled because it waited longer than the configured age.
+#[derive(Debug, Clone)]
+pub struct ExpiredPendingTask {
+    pub id: Uuid,
+    pub vm_id: Uuid,
+    pub reason: String,
+}
+
+/// Cancel pending tasks older than `max_age_hours` and record one
+/// `task_cancelled` audit entry each in the same transaction. `0` disables it.
+pub async fn sweep_pending_tasks(
+    pool: &PgPool,
+    max_age_hours: u64,
+) -> Result<Vec<ExpiredPendingTask>, DbError> {
+    if max_age_hours == 0 {
+        return Ok(Vec::new());
+    }
+    let now = Utc::now();
+    let cutoff = now - chrono::Duration::hours(max_age_hours as i64);
+    let reason = pending_task_expired_reason(max_age_hours);
+    let error = format!("cancelled: {reason}");
+    let mut tx = pool.begin().await?;
+    // Lock order: tasks first, then the audit advisory lock (taken last).
+    let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "UPDATE tasks SET status = 'cancelled'::task_status, finished_at = $2, \
+         updated_at = $2, error = $3 \
+         WHERE status = 'pending'::task_status AND created_at < $1 \
+         RETURNING id, vm_id",
+    )
+    .bind(cutoff)
+    .bind(now)
+    .bind(&error)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let mut expired = Vec::with_capacity(rows.len());
+    for (id, vm_id) in rows {
+        let mut entry =
+            crate::models::audit::AuditNew::new(ActorType::System, "system", "task_cancelled");
+        entry.vm_id = Some(vm_id);
+        entry.detail = serde_json::json!({
+            "task_id": id.to_string(),
+            "reason": reason,
+        });
+        crate::models::audit::append_chained_on(&mut tx, entry).await?;
+        expired.push(ExpiredPendingTask {
+            id,
+            vm_id,
+            reason: reason.clone(),
+        });
+    }
+    tx.commit().await?;
+    if !expired.is_empty() {
+        crate::services::audit_anchor::notify_if_sensitive("task_cancelled");
+    }
+    Ok(expired)
 }
 
 #[cfg(test)]
@@ -1961,5 +2048,125 @@ mod tests {
                 .await
                 .unwrap_err();
         assert!(err.to_string().contains("64 hex"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn expired_pending_tasks_are_swept_and_refused_at_claim() {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let _guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = crate::db::connect(&url, 4).await.expect("connect");
+        sqlx::query("DROP SCHEMA public CASCADE")
+            .execute(&pool)
+            .await
+            .expect("drop schema");
+        sqlx::query("CREATE SCHEMA public")
+            .execute(&pool)
+            .await
+            .expect("create schema");
+        crate::db::run_migrations(&pool).await.expect("migrations");
+
+        let make_vm = |name: &str| {
+            let pool = pool.clone();
+            let name = name.to_owned();
+            async move {
+                let vm = crate::models::vm::create(
+                    &pool,
+                    crate::models::vm::VmNew::new(name, crate::models::enums::WorkerArch::Amd64),
+                )
+                .await
+                .unwrap();
+                crate::models::vm::approve(&pool, vm.id, None)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+        };
+        let vm = make_vm("vm-pending-expiry").await;
+        let make_task = |vm_id: Uuid, old: bool| {
+            let pool = pool.clone();
+            async move {
+                let task = create_action_task(
+                    &pool,
+                    ActionTaskNew {
+                        vm_id,
+                        action_name: "status".into(),
+                        params: serde_json::json!({}),
+                        timeout_seconds: 60,
+                        created_by: "system".into(),
+                        idempotency_key: None,
+                    },
+                )
+                .await
+                .unwrap();
+                if old {
+                    sqlx::query(
+                        "UPDATE tasks SET created_at = now() - interval '48 hours' WHERE id = $1",
+                    )
+                    .bind(task.id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                }
+                task
+            }
+        };
+
+        let old = make_task(vm.id, true).await;
+        let recent = make_task(vm.id, false).await;
+        let expired = sweep_pending_tasks(&pool, 24).await.unwrap();
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].id, old.id);
+        assert!(!expired[0].reason.is_empty());
+        let (old_status, old_error): (TaskStatus, Option<String>) =
+            sqlx::query_as("SELECT status, error FROM tasks WHERE id = $1")
+                .bind(old.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(old_status, TaskStatus::Cancelled);
+        assert!(old_error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("cancelled: ")));
+        let (recent_status,): (TaskStatus,) =
+            sqlx::query_as("SELECT status FROM tasks WHERE id = $1")
+                .bind(recent.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(recent_status, TaskStatus::Pending);
+        let (audit_count, audit_task, audit_reason): (i64, String, String) = sqlx::query_as(
+            "SELECT count(*), min(detail->>'task_id'), min(detail->>'reason') \
+             FROM audit_log WHERE event_type = 'task_cancelled'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(audit_count, 1);
+        assert_eq!(audit_task, old.id.to_string());
+        assert!(!audit_reason.is_empty());
+
+        // Claim refuses a too-old task even before the sweeper has run.
+        let old_claim = make_task(vm.id, true).await;
+        let claimed = claim_next_task_with_max_age(&pool, vm.id, 24)
+            .await
+            .unwrap();
+        assert_eq!(claimed.cancelled.len(), 1);
+        assert_eq!(claimed.cancelled[0].id, old_claim.id);
+        assert_eq!(claimed.task.map(|t| t.id), Some(recent.id));
+
+        // 0 disables both the sweeper and the claim expiry.
+        let other_vm = make_vm("vm-pending-disabled").await;
+        let kept = make_task(other_vm.id, true).await;
+        assert!(sweep_pending_tasks(&pool, 0).await.unwrap().is_empty());
+        let still = get_by_id(&pool, kept.id).await.unwrap().unwrap();
+        assert_eq!(still.status, TaskStatus::Pending);
+        let claimed = claim_next_task_with_max_age(&pool, other_vm.id, 0)
+            .await
+            .unwrap();
+        assert!(claimed.cancelled.is_empty());
+        assert_eq!(claimed.task.map(|t| t.id), Some(kept.id));
     }
 }

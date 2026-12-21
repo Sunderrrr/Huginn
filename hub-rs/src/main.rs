@@ -238,12 +238,16 @@ async fn main() {
     let events = TaskEvents::new();
     // One SSE bus shared by worker results and the sweeper.
     let bus = Arc::new(EventBus::new_default());
+    // One shutdown signal shared by SSE streams and long-polls.
+    let shutdown = services::shutdown::Shutdown::new();
 
-    let worker_state =
+    let mut worker_state =
         WorkerState::with_events(pool.clone(), config.clone(), events.clone(), bus.clone());
+    worker_state.shutdown = shutdown.clone();
     let auth_state = AuthState::new(pool.clone(), config.clone());
-    let fleet_state =
+    let mut fleet_state =
         FleetState::with_events(pool.clone(), config.clone(), events.clone(), bus.clone());
+    fleet_state.shutdown = shutdown.clone();
     let admin_state = AdminState::new(pool.clone(), config.clone());
 
     // Prometheus metrics: one registry, exposed at GET /metrics, fed by the
@@ -276,6 +280,16 @@ async fn main() {
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     tracing::info!("huginn-hub listening on {addr}");
     let listener = tokio::net::TcpListener::bind(addr).await.expect("bind");
+    let shutdown_for_signal = shutdown.clone();
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        shutdown_for_signal.trigger();
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        tracing::error!("graceful shutdown timed out after 8s; forcing exit");
+        eprintln!("huginn-hub: graceful shutdown timed out after 8s, forcing exit");
+        std::process::exit(0);
+    });
+    let shutdown_for_server = shutdown.clone();
     // `into_make_service_with_connect_info` feeds `ConnectInfo<SocketAddr>` to
     // the extractors — without it every `client_ip` (audit source_ip) is None.
     axum::serve(
@@ -283,9 +297,12 @@ async fn main() {
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     // Graceful shutdown: on SIGTERM/SIGINT stop accepting, let in-flight
-    // requests (worker long-polls included) finish, then exit — instead of
-    // cutting every connection at deploy time.
-    .with_graceful_shutdown(shutdown_signal())
+    // requests finish (SSE streams close and long-polls return null through
+    // the shared shutdown signal), then exit. The 8 s bound above below the
+    // default 10 s container stop timeout forces the exit if a request hangs.
+    .with_graceful_shutdown(async move {
+        shutdown_for_server.wait().await;
+    })
     .await
     .expect("serve");
 }
@@ -449,6 +466,20 @@ async fn sweeper(pool: sqlx::PgPool, config: Config, events: Arc<TaskEvents>, bu
                 }
             })
             .await;
+        }
+
+        // 1b. Pending tasks older than HUGINN_PENDING_TASK_MAX_AGE_HOURS
+        // are cancelled with an audit entry (0 disables the expiry).
+        match models::task::sweep_pending_tasks(&pool, config.pending_task_max_age_hours).await {
+            Ok(expired) => {
+                for task in &expired {
+                    events.notify(&task.id.to_string());
+                }
+                if !expired.is_empty() {
+                    bus.publish_hint("tasks");
+                }
+            }
+            Err(e) => tracing::warn!("sweep_pending_tasks failed: {e}"),
         }
 
         // 2. Active VMs without a fresh heartbeat → offline (+ dashboard hint).

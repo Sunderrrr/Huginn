@@ -217,9 +217,14 @@ infrastructure: lock down the hub, use TLS, and keep the audit log.
   and the row's fields, and rows written since migration 0013 (hash version 2)
   also commit to their timestamp and hash version. Rows written before that
   migration do not protect their timestamp. The application has no update or
-  delete path. `GET /api/audit/verify` checks the chain, the row count and its
-  head, stored in `audit_chain_head`. Logins, enrollments, approvals,
-  executions, mode toggles and updates are recorded.
+  delete path. Migration 0018 also installs database triggers that reject an
+  `UPDATE` or `DELETE` on a row and a `TRUNCATE` of `audit_log`, so direct
+  tampering is refused by PostgreSQL. The database owner can still disable
+  those triggers, for example with `ALTER TABLE audit_log DISABLE TRIGGER`, so
+  this is a defence in depth and not a guarantee against a superuser.
+  `GET /api/audit/verify` checks the chain, the row count and its head, stored
+  in `audit_chain_head`. Logins, enrollments, approvals, executions, mode
+  toggles and updates are recorded.
 - **Anchors.** Every 15 minutes, and within 5 seconds after a sensitive event,
   the hub prints `huginn-audit-anchor v=1 rows=<n> last_id=<id> head=<hash>
   at=<RFC3339>` to its standard output. An anchor protects the chain only if it

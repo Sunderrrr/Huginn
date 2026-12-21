@@ -3,7 +3,7 @@
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::db::DbError;
@@ -159,8 +159,24 @@ impl CandidateRow {
 /// Create a token row, copying the owner's `credential_epoch` atomically in
 /// the INSERT ... SELECT and setting `expires_at` from `expires_in_days`.
 pub async fn create(pool: &PgPool, new: McpTokenNew) -> Result<McpToken, DbError> {
+    let mut tx = pool.begin().await?;
+    let token = create_tx(&mut tx, new).await?;
+    tx.commit().await?;
+    Ok(token)
+}
+
+/// Create a token using the caller's transaction. The owner row is locked
+/// first, then the token is inserted (lock order user then token, audit last).
+pub async fn create_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    new: McpTokenNew,
+) -> Result<McpToken, DbError> {
     let now = Utc::now();
     let expires_at = now + Duration::days(new.expires_in_days);
+    sqlx::query("SELECT id FROM users WHERE id = $1 FOR SHARE")
+        .bind(new.user_id)
+        .fetch_optional(&mut **tx)
+        .await?;
     let row = sqlx::query_as::<_, McpToken>(&format!(
         "INSERT INTO mcp_tokens (id, user_id, token_hash, name, last_used_at, revoked_at, \
          created_at, updated_at, allowed_ip, credential_epoch, expires_at) \
@@ -175,7 +191,7 @@ pub async fn create(pool: &PgPool, new: McpTokenNew) -> Result<McpToken, DbError
     .bind(now)
     .bind(&new.allowed_ip)
     .bind(expires_at)
-    .fetch_one(pool)
+    .fetch_one(&mut **tx)
     .await?;
     Ok(row)
 }
@@ -300,6 +316,23 @@ pub async fn set_rate_profile(
 /// Revoke a token the caller owns. False when not found / not owned / already
 /// revoked (parity with `mcp_tokens.revoke`).
 pub async fn revoke(pool: &PgPool, token_id: Uuid, user_id: Uuid) -> Result<bool, DbError> {
+    let mut tx = pool.begin().await?;
+    let revoked = revoke_tx(&mut tx, token_id, user_id).await?;
+    tx.commit().await?;
+    Ok(revoked)
+}
+
+/// Revoke a token using the caller's transaction. Locks the owner row before
+/// the token update (lock order user then token, audit last).
+pub async fn revoke_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    token_id: Uuid,
+    user_id: Uuid,
+) -> Result<bool, DbError> {
+    sqlx::query("SELECT id FROM users WHERE id = $1 FOR SHARE")
+        .bind(user_id)
+        .fetch_optional(&mut **tx)
+        .await?;
     let res = sqlx::query(
         "UPDATE mcp_tokens SET revoked_at = $3, updated_at = $3 \
          WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL",
@@ -307,7 +340,7 @@ pub async fn revoke(pool: &PgPool, token_id: Uuid, user_id: Uuid) -> Result<bool
     .bind(token_id)
     .bind(user_id)
     .bind(Utc::now())
-    .execute(pool)
+    .execute(&mut **tx)
     .await?;
     Ok(res.rows_affected() == 1)
 }

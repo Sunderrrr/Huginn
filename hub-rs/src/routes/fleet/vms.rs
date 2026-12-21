@@ -302,7 +302,8 @@ async fn approve_vm(
     let was_pending = vm.state == VMState::Pending;
 
     let approved_by = principal.user.as_ref().map(|user| user.id);
-    let vm = vm::approve(&state.pool, vm.id, approved_by)
+    let mut tx = state.pool.begin().await.map_err(|e| db_err(e.into()))?;
+    let vm = vm::approve_tx(&mut tx, vm.id, approved_by)
         .await
         .map_err(vm_state_err)?
         .ok_or_else(|| ApiError::not_found("VM not found"))?;
@@ -310,7 +311,11 @@ async fn approve_vm(
     let mut new = entry(principal.actor_type, &principal.actor_id, "approve");
     new.vm_id = Some(vm.id);
     new.source_ip = ip;
-    record(&state.pool, new).await.map_err(db_err)?;
+    let audit = crate::models::audit::append_chained_on(&mut tx, new)
+        .await
+        .map_err(db_err)?;
+    tx.commit().await.map_err(|e| db_err(e.into()))?;
+    crate::services::audit_anchor::notify_if_sensitive(&audit.event_type);
 
     // On the pending→active transition, queue a status + metrics refresh so the
     // dashboard shows live telemetry as soon as the worker next polls — no
@@ -352,7 +357,8 @@ async fn set_exec_mode(
     let body = body.map_err(super::map_json_rejection)?.0;
     let vm = load_vm(&state, vm_id).await?;
 
-    let vm = vm::set_exec_mode(&state.pool, vm.id, body.exec_mode)
+    let mut tx = state.pool.begin().await.map_err(|e| db_err(e.into()))?;
+    let vm = vm::set_exec_mode_tx(&mut tx, vm.id, body.exec_mode)
         .await
         .map_err(vm_state_err)?
         .ok_or_else(|| ApiError::not_found("VM not found"))?;
@@ -369,7 +375,11 @@ async fn set_exec_mode(
         "unrestricted": body.exec_mode == ExecMode::Unrestricted,
     });
     new.source_ip = ip;
-    record(&state.pool, new).await.map_err(db_err)?;
+    let audit = crate::models::audit::append_chained_on(&mut tx, new)
+        .await
+        .map_err(db_err)?;
+    tx.commit().await.map_err(|e| db_err(e.into()))?;
+    crate::services::audit_anchor::notify_if_sensitive(&audit.event_type);
     Ok(Json(VMOut::from_row(&vm)))
 }
 
@@ -391,7 +401,8 @@ async fn set_browser_enabled(
     let body = body.map_err(super::map_json_rejection)?.0;
     let vm = load_vm(&state, vm_id).await?;
 
-    let vm = vm::set_browser_enabled(&state.pool, vm.id, body.enabled)
+    let mut tx = state.pool.begin().await.map_err(|e| db_err(e.into()))?;
+    let vm = vm::set_browser_enabled_tx(&mut tx, vm.id, body.enabled)
         .await
         .map_err(vm_state_err)?
         .ok_or_else(|| ApiError::not_found("VM not found"))?;
@@ -402,7 +413,11 @@ async fn set_browser_enabled(
     new.vm_id = Some(vm.id);
     new.detail = serde_json::json!({ "enabled": body.enabled });
     new.source_ip = ip;
-    record(&state.pool, new).await.map_err(db_err)?;
+    let audit = crate::models::audit::append_chained_on(&mut tx, new)
+        .await
+        .map_err(db_err)?;
+    tx.commit().await.map_err(|e| db_err(e.into()))?;
+    crate::services::audit_anchor::notify_if_sensitive(&audit.event_type);
     Ok(Json(VMOut::from_row(&vm)))
 }
 
@@ -457,16 +472,11 @@ async fn revoke_vm(
     }
 
     // Proceed with revocation regardless of the uninstall outcome.
-    let outcome = vm::revoke(&state.pool, vm.id)
+    let mut tx = state.pool.begin().await.map_err(|e| db_err(e.into()))?;
+    let outcome = vm::revoke_tx(&mut tx, vm.id)
         .await
         .map_err(db_err)?
         .ok_or_else(|| ApiError::not_found("VM not found"))?;
-    for task_id in &outcome.cancelled_task_ids {
-        state.events.notify(&task_id.to_string());
-    }
-    if !outcome.cancelled_task_ids.is_empty() {
-        state.bus.publish_hint("tasks");
-    }
     let vm = outcome.vm;
 
     let mut new = entry(principal.actor_type, &principal.actor_id, "revoke");
@@ -480,7 +490,17 @@ async fn revoke_vm(
     }
     new.detail = detail;
     new.source_ip = ip;
-    record(&state.pool, new).await.map_err(db_err)?;
+    let audit = crate::models::audit::append_chained_on(&mut tx, new)
+        .await
+        .map_err(db_err)?;
+    tx.commit().await.map_err(|e| db_err(e.into()))?;
+    crate::services::audit_anchor::notify_if_sensitive(&audit.event_type);
+    for task_id in &outcome.cancelled_task_ids {
+        state.events.notify(&task_id.to_string());
+    }
+    if !outcome.cancelled_task_ids.is_empty() {
+        state.bus.publish_hint("tasks");
+    }
     Ok(Json(VMOut::from_row(&vm)))
 }
 
@@ -496,14 +516,19 @@ async fn delete_vm(
     let vm = load_vm(&state, vm_id).await?;
     let name = vm.name.clone();
 
-    vm::delete(&state.pool, vm.id).await.map_err(vm_state_err)?;
+    let mut tx = state.pool.begin().await.map_err(|e| db_err(e.into()))?;
+    vm::delete_tx(&mut tx, vm.id).await.map_err(vm_state_err)?;
     // Record after the VM row is gone — the audit log keeps its own copy of the
     // id and the name, so the VM's history survives the deletion.
     let mut new = entry(principal.actor_type, &principal.actor_id, "vm_deleted");
     new.vm_id = Some(vm_id);
     new.detail = serde_json::json!({ "name": name });
     new.source_ip = ip;
-    record(&state.pool, new).await.map_err(db_err)?;
+    let audit = crate::models::audit::append_chained_on(&mut tx, new)
+        .await
+        .map_err(db_err)?;
+    tx.commit().await.map_err(|e| db_err(e.into()))?;
+    crate::services::audit_anchor::notify_if_sensitive(&audit.event_type);
     Ok(StatusCode::NO_CONTENT)
 }
 

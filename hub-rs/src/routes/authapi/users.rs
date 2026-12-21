@@ -307,20 +307,22 @@ async fn update_user(
         ));
     }
     let (patch, detail) = user_update_effect(&user, &body);
+    let source_ip = client_ip(&headers, &state.config, peer_addr(peer));
     let user = crate::models::user::update_in_tx(&mut tx, user.id, patch)
         .await
         .map_err(db_err)?
         .unwrap_or(user);
-    tx.commit().await.map_err(|e| db_err(e.into()))?;
     if let Some(detail) = detail {
         let mut new = AuditNew::new(ActorType::User, principal.actor_id.clone(), "user_updated");
         new.detail = detail;
-        record_audit(
-            &state,
-            new,
-            client_ip(&headers, &state.config, peer_addr(peer)),
-        )
-        .await?;
+        new.source_ip = source_ip;
+        let audit = crate::models::audit::append_chained_on(&mut tx, new)
+            .await
+            .map_err(db_err)?;
+        tx.commit().await.map_err(|e| db_err(e.into()))?;
+        crate::services::audit_anchor::notify_if_sensitive(&audit.event_type);
+    } else {
+        tx.commit().await.map_err(|e| db_err(e.into()))?;
     }
     Ok(Json(user_out_vms_only(&state, &user).await?))
 }
@@ -352,6 +354,7 @@ async fn deactivate_user(
             "cannot demote/deactivate the last admin",
         ));
     }
+    let source_ip = client_ip(&headers, &state.config, peer_addr(peer));
     crate::models::user::update_in_tx(
         &mut tx,
         user.id,
@@ -362,19 +365,18 @@ async fn deactivate_user(
     )
     .await
     .map_err(db_err)?;
-    tx.commit().await.map_err(|e| db_err(e.into()))?;
     let mut new = AuditNew::new(
         ActorType::User,
         principal.actor_id.clone(),
         "user_deactivated",
     );
     new.detail = serde_json::json!({"user_id": user_id.to_string()});
-    record_audit(
-        &state,
-        new,
-        client_ip(&headers, &state.config, peer_addr(peer)),
-    )
-    .await?;
+    new.source_ip = source_ip;
+    let audit = crate::models::audit::append_chained_on(&mut tx, new)
+        .await
+        .map_err(db_err)?;
+    tx.commit().await.map_err(|e| db_err(e.into()))?;
+    crate::services::audit_anchor::notify_if_sensitive(&audit.event_type);
     Ok(StatusCode::NO_CONTENT)
 }
 

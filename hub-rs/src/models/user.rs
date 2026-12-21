@@ -3,7 +3,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::db::DbError;
@@ -217,6 +217,15 @@ pub async fn update_in_tx(
     patch: UserPatch,
 ) -> Result<Option<User>, DbError> {
     update_with_executor(&mut **tx, id, patch).await
+}
+
+/// Alias of [`update_in_tx`] kept for callers using the `_tx` naming.
+pub async fn update_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    patch: UserPatch,
+) -> Result<Option<User>, DbError> {
+    update_in_tx(tx, id, patch).await
 }
 
 async fn update_with_executor<'e, E>(

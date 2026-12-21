@@ -1716,6 +1716,121 @@ mod tests {
         drop(guard);
     }
 
+    #[tokio::test]
+    async fn failed_audit_rolls_back_the_created_task() {
+        use crate::models::{user, vm, UserRole};
+
+        let Some((pool, guard)) = fresh_test_pool().await else {
+            return;
+        };
+        let state = FleetState::new(pool.clone(), crate::config::Config::default());
+        let app = crate::routes::fleet::router(state.clone());
+        let admin = user::create(
+            &pool,
+            user::UserNew {
+                username: "admin-audit-fail".into(),
+                password_hash: Some("h".into()),
+                role: UserRole::Admin,
+                is_active: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let vm = vm::create(
+            &pool,
+            crate::models::vm::VmNew::new("vm-audit-fail", crate::models::WorkerArch::Amd64),
+        )
+        .await
+        .unwrap();
+        vm::approve(&pool, vm.id, None).await.unwrap().unwrap();
+        let token = jwt_for(&state, &admin);
+
+        // Make the audit append fail after the task insert would have run.
+        sqlx::query("ALTER TABLE audit_log RENAME TO audit_log_off")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let response = tower::ServiceExt::oneshot(
+            app,
+            post_jwt(
+                format!("/api/vms/{}/actions", vm.id),
+                json!({"action": "status"}),
+                &token,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let (tasks,): (i64,) = sqlx::query_as("SELECT count(*) FROM tasks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(tasks, 0, "the task must be rolled back when audit fails");
+
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn parallel_actions_do_not_deadlock() {
+        use crate::models::{user, vm, UserRole};
+
+        let Some((pool, guard)) = fresh_test_pool().await else {
+            return;
+        };
+        let state = FleetState::new(pool.clone(), crate::config::Config::default());
+        let app = crate::routes::fleet::router(state.clone());
+        let admin = user::create(
+            &pool,
+            user::UserNew {
+                username: "admin-parallel".into(),
+                password_hash: Some("h".into()),
+                role: UserRole::Admin,
+                is_active: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let vm = vm::create(
+            &pool,
+            crate::models::vm::VmNew::new("vm-parallel", crate::models::WorkerArch::Amd64),
+        )
+        .await
+        .unwrap();
+        vm::approve(&pool, vm.id, None).await.unwrap().unwrap();
+        let token = jwt_for(&state, &admin);
+        let uri = format!("/api/vms/{}/actions", vm.id);
+
+        let (one, two) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                tower::ServiceExt::oneshot(
+                    app.clone(),
+                    post_jwt(uri.clone(), json!({"action": "status"}), &token),
+                ),
+                tower::ServiceExt::oneshot(
+                    app.clone(),
+                    post_jwt(uri.clone(), json!({"action": "metrics"}), &token),
+                ),
+            )
+        })
+        .await
+        .expect("parallel actions must not deadlock");
+        assert_eq!(one.unwrap().status(), StatusCode::ACCEPTED);
+        assert_eq!(two.unwrap().status(), StatusCode::ACCEPTED);
+        let (tasks, audits): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM tasks), \
+                    (SELECT count(*) FROM audit_log WHERE event_type = 'execute_action')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(tasks, 2);
+        assert_eq!(audits, 2);
+
+        drop(guard);
+    }
+
     #[test]
     fn action_request_bounds_match_pydantic() {
         let ok = ActionRequest {

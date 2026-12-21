@@ -105,6 +105,11 @@ header.
 - **Notifications**: Discord notifications escape VM-controlled fields as
   markdown and send with mentions disabled. A task notification fires once per
   real task transition, even if a worker replays its result.
+- **Shutdown**: SIGTERM stops accepting connections, closes SSE streams and
+  returns `null` from long-polls. The hub waits at most 8 seconds for remaining
+  requests, then logs a message and exits.
+- **Stale pending tasks**: `HUGINN_PENDING_TASK_MAX_AGE_HOURS` (24 by default,
+  0 disables) cancels queued tasks that were waiting for an offline VM.
 
 Upgrades: re-run the same `docker compose … up -d --build` (the hub re-applies
 migrations on start).

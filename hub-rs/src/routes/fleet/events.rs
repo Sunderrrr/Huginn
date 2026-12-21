@@ -177,7 +177,21 @@ pub struct SseStream {
 impl SseStream {
     /// Subscribe to `bus` and start pumping frames every `keepalive` idle.
     pub fn start(bus: &EventBus, keepalive: Duration) -> Self {
-        Self::start_inner(bus, keepalive, None, None, None)
+        Self::start_with_shutdown(
+            bus,
+            keepalive,
+            crate::services::shutdown::Shutdown::new().subscribe(),
+        )
+    }
+
+    /// Like [`SseStream::start`], but ends the stream when the shared shutdown
+    /// signal fires so a graceful server stop does not wait on open streams.
+    pub fn start_with_shutdown(
+        bus: &EventBus,
+        keepalive: Duration,
+        shutdown: crate::services::shutdown::ShutdownSignal,
+    ) -> Self {
+        Self::start_inner(bus, keepalive, None, None, None, shutdown)
     }
 
     /// Start a limited stream that re-checks its authorization every
@@ -193,6 +207,29 @@ impl SseStream {
         F: Fn() -> Fut + Send + 'static,
         Fut: Future<Output = bool> + Send + 'static,
     {
+        Self::start_limited_with_shutdown(
+            bus,
+            keepalive,
+            permit,
+            recheck,
+            revalidate,
+            crate::services::shutdown::Shutdown::new().subscribe(),
+        )
+    }
+
+    /// Limited stream that also stops on the shared shutdown signal.
+    pub fn start_limited_with_shutdown<F, Fut>(
+        bus: &EventBus,
+        keepalive: Duration,
+        permit: StreamPermit,
+        recheck: Duration,
+        revalidate: F,
+        shutdown: crate::services::shutdown::ShutdownSignal,
+    ) -> Self
+    where
+        F: Fn() -> Fut + Send + 'static,
+        Fut: Future<Output = bool> + Send + 'static,
+    {
         let revalidator: Revalidator = Box::new(move || Box::pin(revalidate()));
         Self::start_inner(
             bus,
@@ -200,6 +237,7 @@ impl SseStream {
             Some(permit),
             Some(recheck),
             Some(revalidator),
+            shutdown,
         )
     }
 
@@ -209,20 +247,22 @@ impl SseStream {
         permit: Option<StreamPermit>,
         recheck: Option<Duration>,
         revalidate: Option<Revalidator>,
+        shutdown: crate::services::shutdown::ShutdownSignal,
     ) -> Self {
         let (tx, rx) = mpsc::channel(8);
         let mut subscription = bus.subscribe();
         tokio::spawn(async move {
-            if tx.send(connected_frame()).await.is_err() {
+            if !send_frame(&tx, &shutdown, connected_frame()).await {
                 return;
             }
             let mut recheck_at = recheck.map(|d| tokio::time::Instant::now() + d);
             loop {
                 tokio::select! {
                     _ = tx.closed() => break,
+                    _ = shutdown.wait() => break,
                     event = subscription.recv() => match event {
                         Ok(event) => {
-                            if tx.send(data_frame(&event)).await.is_err() {
+                            if !send_frame(&tx, &shutdown, data_frame(&event)).await {
                                 break;
                             }
                         }
@@ -232,7 +272,7 @@ impl SseStream {
                         Err(broadcast::error::RecvError::Closed) => break,
                     },
                     _ = tokio::time::sleep(keepalive) => {
-                        if tx.send(keepalive_frame()).await.is_err() {
+                        if !send_frame(&tx, &shutdown, keepalive_frame()).await {
                             break;
                         }
                     }
@@ -256,6 +296,17 @@ impl SseStream {
             }
         });
         Self { rx, permit }
+    }
+}
+
+async fn send_frame(
+    tx: &mpsc::Sender<Bytes>,
+    shutdown: &crate::services::shutdown::ShutdownSignal,
+    frame: Bytes,
+) -> bool {
+    tokio::select! {
+        _ = shutdown.wait() => false,
+        result = tx.send(frame) => result.is_ok(),
     }
 }
 
@@ -314,12 +365,13 @@ async fn events_stream(
         let ip = recheck_ip.clone();
         async move { authenticate(&state, &headers, ip.as_deref()).await.is_ok() }
     };
-    let stream = SseStream::start_limited(
+    let stream = SseStream::start_limited_with_shutdown(
         &state.bus,
         Duration::from_secs_f64(KEEPALIVE_SECONDS),
         permit,
         state.stream_recheck_interval,
         revalidate,
+        state.shutdown.subscribe(),
     );
     let mut response_headers = HeaderMap::new();
     response_headers.insert(
@@ -412,6 +464,20 @@ mod tests {
                 .any(|f| f.contains(&format!("\"n\": {}", QUEUE_MAXSIZE as u64 + 4))),
             "the most recent hint is retained: {seen:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn stream_ends_on_the_shared_shutdown_signal() {
+        let bus = EventBus::new_default();
+        let shutdown = crate::services::shutdown::Shutdown::new();
+        let mut stream =
+            SseStream::start_with_shutdown(&bus, Duration::from_secs(60), shutdown.subscribe());
+        assert_eq!(next_frame(&mut stream).await, ": connected\n\n");
+        shutdown.trigger();
+        let ended = tokio::time::timeout(Duration::from_secs(1), stream.next())
+            .await
+            .expect("the open SSE stream must close promptly on shutdown");
+        assert!(ended.is_none(), "the stream ends after shutdown");
     }
 
     #[tokio::test]
