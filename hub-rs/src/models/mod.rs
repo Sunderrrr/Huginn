@@ -322,8 +322,23 @@ mod live_tests {
         )
         .await
         .unwrap();
-        // idempotent replay returns the same row
+        // idempotent replay with the same content returns the same row
         let a2 = task::create_action_task(
+            &pool,
+            task::ActionTaskNew {
+                vm_id: v.id,
+                action_name: "status".into(),
+                params: serde_json::json!({"x": "1"}),
+                timeout_seconds: 60,
+                created_by: author.clone(),
+                idempotency_key: Some(format!("key-{k}")),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(a1.id, a2.id);
+        // the same key with different content is a conflict
+        let conflict = task::create_action_task(
             &pool,
             task::ActionTaskNew {
                 vm_id: v.id,
@@ -335,12 +350,17 @@ mod live_tests {
             },
         )
         .await
-        .unwrap();
-        assert_eq!(a1.id, a2.id);
-        assert!(task::find_idempotent(&pool, v.id, &format!("key-{k}"))
-            .await
-            .unwrap()
-            .is_some());
+        .unwrap_err();
+        assert!(
+            matches!(&conflict, crate::db::DbError::Conflict(m) if m.contains("idempotency_key")),
+            "{conflict:?}"
+        );
+        assert!(
+            task::find_idempotent(&pool, v.id, &author, &format!("key-{k}"))
+                .await
+                .unwrap()
+                .is_some()
+        );
 
         let sweepable = task::create_action_task(
             &pool,

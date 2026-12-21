@@ -214,25 +214,24 @@ fn authority_host(url: &str) -> Option<&str> {
 /// (what the tests exercise — the loopback test uses the shared IP-parsing
 /// helper `crate::services::is_loopback_host`, L-1: `127.evil.com` is a DNS
 /// name, not an IP, and the old `starts_with("127.")` check would have
-/// tolerated it). Returns the URL unchanged on success.
+/// tolerated it). The URL is parsed with the `url` crate so a trailing dot,
+/// upper case or a numeric IPv4 spelling is compared in canonical form.
 fn check_webhook_url(url: &str) -> Result<&str, RejectReason> {
-    let Some((scheme, host)) = url
-        .split_once("://")
-        .and_then(|(s, _)| authority_host(url).map(|h| (s, h)))
-    else {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
         return Err(RejectReason::NotAUrl);
     };
-    if scheme.eq_ignore_ascii_case("https") {
-        return Ok(url);
+    match parsed.scheme() {
+        "https" => Ok(url),
+        "http" => {
+            let host = parsed.host_str().unwrap_or_default().trim_end_matches('.');
+            if crate::services::is_loopback_host(host) {
+                Ok(url)
+            } else {
+                Err(RejectReason::InsecureHttp)
+            }
+        }
+        _ => Err(RejectReason::UnsupportedScheme),
     }
-    if scheme.eq_ignore_ascii_case("http") {
-        return if crate::services::is_loopback_host(host) {
-            Ok(url)
-        } else {
-            Err(RejectReason::InsecureHttp)
-        };
-    }
-    Err(RejectReason::UnsupportedScheme)
 }
 
 /// Safe URL label for logs: `scheme://host` only — never the path or query,
@@ -343,6 +342,24 @@ mod tests {
         assert_eq!(
             check_webhook_url("discord.com/api/webhooks/1/tok"),
             Err(RejectReason::NotAUrl)
+        );
+    }
+
+    #[test]
+    fn webhook_urls_are_checked_in_canonical_form() {
+        for ok in [
+            "http://0177.0.0.1:9999/hook",
+            "http://0x7f000001:9999/hook",
+            "http://2130706433:9999/hook",
+            "http://127.0.0.1.:9999/hook",
+            "http://LOCALHOST.:9999/hook",
+        ] {
+            assert!(check_webhook_url(ok).is_ok(), "{ok} must be loopback");
+        }
+        assert_eq!(
+            check_webhook_url("http://012.0.0.1:9999/hook"),
+            Err(RejectReason::InsecureHttp),
+            "octal 012 is 10.0.0.1, not loopback"
         );
     }
 

@@ -38,6 +38,21 @@ pub async fn record(pool: &sqlx::PgPool, new: AuditNew) -> Result<AuditLog, DbEr
     audit::append_chained(pool, new).await
 }
 
+/// Append one audit entry inside the caller's transaction so the domain change
+/// and its audit trail commit together. Call [`notify_committed`] after commit.
+pub async fn record_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    new: AuditNew,
+) -> Result<AuditLog, DbError> {
+    audit::append_chained_on(tx, new).await
+}
+
+/// Fire the sensitive-event anchor notification after the transaction
+/// carrying `row` committed.
+pub fn notify_committed(row: &AuditLog) {
+    crate::services::audit_anchor::notify_if_sensitive(&row.event_type);
+}
+
 /// Verify the persisted chain and report whether it is intact.
 pub async fn verify_chain(pool: &sqlx::PgPool) -> Result<bool, DbError> {
     Ok(audit::verify_chain_report(pool).await?.intact)

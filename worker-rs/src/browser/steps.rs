@@ -245,10 +245,30 @@ fn parse_step(idx: usize, step: &Value) -> Result<BrowserStep, String> {
             Ok(())
         }
     };
+    let require_chars = |name: &str, value: &str, max: usize| -> Result<(), String> {
+        if value.is_empty() {
+            Err(format!("step {position} {action} requires {name}"))
+        } else if value.chars().count() > max {
+            Err(format!(
+                "step {position} {action} {name} exceeds {max} chars"
+            ))
+        } else {
+            Ok(())
+        }
+    };
     let opt_len = |name: &str, value: &str, max: usize| -> Result<(), String> {
         if value.len() > max {
             Err(format!(
                 "step {position} {action} {name} exceeds {max} bytes"
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    let opt_chars = |name: &str, value: &str, max: usize| -> Result<(), String> {
+        if value.chars().count() > max {
+            Err(format!(
+                "step {position} {action} {name} exceeds {max} chars"
             ))
         } else {
             Ok(())
@@ -270,15 +290,17 @@ fn parse_step(idx: usize, step: &Value) -> Result<BrowserStep, String> {
         }
         "click" => {
             let selector = field_str("selector").unwrap_or("");
-            require_len("selector", selector, MAX_SELECTOR)?;
+            require_chars("selector", selector, MAX_SELECTOR)?;
             Ok(BrowserStep::Click {
                 selector: selector.to_owned(),
             })
         }
         "type" => {
             let selector = field_str("selector").unwrap_or("");
-            let text = field_str("text").unwrap_or("");
-            require_len("selector", selector, MAX_SELECTOR)?;
+            require_chars("selector", selector, MAX_SELECTOR)?;
+            let Some(text) = field_str("text") else {
+                return Err(format!("step {position} type requires text"));
+            };
             if text.len() > MAX_TYPE_TEXT {
                 return Err(format!(
                     "step {position} type text exceeds {MAX_TYPE_TEXT} bytes"
@@ -304,7 +326,7 @@ fn parse_step(idx: usize, step: &Value) -> Result<BrowserStep, String> {
         }
         "hover" => {
             let selector = field_str("selector").unwrap_or("");
-            require_len("selector", selector, MAX_SELECTOR)?;
+            require_chars("selector", selector, MAX_SELECTOR)?;
             Ok(BrowserStep::Hover {
                 selector: selector.to_owned(),
             })
@@ -315,7 +337,7 @@ fn parse_step(idx: usize, step: &Value) -> Result<BrowserStep, String> {
             // Exactly one of `selector` (into view) or `to` (top/bottom).
             match (selector, to) {
                 (Some(sel), None) => {
-                    opt_len("selector", sel, MAX_SELECTOR)?;
+                    opt_chars("selector", sel, MAX_SELECTOR)?;
                     Ok(BrowserStep::Scroll {
                         selector: Some(sel.to_owned()),
                         to: None,
@@ -421,7 +443,7 @@ fn parse_step(idx: usize, step: &Value) -> Result<BrowserStep, String> {
         "title" => Ok(BrowserStep::Title),
         "wait_for" => {
             let selector = field_str("selector").unwrap_or("");
-            require_len("selector", selector, MAX_SELECTOR)?;
+            require_chars("selector", selector, MAX_SELECTOR)?;
             let timeout_ms = obj
                 .get("timeout_ms")
                 .and_then(Value::as_u64)
@@ -434,7 +456,7 @@ fn parse_step(idx: usize, step: &Value) -> Result<BrowserStep, String> {
         }
         "wait_for_text" => {
             let text = field_str("text").unwrap_or("");
-            require_len("text", text, MAX_WAIT_TEXT)?;
+            require_chars("text", text, MAX_WAIT_TEXT)?;
             let timeout_ms = obj
                 .get("timeout_ms")
                 .and_then(Value::as_u64)
@@ -464,7 +486,7 @@ fn parse_step(idx: usize, step: &Value) -> Result<BrowserStep, String> {
                 let name = c.get("name").and_then(Value::as_str).unwrap_or("");
                 let value = c.get("value").and_then(Value::as_str).unwrap_or("");
                 let url = c.get("url").and_then(Value::as_str).unwrap_or("");
-                require_len("name", name, MAX_COOKIE_NAME)?;
+                require_chars("name", name, MAX_COOKIE_NAME)?;
                 opt_len("value", value, MAX_COOKIE_VALUE)?;
                 if !navigate_url_allowed(url) {
                     return Err(format!(

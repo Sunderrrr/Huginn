@@ -100,6 +100,22 @@ impl VmNew {
     }
 }
 
+/// Validate a VM name supplied by enrollment: non-empty, not made only of
+/// whitespace, and free of control characters.
+pub fn validate_vm_name(name: &str) -> Result<(), crate::error::ApiError> {
+    if name.trim().is_empty() {
+        return Err(crate::error::ApiError::unprocessable_entity(
+            "name must not be empty or whitespace",
+        ));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(crate::error::ApiError::unprocessable_entity(
+            "name must not contain control characters",
+        ));
+    }
+    Ok(())
+}
+
 /// Partial update: `None` leaves the column untouched.
 #[derive(Debug, Clone, Default)]
 pub struct VmPatch {
@@ -563,6 +579,15 @@ mod tests {
 
         row.state = VMState::Active;
         assert!(row.is_active());
+    }
+
+    #[test]
+    fn vm_name_rejects_empty_whitespace_and_control_characters() {
+        assert!(validate_vm_name("worker-1").is_ok());
+        for bad in ["", "   ", "\t\n", "worker\n1", "worker\x001", "\u{7f}"] {
+            let err = validate_vm_name(bad).expect_err("bad name must be refused");
+            assert_eq!(err.status(), axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+        }
     }
 
     #[test]

@@ -82,31 +82,39 @@ fn valid_version(version: &str) -> bool {
 }
 
 /// `versioning.validate_url_host` — every release URL host must be on the
-/// allowlist (defense in depth; the worker enforces the same list).
+/// allowlist (defense in depth; the worker enforces the same list). Both sides
+/// are canonicalized before comparison so case, a trailing dot or a numeric
+/// IPv4 spelling cannot bypass the check.
 pub fn validate_url_host(url: &str, allowed_domains: &[String]) -> Result<(), String> {
-    let Some((scheme, rest)) = url.split_once("://") else {
+    let Some((scheme, _)) = url.split_once("://") else {
         return Err(format!(
             "release URL must be http or https: {}",
             py_repr(url)
         ));
     };
-    if scheme != "https" && scheme != "http" {
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         return Err(format!(
             "release URL must be http or https: {}",
             py_repr(url)
         ));
     }
-    let host = rest.split('/').next().unwrap_or("");
-    let host = host.rsplit('@').next().unwrap_or("");
-    let host = if let Some(inner) = host.strip_prefix('[') {
-        inner.split(']').next().unwrap_or("")
-    } else {
-        host.split(':').next().unwrap_or("")
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return Err(format!(
+            "release URL must be http or https: {}",
+            py_repr(url)
+        ));
     };
-    let host = host.to_ascii_lowercase();
+    let host = parsed
+        .host_str()
+        .unwrap_or_default()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if !allowed_domains
         .iter()
-        .any(|d| d.trim().to_ascii_lowercase() == host)
+        .filter_map(|d| crate::services::versioning::canonical_domain(d))
+        .any(|d| d == host)
     {
         return Err(format!("release host {} not in allowlist", py_repr(&host)));
     }
@@ -114,13 +122,13 @@ pub fn validate_url_host(url: &str, allowed_domains: &[String]) -> Result<(), St
 }
 
 /// `versioning.validate_release_domain` — reject allowlist entries that are
-/// unsafe (loopback, link-local, `.local`/`.internal`, ...). Used by the
-/// settings routes when the allow-list is edited.
+/// unsafe (loopback, link-local, `.local`/`.internal`, ...). The entry is
+/// canonicalized first so case, a trailing dot and octal/hex/integer IPv4
+/// spellings are evaluated against the real target.
 pub fn validate_release_domain(domain: &str) -> Result<(), String> {
-    let host = domain.trim().to_ascii_lowercase();
-    if host.is_empty() || host.contains('/') || host.contains(':') {
+    let Some(host) = crate::services::versioning::canonical_domain(domain) else {
         return Err(format!("invalid release domain: {}", py_repr(domain)));
-    }
+    };
     if host == "localhost" || host.ends_with(".local") || host.ends_with(".internal") {
         return Err(format!("release domain not allowed: {}", py_repr(domain)));
     }
@@ -267,5 +275,33 @@ mod tests {
         assert!(validate_release_domain("169.254.169.254").is_err());
         assert!(validate_release_domain("0.0.0.0").is_err());
         assert!(validate_release_domain("hub/foo").is_err());
+    }
+
+    #[test]
+    fn release_hosts_are_compared_in_canonical_form() {
+        assert!(validate_release_domain("GITHUB.COM.").is_ok());
+        for bad in [
+            "127.0.0.1.",
+            "LOCALHOST.",
+            "0177.0.0.1",
+            "0x7f000001",
+            "2130706433",
+            "127.1",
+            "hub.local.",
+            "HUB.INTERNAL.",
+        ] {
+            assert!(
+                validate_release_domain(bad).is_err(),
+                "{bad} must be refused"
+            );
+        }
+        let domains = vec!["GITHUB.COM.".to_string()];
+        assert!(validate_url_host("https://github.com./repo", &domains).is_ok());
+        assert!(validate_url_host("https://GITHUB.COM/repo", &domains).is_ok());
+        assert!(validate_url_host("https://evil.example.com/repo", &domains).is_err());
+        let loopback = vec!["127.0.0.1".to_string()];
+        assert!(validate_url_host("https://0177.0.0.1/x", &loopback).is_ok());
+        assert!(validate_url_host("https://0x7f000001/x", &loopback).is_ok());
+        assert!(validate_url_host("https://2130706433/x", &loopback).is_ok());
     }
 }

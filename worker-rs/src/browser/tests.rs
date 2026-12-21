@@ -185,6 +185,29 @@ fn steps_parse_with_defaults() {
 }
 
 #[test]
+fn browser_step_cases_are_shared_with_hub() {
+    let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+        "../../../hub-rs/src/models/browser_steps_cases.json"
+    ))
+    .expect("cases");
+    for case in cases {
+        let name = case["name"].as_str().expect("case name");
+        let valid = case["valid"].as_bool().expect("case expectation");
+        let result = parse_steps(&payload(json!({
+            "steps": case["steps"],
+            "timeout": 120
+        })));
+        assert_eq!(result.is_ok(), valid, "{name}: {result:?}");
+    }
+    // The selector cap counts characters, not UTF-8 bytes.
+    let selector = "é".repeat(MAX_SELECTOR);
+    let result = parse_steps(&payload(json!({
+        "steps": [{ "action": "click", "selector": selector }]
+    })));
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
 fn step_count_is_capped_at_50() {
     let steps: Vec<serde_json::Value> = (0..51).map(|_| json!({ "action": "get_text" })).collect();
     let err = parse_steps(&payload(json!({ "steps": steps }))).unwrap_err();
