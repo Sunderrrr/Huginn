@@ -86,6 +86,29 @@ pub async fn handle_message(state: &AppState, ctx: &CallCtx, msg: &Value) -> Opt
             if name.is_empty() {
                 return Some(error_obj(id, -32602, "missing tool name"));
             }
+            let token_key = ctx.obo_token.as_deref().unwrap_or("");
+            let _permit = match state.hub.try_acquire_call(token_key) {
+                Ok(permit) => permit,
+                Err(max) => {
+                    let error = json!({
+                        "error": {
+                            "status": 429,
+                            "detail": format!(
+                                "too many concurrent MCP calls for this token (max {max}); \
+                                 wait for a running call to finish"
+                            ),
+                            "retry_after_seconds": 1,
+                        }
+                    });
+                    return Some(result_obj(
+                        id,
+                        json!({
+                            "content": [{"type": "text", "text": error.to_string()}],
+                            "isError": true,
+                        }),
+                    ));
+                }
+            };
             let args: HashMap<String, Value> = params
                 .get("arguments")
                 .and_then(Value::as_object)
@@ -109,6 +132,11 @@ pub async fn handle_message(state: &AppState, ctx: &CallCtx, msg: &Value) -> Opt
 
 /// Handles a parsed body that may be a single message or a batch.
 pub async fn handle_body(state: &AppState, ctx: &CallCtx, body: &Value) -> Option<Value> {
+    let deadline = state.hub.call_deadline();
+    crate::hub_client::scope_call_deadline(deadline, handle_body_inner(state, ctx, body)).await
+}
+
+async fn handle_body_inner(state: &AppState, ctx: &CallCtx, body: &Value) -> Option<Value> {
     match body {
         Value::Array(items) => {
             // A 4 MiB body can pack ~40k messages; each may hit the hub
@@ -274,5 +302,169 @@ mod tests {
             serde_json::from_str::<Value>(r#"{"jsonrpc":"2.0","id":9,"method":"nope"}"#).unwrap();
         let resp = handle_message(&s, &ctx, &m).await.unwrap();
         assert_eq!(resp["error"]["code"], -32601);
+    }
+
+    fn settings_for(hub_url: String) -> crate::config::Settings {
+        crate::config::Settings {
+            hub_url,
+            service_token: "svc".into(),
+            user_token: String::new(),
+            transport: "stdio".into(),
+            host: "127.0.0.1".into(),
+            port: 0,
+            trust_proxy: false,
+            trusted_proxy_cidrs: vec![],
+            config_error: None,
+        }
+    }
+
+    fn state_with_hub(hub: Arc<HubClient>) -> AppState {
+        AppState {
+            hub: hub.clone(),
+            validator: Arc::new(crate::auth::TokenValidator::new(hub)),
+            trust_proxy: false,
+            trusted_proxies: vec![],
+            auth_limiter: Arc::new(crate::auth::AuthLimiter::new(30)),
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_calls_are_capped_per_token() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/vms"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([]))
+                    .set_delay(std::time::Duration::from_millis(200)),
+            )
+            .mount(&server)
+            .await;
+        let hub = Arc::new(HubClient::with_limits(
+            &settings_for(server.uri()),
+            1,
+            std::time::Duration::from_secs(5),
+        ));
+        let s = Arc::new(state_with_hub(hub));
+        let msg: Value = serde_json::from_str(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_vms","arguments":{}}}"#,
+        )
+        .unwrap();
+        let ctx_a = CallCtx {
+            obo_token: Some("token-a".into()),
+            client_ip: None,
+        };
+        let ctx_b = ctx_a.clone();
+        let first = {
+            let s = Arc::clone(&s);
+            let msg = msg.clone();
+            tokio::spawn(async move { handle_message(&s, &ctx_a, &msg).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        let second = handle_message(&s, &ctx_b, &msg).await.unwrap();
+        let text = second["result"]["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["error"]["status"], 429);
+        assert!(
+            parsed["error"]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("concurrent"),
+            "{parsed}"
+        );
+        let first = first.await.unwrap().unwrap();
+        assert!(!first["result"]["isError"].as_bool().unwrap_or(false));
+        // After the first call ends its slot is released.
+        let third = handle_message(&s, &ctx_b, &msg).await.unwrap();
+        assert!(!third["result"]["isError"].as_bool().unwrap_or(false));
+    }
+
+    #[tokio::test]
+    async fn global_deadline_is_reported_clearly() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/vms"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([]))
+                    .set_delay(std::time::Duration::from_millis(500)),
+            )
+            .mount(&server)
+            .await;
+        let hub = Arc::new(HubClient::with_limits(
+            &settings_for(server.uri()),
+            4,
+            std::time::Duration::from_millis(100),
+        ));
+        let s = state_with_hub(hub);
+        let ctx = CallCtx::default();
+        let call: Value = serde_json::from_str(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_vms","arguments":{}}}"#,
+        )
+        .unwrap();
+        let resp = handle_message(&s, &ctx, &call).await.unwrap();
+        assert_eq!(resp["result"]["isError"], true);
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["error"]["status"], 504, "{parsed}");
+        assert!(
+            parsed["error"]["detail"]
+                .as_str()
+                .unwrap()
+                .to_lowercase()
+                .contains("deadline"),
+            "{parsed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_created_task_keeps_its_id_when_the_deadline_cuts_the_wait() {
+        let server = wiremock::MockServer::start().await;
+        let vm = "11111111-1111-1111-1111-111111111111";
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(format!("/api/vms/{vm}/actions")))
+            .respond_with(
+                wiremock::ResponseTemplate::new(202).set_body_json(serde_json::json!({
+                    "id": "task-keep",
+                    "vm_id": vm,
+                    "type": "action",
+                    "action_name": "status",
+                    "status": "pending",
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/tasks/task-keep/wait"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({
+                        "id": "task-keep",
+                        "status": "succeeded",
+                        "stdout": "done",
+                    }))
+                    .set_delay(std::time::Duration::from_millis(500)),
+            )
+            .mount(&server)
+            .await;
+        let hub = Arc::new(HubClient::with_limits(
+            &settings_for(server.uri()),
+            4,
+            std::time::Duration::from_millis(120),
+        ));
+        let s = state_with_hub(hub.clone());
+        let ctx = CallCtx::default();
+        let call: Value = serde_json::from_str(&format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"execute_action","arguments":{{"vm_id":"{vm}","action":"status"}}}}}}"#
+        ))
+        .unwrap();
+        let resp = handle_message(&s, &ctx, &call).await.unwrap();
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            parsed["id"], "task-keep",
+            "a task already created keeps its id on a deadline-cut wait: {parsed}"
+        );
+        assert_eq!(parsed["status"], "pending");
     }
 }

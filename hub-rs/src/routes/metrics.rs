@@ -54,6 +54,7 @@
 //! contract live in [`crate::services::metrics`].
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::State;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
@@ -63,6 +64,7 @@ use axum::routing::get;
 use axum::Router;
 
 use crate::services::metrics::{gather, GaugeSnapshot, Metrics};
+use crate::services::rate_limit::{Clock, SystemClock};
 use crate::services::task_events::TaskEvents;
 
 /// One-stop wiring surface for the app assembly: `routes::metrics::{router,
@@ -79,8 +81,23 @@ pub const CONTENT_TYPE_PROMETHEUS: &str = "text/plain; version=0.0.4; charset=ut
 /// agrees with the sweeper's notion of a live worker.
 pub const DEFAULT_WORKERS_WINDOW_SECONDS: i64 = 90;
 
+/// How long one gathered snapshot serves `/metrics` scrapes.
+pub const SNAPSHOT_CACHE_TTL: Duration = Duration::from_secs(5);
+
+#[derive(Debug)]
+struct CachedSnapshot {
+    snapshot: GaugeSnapshot,
+    computed_at: std::time::Instant,
+}
+
+#[derive(Debug)]
+struct SnapshotCache {
+    /// Held across the gather so concurrent scrapes issue a single query.
+    entry: tokio::sync::Mutex<Option<CachedSnapshot>>,
+}
+
 /// Everything the metrics endpoint needs. Cheap to clone.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MetricsState {
     /// The process-wide registry fed by [`MetricsLayer`] / [`record_request`].
     pub metrics: Arc<Metrics>,
@@ -94,6 +111,19 @@ pub struct MetricsState {
     pub pool: Option<sqlx::PgPool>,
     /// Heartbeat recency window (seconds) for `huginn_workers_active`.
     pub workers_window_seconds: i64,
+    cache: Arc<SnapshotCache>,
+    clock: Arc<dyn Clock>,
+}
+
+impl std::fmt::Debug for MetricsState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetricsState")
+            .field("metrics", &self.metrics)
+            .field("events", &self.events)
+            .field("pool", &self.pool)
+            .field("workers_window_seconds", &self.workers_window_seconds)
+            .finish_non_exhaustive()
+    }
 }
 
 impl MetricsState {
@@ -105,7 +135,17 @@ impl MetricsState {
             events: None,
             pool: None,
             workers_window_seconds: DEFAULT_WORKERS_WINDOW_SECONDS,
+            cache: Arc::new(SnapshotCache {
+                entry: tokio::sync::Mutex::new(None),
+            }),
+            clock: Arc::new(SystemClock),
         }
+    }
+
+    /// Replace the clock used by the snapshot cache (tests).
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Read `huginn_db_pool` and `huginn_workers_active` from the pool.
@@ -127,15 +167,31 @@ impl MetricsState {
         self
     }
 
-    /// Gather the live gauges for one scrape.
+    /// Gather (or reuse) the live gauges for one scrape.
     pub async fn snapshot(&self) -> GaugeSnapshot {
-        gather(
+        let mut entry = self.cache.entry.lock().await;
+        if let Some(cached) = entry.as_ref() {
+            if self
+                .clock
+                .now()
+                .saturating_duration_since(cached.computed_at)
+                < SNAPSHOT_CACHE_TTL
+            {
+                return cached.snapshot.clone();
+            }
+        }
+        let snapshot = gather(
             &self.metrics,
             self.events.as_ref(),
             self.pool.as_ref(),
             self.workers_window_seconds,
         )
-        .await
+        .await;
+        *entry = Some(CachedSnapshot {
+            snapshot: snapshot.clone(),
+            computed_at: self.clock.now(),
+        });
+        snapshot
     }
 
     /// Render the full exposition text for one scrape.
@@ -291,5 +347,42 @@ mod tests {
                 "missing pool state {state_label} in:\n{text}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn snapshot_is_cached_between_scrapes() {
+        use crate::services::rate_limit::ManualClock;
+
+        let metrics = Arc::new(Metrics::new());
+        metrics.set_longpoll_waiting(3);
+        let clock = Arc::new(ManualClock::new(std::time::Instant::now()));
+        let state = MetricsState::new(metrics.clone()).with_clock(clock.clone());
+        assert_eq!(state.snapshot().await.longpoll_waiting, 3);
+        metrics.set_longpoll_waiting(9);
+        assert_eq!(
+            state.snapshot().await.longpoll_waiting,
+            3,
+            "the cached snapshot is served within the TTL"
+        );
+        clock.advance(SNAPSHOT_CACHE_TTL);
+        assert_eq!(
+            state.snapshot().await.longpoll_waiting,
+            9,
+            "the snapshot is refreshed after the TTL"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_scrapes_share_one_gather() {
+        use crate::services::rate_limit::ManualClock;
+
+        let metrics = Arc::new(Metrics::new());
+        metrics.set_longpoll_waiting(4);
+        let clock = Arc::new(ManualClock::new(std::time::Instant::now()));
+        let state = MetricsState::new(metrics).with_clock(clock);
+        let (a, b, c) = tokio::join!(state.snapshot(), state.snapshot(), state.snapshot());
+        assert_eq!(a.longpoll_waiting, 4);
+        assert_eq!(b.longpoll_waiting, 4);
+        assert_eq!(c.longpoll_waiting, 4);
     }
 }

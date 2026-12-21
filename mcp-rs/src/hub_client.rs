@@ -6,12 +6,101 @@ use crate::config::Settings;
 use reqwest::Method;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::future::Future;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// Total time one MCP tool call may spend talking to the hub.
+pub const CALL_DEADLINE_SECONDS: u64 = 90;
+/// Concurrent MCP tool calls allowed for one per-user token.
+pub const MAX_CONCURRENT_CALLS_PER_TOKEN: usize = 4;
+
+tokio::task_local! {
+    static CALL_DEADLINE: tokio::time::Instant;
+}
+
+pub fn has_call_deadline() -> bool {
+    CALL_DEADLINE.try_with(|_| ()).is_ok()
+}
+
+/// Run `future` under the global call deadline, unless an outer call already
+/// installed one.
+pub async fn scope_call_deadline<F: Future>(deadline: Duration, future: F) -> F::Output {
+    if has_call_deadline() {
+        future.await
+    } else {
+        let at = tokio::time::Instant::now() + deadline;
+        CALL_DEADLINE.scope(at, future).await
+    }
+}
+
+/// Remaining time before the global call deadline, or `None` outside a call.
+pub fn remaining_call_budget() -> Option<Duration> {
+    CALL_DEADLINE
+        .try_with(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
+        .ok()
+}
+
+/// Per-token semaphore for concurrent tool calls. Permits are RAII and free
+/// their counter on drop, even on cancellation or panic.
+#[derive(Debug)]
+struct CallLimiter {
+    counts: Mutex<HashMap<String, usize>>,
+    max_per_token: usize,
+}
+
+impl CallLimiter {
+    fn new(max_per_token: usize) -> Self {
+        Self {
+            counts: Mutex::new(HashMap::new()),
+            max_per_token,
+        }
+    }
+
+    fn try_acquire(self: &Arc<Self>, token_key: &str) -> Result<CallPermit, usize> {
+        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        let current = counts.get(token_key).copied().unwrap_or(0);
+        if current >= self.max_per_token {
+            return Err(self.max_per_token);
+        }
+        counts.insert(token_key.to_owned(), current + 1);
+        drop(counts);
+        Ok(CallPermit {
+            limiter: Arc::clone(self),
+            token_key: token_key.to_owned(),
+        })
+    }
+}
+
+/// RAII slot for one in-flight MCP call of a token.
+#[derive(Debug)]
+pub struct CallPermit {
+    limiter: Arc<CallLimiter>,
+    token_key: String,
+}
+
+impl Drop for CallPermit {
+    fn drop(&mut self) {
+        let mut counts = self
+            .limiter
+            .counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(current) = counts.get_mut(&self.token_key) {
+            *current = current.saturating_sub(1);
+            if *current == 0 {
+                counts.remove(&self.token_key);
+            }
+        }
+    }
+}
 
 pub struct HubClient {
     base_url: String,
     service_token: String,
     http: reqwest::Client,
+    call_limiter: Arc<CallLimiter>,
+    call_deadline: Duration,
 }
 
 /// Error surfaced from the hub (status + detail).
@@ -41,6 +130,18 @@ impl std::fmt::Debug for CallCtx {
 
 impl HubClient {
     pub fn new(settings: &Settings) -> Self {
+        Self::with_limits(
+            settings,
+            MAX_CONCURRENT_CALLS_PER_TOKEN,
+            Duration::from_secs(CALL_DEADLINE_SECONDS),
+        )
+    }
+
+    pub fn with_limits(
+        settings: &Settings,
+        max_concurrent_calls: usize,
+        call_deadline: Duration,
+    ) -> Self {
         Self {
             base_url: settings.hub_url.trim_end_matches('/').to_string(),
             service_token: settings.service_token.clone(),
@@ -49,7 +150,23 @@ impl HubClient {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .expect("reqwest client"),
+            call_limiter: Arc::new(CallLimiter::new(max_concurrent_calls.max(1))),
+            call_deadline,
         }
+    }
+
+    pub fn call_deadline(&self) -> Duration {
+        self.call_deadline
+    }
+
+    pub fn max_concurrent_calls(&self) -> usize {
+        self.call_limiter.max_per_token
+    }
+
+    /// Reserve one concurrent-call slot for `token_key`, or return the limit
+    /// when the token is already at its cap.
+    pub fn try_acquire_call(&self, token_key: &str) -> Result<CallPermit, usize> {
+        self.call_limiter.try_acquire(token_key)
     }
 
     /// `GET /api/mcp/whoami` — validates a presented per-user MCP token.
@@ -268,10 +385,25 @@ impl HubClient {
         send_service_token: bool,
         timeout: std::time::Duration,
     ) -> Result<Value, HubError> {
+        let deadline_budget = remaining_call_budget();
+        let deadline_bound = deadline_budget.is_some();
+        let deadline_capped = deadline_budget.is_some_and(|remaining| remaining <= timeout);
+        let effective_timeout = match deadline_budget {
+            Some(remaining) if remaining.is_zero() => {
+                return Err(HubError {
+                    status_code: 504,
+                    detail: "MCP call deadline exceeded; split the work into smaller calls"
+                        .to_string(),
+                    retry_after_seconds: None,
+                });
+            }
+            Some(remaining) => timeout.min(remaining),
+            None => timeout,
+        };
         let mut req = self
             .http
             .request(method, format!("{}{path}", self.base_url))
-            .timeout(timeout);
+            .timeout(effective_timeout);
         if send_service_token {
             req = req.header("X-MCP-Service-Token", &self.service_token);
         }
@@ -283,10 +415,24 @@ impl HubClient {
                 req = req.json(b);
             }
         }
-        let resp = req.send().await.map_err(|e| HubError {
-            status_code: 0,
-            detail: e.to_string(),
-            retry_after_seconds: None,
+        let resp = req.send().await.map_err(|e| {
+            let deadline_expired = deadline_bound
+                && (remaining_call_budget().is_some_and(|remaining| remaining.is_zero())
+                    || (deadline_capped && e.is_timeout()));
+            if deadline_expired {
+                HubError {
+                    status_code: 504,
+                    detail: "MCP call deadline exceeded; split the work into smaller calls"
+                        .to_string(),
+                    retry_after_seconds: None,
+                }
+            } else {
+                HubError {
+                    status_code: 0,
+                    detail: e.to_string(),
+                    retry_after_seconds: None,
+                }
+            }
         })?;
         let status = resp.status().as_u16();
         if (300..400).contains(&status) {

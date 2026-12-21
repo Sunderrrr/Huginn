@@ -329,7 +329,7 @@ async fn bootstrap_admin(pool: &sqlx::PgPool, config: &Config) {
     if password.is_empty() {
         return;
     }
-    let password_hash = match security::password::hash_password(password) {
+    let password_hash = match security::password::hash_password_async(password).await {
         Ok(h) => h,
         Err(e) => {
             tracing::error!("bootstrap admin: cannot hash password: {e}");

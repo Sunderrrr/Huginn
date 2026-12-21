@@ -242,6 +242,11 @@ pub struct FleetState {
     /// Shared execution rate limiter: actions, commands, updates, bulk and
     /// browser runs all consume from this single object.
     pub rate_limiter: crate::services::rate_limit::ExecutionRateLimiter,
+    /// Caps for `/api/events` SSE streams and task-wait long-polls.
+    pub stream_limits: Arc<crate::services::stream_limits::StreamLimits>,
+    /// How often live streams re-check their token and account (60 s in
+    /// production; tests can shorten it).
+    pub stream_recheck_interval: std::time::Duration,
 }
 
 impl FleetState {
@@ -279,6 +284,10 @@ impl FleetState {
             events,
             bus,
             rate_limiter,
+            stream_limits: Arc::new(crate::services::stream_limits::StreamLimits::new()),
+            stream_recheck_interval: std::time::Duration::from_secs(
+                crate::services::stream_limits::STREAM_RECHECK_SECONDS,
+            ),
         }
     }
 }

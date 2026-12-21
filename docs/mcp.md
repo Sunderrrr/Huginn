@@ -49,10 +49,18 @@ admin-only hub routes. The MCP surface keeps only the browser task tools.
 > (it must be in `custom`/`unrestricted` mode and carry a matching tag).
 >
 > A hub rate limit (`429`) surfaces as a tool error (`isError: true`) with
-> `retry_after_seconds` (read from `Retry-After`, 1-3600, default 60); the MCP
+> `retry_after_seconds` (read from `Retry-After`, 1-3600, default 60). The MCP
 > server never retries by itself. If the automatic wait of a newly created task
 > is rate-limited, the task is returned instead so the agent calls
 > `wait_for_task` rather than running the action twice.
+>
+> Each MCP call has a global deadline of 90 seconds. When it expires, the tool
+> returns an error with status `504` and a message naming the deadline. If the
+> call already created a task, the deadline cuts only the wait and the response
+> still contains the task id, so the agent can follow it with `wait_for_task`.
+> Each per-user token may have at most 4 concurrent tool calls. Beyond that, the
+> extra call returns a tool error with status `429` and a message that the token
+> already has too many concurrent calls.
 
 ### Browser tools in practice
 

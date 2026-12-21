@@ -30,6 +30,7 @@ use uuid::Uuid;
 use crate::error::ApiError;
 use crate::models::enums::TaskStatus;
 use crate::models::task::{self, Task};
+use crate::services::stream_limits::StreamKind;
 use crate::services::task_events::TaskEvents;
 
 use super::{
@@ -106,6 +107,40 @@ pub async fn wait_for_task(state: &FleetState, task_id: Uuid, timeout: Duration)
         |task: &Task| task.status.is_terminal(),
     )
     .await
+}
+
+/// As [`wait_for_task`], but re-validates the caller every `stream_recheck_interval`
+/// (token still valid, account still active) and ends the wait with 401 when
+/// authorization is refused.
+async fn wait_for_task_rechecked(
+    state: &FleetState,
+    headers: &HeaderMap,
+    ip: Option<&str>,
+    task_id: Uuid,
+    timeout: Duration,
+) -> Result<Option<Task>, RouteError> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let recheck = state.stream_recheck_interval;
+    loop {
+        let now = tokio::time::Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            return Ok(wait_for_task(state, task_id, Duration::ZERO).await);
+        }
+        let slice = remaining.min(recheck);
+        let Some(task) = wait_for_task(state, task_id, slice).await else {
+            return Ok(None);
+        };
+        if task.status.is_terminal() {
+            return Ok(Some(task));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(Some(task));
+        }
+        if authenticate(state, headers, ip).await.is_err() {
+            return Err(ApiError::unauthorized("session ended").into());
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -235,11 +270,27 @@ async fn wait_task(
         return Err(ApiError::forbidden("access to this task denied").into());
     }
 
+    let _permit = state
+        .stream_limits
+        .try_acquire(&principal.actor_id, StreamKind::TaskWait)
+        .map_err(|e| {
+            RouteError::new(ApiError::too_many_requests(
+                "too many concurrent task waits; slow down",
+            ))
+            .with_retry_after(e.retry_after_seconds)
+        })?;
+
     // Long-poll: block until terminal or the timeout passes; the caller re-calls
     // to keep waiting. Returns the task's current state on timeout.
-    let task = wait_for_task(&state, task_id, Duration::from_secs(query.timeout as u64))
-        .await
-        .ok_or_else(|| ApiError::not_found("task not found"))?;
+    let task = wait_for_task_rechecked(
+        &state,
+        &headers,
+        ip.as_deref(),
+        task_id,
+        Duration::from_secs(query.timeout as u64),
+    )
+    .await?
+    .ok_or_else(|| ApiError::not_found("task not found"))?;
     Ok(Json(TaskOut::from(task)))
 }
 

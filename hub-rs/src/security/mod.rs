@@ -44,8 +44,8 @@ pub use jwt::{
     session_is_current, Jwt, TokenError, MFA_SCOPE, MFA_SCOPES, MFA_SETUP_SCOPE,
 };
 pub use password::{
-    hash_password, hash_password_with, needs_rehash, verify_password, PasswordError,
-    PasswordParams, DEFAULT_PARAMS as PASSWORD_PARAMS,
+    hash_password, hash_password_async, hash_password_with, needs_rehash, verify_password,
+    verify_password_async, PasswordError, PasswordParams, DEFAULT_PARAMS as PASSWORD_PARAMS,
 };
 pub use secret::{constant_time_equals, generate_secret, hash_secret, verify_secret};
 pub use totp::{
