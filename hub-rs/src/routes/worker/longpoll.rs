@@ -203,22 +203,35 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<Option<T>, ApiError>>,
 {
-    // Subscribe BEFORE the first claim so a task committed in the gap still
-    // wakes us instead of stalling until the wait elapses.
+    // Subscribe and register BEFORE the first claim so a task committed in
+    // the gap still wakes us instead of stalling until the wait elapses. A
+    // newer long-poll for the same VM replaces this one: parked polls return
+    // `None` right away, while an in-flight claim still delivers its task (no
+    // claimed task is ever lost to the replacement).
     let wake = events.subscribe_queue(vm_id);
+    let mut poll = events.register_queue_poll(vm_id);
     let mut task = claim().await?;
     let deadline = Instant::now() + wait.min(max_wait);
     while task.is_none() {
+        if poll.is_cancelled() {
+            break;
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
         }
-        if !wake.wait(remaining).await {
-            break; // timed out
+        let woke = tokio::select! {
+            biased;
+            _ = poll.cancelled() => false,
+            woken = wake.wait(remaining) => woken,
+        };
+        if !woke {
+            break; // timed out or replaced by a newer long-poll
         }
         wake.clear(); // consume this wake round, like `wake.clear()` in Python
         task = claim().await?;
     }
+    drop(poll); // unregister
     drop(wake); // unsubscribe (Python's `finally: unsubscribe_queue`)
     Ok(task)
 }
@@ -409,6 +422,121 @@ mod tests {
         .unwrap();
         assert_eq!(task, None);
         assert_eq!(claims.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_new_long_poll_replaces_the_parked_one_without_losing_a_task() {
+        let events = TaskEvents::new();
+        let old = {
+            let events = Arc::clone(&events);
+            tokio::spawn(async move {
+                long_poll(
+                    &events,
+                    "vm-1",
+                    Duration::from_secs(5),
+                    Duration::from_secs(5),
+                    || async { Ok(None::<&'static str>) },
+                )
+                .await
+            })
+        };
+        // Wait until the old poll is parked.
+        for _ in 0..200 {
+            if events.waiter_counts().1 >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let started = Instant::now();
+        let new = {
+            let events = Arc::clone(&events);
+            tokio::spawn(async move {
+                long_poll(
+                    &events,
+                    "vm-1",
+                    Duration::from_millis(100),
+                    Duration::from_millis(100),
+                    || async { Ok(None::<&'static str>) },
+                )
+                .await
+            })
+        };
+        let old_result = tokio::time::timeout(Duration::from_millis(500), old)
+            .await
+            .expect("the replaced poll must answer immediately")
+            .unwrap()
+            .unwrap();
+        assert_eq!(old_result, None);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "old poll did not wait for its timeout"
+        );
+        let new_result = new.await.unwrap().unwrap();
+        assert_eq!(new_result, None);
+    }
+
+    #[tokio::test]
+    async fn replacing_a_parked_poll_hands_the_new_task_to_the_new_poll() {
+        let events = TaskEvents::new();
+        let queue = Arc::new(std::sync::Mutex::new(None::<&'static str>));
+        let old = {
+            let events = Arc::clone(&events);
+            let queue = Arc::clone(&queue);
+            tokio::spawn(async move {
+                long_poll(
+                    &events,
+                    "vm-1",
+                    Duration::from_secs(5),
+                    Duration::from_secs(5),
+                    move || {
+                        let queue = Arc::clone(&queue);
+                        async move { Ok(queue.lock().unwrap().take()) }
+                    },
+                )
+                .await
+            })
+        };
+        for _ in 0..200 {
+            if events.waiter_counts().1 >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let new = {
+            let events = Arc::clone(&events);
+            let queue = Arc::clone(&queue);
+            tokio::spawn(async move {
+                long_poll(
+                    &events,
+                    "vm-1",
+                    Duration::from_secs(5),
+                    Duration::from_secs(5),
+                    move || {
+                        let queue = Arc::clone(&queue);
+                        async move { Ok(queue.lock().unwrap().take()) }
+                    },
+                )
+                .await
+            })
+        };
+        let old_result = tokio::time::timeout(Duration::from_millis(500), old)
+            .await
+            .expect("replaced poll returns immediately")
+            .unwrap()
+            .unwrap();
+        assert_eq!(old_result, None, "the replaced poll takes no task");
+        *queue.lock().unwrap() = Some("task");
+        events.notify_queue("vm-1");
+        let new_result = tokio::time::timeout(Duration::from_millis(500), new)
+            .await
+            .expect("new poll is woken")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            new_result,
+            Some("task"),
+            "the task is not lost by the replacement"
+        );
     }
 
     #[tokio::test]

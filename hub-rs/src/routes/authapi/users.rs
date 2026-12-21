@@ -223,8 +223,9 @@ async fn create_user(
     if existing.is_some() {
         return Err(ApiError::conflict("username already exists"));
     }
-    let password_hash =
-        security::hash_password(&body.password).map_err(|e| ApiError::internal(e.to_string()))?;
+    let password_hash = security::hash_password_async(&body.password)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
     let new = UserNew {
         username: body.username.clone(),
         email: body.email.clone(),
@@ -409,12 +410,15 @@ async fn change_password(
                 "old_password required for self-change",
             ));
         };
-        if !security::verify_password(old_password, user.password_hash.as_deref()) {
+        let old_password = old_password.to_owned();
+        let password_hash = user.password_hash.clone();
+        if !security::verify_password_async(&old_password, password_hash.as_deref()).await {
             return Err(ApiError::bad_request("incorrect old password"));
         }
     }
 
-    let password_hash = security::hash_password(&body.new_password)
+    let password_hash = security::hash_password_async(&body.new_password)
+        .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
     crate::models::user::update_password(&state.pool, user.id, Some(&password_hash))
         .await

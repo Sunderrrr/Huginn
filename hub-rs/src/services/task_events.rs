@@ -40,11 +40,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 use tokio::time::Instant;
 
 /// Queue waiters are filed under their VM id and, additionally, under this
@@ -106,6 +106,44 @@ type WaiterMap = HashMap<String, Vec<Arc<Signal>>>;
 pub struct TaskEvents {
     task_waiters: Mutex<WaiterMap>,
     queue_waiters: Mutex<WaiterMap>,
+    /// One active long-poll per VM; a new registration cancels the previous.
+    queue_polls: Mutex<HashMap<String, (u64, watch::Sender<bool>)>>,
+    next_poll_id: AtomicU64,
+}
+
+/// The active registration of one VM's queue long-poll. Dropping it frees the
+/// VM's slot; a replacement flips the watch channel to `true` so the old poll
+/// returns `None` immediately without aborting an in-flight claim.
+#[derive(Debug)]
+pub struct QueuePollGuard {
+    events: Arc<TaskEvents>,
+    vm_id: String,
+    id: u64,
+    cancelled: watch::Receiver<bool>,
+}
+
+impl QueuePollGuard {
+    pub fn is_cancelled(&self) -> bool {
+        *self.cancelled.borrow()
+    }
+
+    /// Resolves once a newer long-poll for the same VM replaced this one.
+    pub async fn cancelled(&mut self) {
+        loop {
+            if *self.cancelled.borrow() {
+                return;
+            }
+            if self.cancelled.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+impl Drop for QueuePollGuard {
+    fn drop(&mut self) {
+        self.events.unregister_queue_poll(&self.vm_id, self.id);
+    }
 }
 
 /// Registered interest in one VM's queue; unsubscribes on drop.
@@ -152,6 +190,33 @@ impl TaskEvents {
             events: Arc::clone(self),
             task_id: task_id.to_owned(),
             signal,
+        }
+    }
+
+    /// Make this long-poll the only active one for `vm_id`: a previous poll's
+    /// guard is cancelled (its waiter returns `None` immediately).
+    pub fn register_queue_poll(self: &Arc<Self>, vm_id: &str) -> QueuePollGuard {
+        let id = self.next_poll_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = watch::channel(false);
+        let previous = {
+            let mut polls = lock(&self.queue_polls);
+            polls.insert(vm_id.to_owned(), (id, tx))
+        };
+        if let Some((_, previous)) = previous {
+            let _ = previous.send(true);
+        }
+        QueuePollGuard {
+            events: Arc::clone(self),
+            vm_id: vm_id.to_owned(),
+            id,
+            cancelled: rx,
+        }
+    }
+
+    fn unregister_queue_poll(&self, vm_id: &str, id: u64) {
+        let mut polls = lock(&self.queue_polls);
+        if polls.get(vm_id).is_some_and(|(current, _)| *current == id) {
+            polls.remove(vm_id);
         }
     }
 

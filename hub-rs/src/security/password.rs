@@ -8,7 +8,10 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use base64::Engine;
 use rand::RngCore;
+use std::sync::Arc;
+use std::sync::OnceLock;
 use subtle::ConstantTimeEq;
+use tokio::sync::Semaphore;
 
 /// Argon2id cost parameters (unit of `memory_cost`: KiB).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +85,57 @@ pub fn verify_password(password: &str, password_hash: Option<&str>) -> bool {
             false
         }
         Some(phc) => verify_password_phc(password, phc),
+    }
+}
+
+fn password_semaphore() -> &'static Arc<Semaphore> {
+    static SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEMAPHORE.get_or_init(|| {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .max(2);
+        Arc::new(Semaphore::new(cores))
+    })
+}
+
+async fn run_blocking<T, F>(work: F) -> Result<T, tokio::task::JoinError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let semaphore = Arc::clone(password_semaphore());
+    let permit = semaphore
+        .acquire_owned()
+        .await
+        .expect("password semaphore is never closed");
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+}
+
+/// Verify a password without blocking the async runtime.
+///
+/// Argon2 is CPU- and memory-bound; every call (including the dummy hash for a
+/// missing account) runs on the blocking pool behind a concurrency semaphore so
+/// a burst of logins cannot starve the request handlers.
+pub async fn verify_password_async(password: &str, password_hash: Option<&str>) -> bool {
+    let password = password.to_owned();
+    let password_hash = password_hash.map(str::to_owned);
+    run_blocking(move || verify_password(&password, password_hash.as_deref()))
+        .await
+        .unwrap_or_default()
+}
+
+/// Hash a password without blocking the async runtime (see
+/// [`verify_password_async`]).
+pub async fn hash_password_async(password: &str) -> Result<String, PasswordError> {
+    let password = password.to_owned();
+    match run_blocking(move || hash_password(&password)).await {
+        Ok(result) => result,
+        Err(e) => Err(PasswordError::Hashing(e.to_string())),
     }
 }
 
@@ -321,6 +375,44 @@ mod tests {
         )
         .unwrap();
         assert!(needs_rehash(&short_salt));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn password_work_does_not_block_the_runtime() {
+        let params = PasswordParams {
+            time_cost: 5,
+            memory_cost: 32_768,
+            parallelism: 1,
+            hash_len: 32,
+            salt_len: 16,
+        };
+        let phc = hash_password_with("correct horse battery staple", params).unwrap();
+        let mut handles = Vec::new();
+        for i in 0..20 {
+            let phc = phc.clone();
+            handles.push(tokio::spawn(async move {
+                // Half the requests belong to an unknown account: the dummy
+                // hash must go through the same blocking-pool limit.
+                if i % 2 == 0 {
+                    verify_password_async("wrong password", Some(&phc)).await
+                } else {
+                    verify_password_async("wrong password", None).await
+                }
+            }));
+        }
+        // Let the hashing tasks start, then verify a short timer can still run
+        // while they are working.
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let started = std::time::Instant::now();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let waited = started.elapsed();
+        assert!(
+            waited < std::time::Duration::from_millis(30),
+            "the async runtime was blocked by password hashing for {waited:?}"
+        );
+        for handle in handles {
+            assert!(!handle.await.unwrap());
+        }
     }
 
     #[test]

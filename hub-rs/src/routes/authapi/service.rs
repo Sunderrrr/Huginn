@@ -35,8 +35,12 @@ pub(crate) async fn authenticate(
     let user = crate::models::user::get_by_username(&state.pool, username)
         .await
         .map_err(db_err)?;
-    let hash = user.as_ref().and_then(|u| u.password_hash.as_deref());
-    if !crate::security::verify_password(password, hash) {
+    let verified = crate::security::verify_password_async(
+        password,
+        user.as_ref().and_then(|u| u.password_hash.as_deref()),
+    )
+    .await;
+    if !verified {
         return Ok(None);
     }
     let Some(user) = user.filter(|u| u.is_active) else {
@@ -47,7 +51,8 @@ pub(crate) async fn authenticate(
         .map_err(db_err)?;
     if let Some(hash) = user.password_hash.as_deref() {
         if crate::security::needs_rehash(hash) {
-            let new_hash = crate::security::hash_password(password)
+            let new_hash = crate::security::hash_password_async(password)
+                .await
                 .map_err(|e| ApiError::internal(e.to_string()))?;
             if let Err(err) =
                 crate::models::user::replace_password_hash(&state.pool, user.id, hash, &new_hash)

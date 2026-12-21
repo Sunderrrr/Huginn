@@ -676,11 +676,20 @@ async fn finish_task(hub: &HubClient, ctx: &CallCtx, task: Value, budget: u64) -
     if !task_is_pending(&task) {
         return task; // already terminal
     }
+    // Never let the automatic wait cross the call's global deadline; when the
+    // remaining budget is too short, hand the created task id back right away.
+    let remaining = crate::hub_client::remaining_call_budget();
+    let budget = match remaining {
+        Some(remaining) if remaining.is_zero() => return task,
+        Some(remaining) => budget.min(remaining.as_secs().max(1)),
+        None => budget,
+    };
     match hub.wait_task(ctx, id, budget).await {
         Ok(finished) => finished,
-        // On a wait error (including a 429), keep the created task handle:
-        // returning an error would make the agent retry the action and run it
-        // twice. The agent can still call `wait_for_task`.
+        // On a wait error (including a 429 or the global deadline), keep the
+        // created task handle (D4): returning an error would make the agent
+        // retry the action and run it twice. The agent can still call
+        // `wait_for_task`.
         Err(_) => task,
     }
 }
@@ -691,9 +700,20 @@ fn wants_wait(args: &HashMap<String, Value>) -> bool {
     args.get("wait").and_then(Value::as_bool).unwrap_or(true)
 }
 
-/// Dispatches one tool call and returns its JSON result value.
-/// Mirrors the Python tool bodies exactly.
+/// Dispatches one tool call and returns its JSON result value under the global
+/// per-call deadline.
 pub async fn call_tool(
+    hub: Arc<HubClient>,
+    ctx: &CallCtx,
+    name: &str,
+    args: &HashMap<String, Value>,
+) -> Value {
+    let deadline = hub.call_deadline();
+    crate::hub_client::scope_call_deadline(deadline, call_tool_inner(hub, ctx, name, args)).await
+}
+
+/// Inner dispatch, bounded by the deadline installed by [`call_tool`].
+async fn call_tool_inner(
     hub: Arc<HubClient>,
     ctx: &CallCtx,
     name: &str,

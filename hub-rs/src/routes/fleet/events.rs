@@ -17,6 +17,7 @@
 //! a fallback, so this degrades to polling rather than breaking.
 
 use std::convert::Infallible;
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::OnceLock;
 use std::task::{Context, Poll};
@@ -33,6 +34,8 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_stream::Stream;
 
 use super::{authenticate, client_ip, peer_addr, FleetState, Peer, RouteError};
+use crate::error::ApiError;
+use crate::services::stream_limits::{StreamKind, StreamPermit};
 
 /// One dashboard hint (`{"type": "tasks"}`), as published by the mutation points.
 pub type Event = serde_json::Value;
@@ -158,6 +161,9 @@ pub fn keepalive_frame() -> Bytes {
     Bytes::from_static(b": keepalive\n\n")
 }
 
+type BoxFutureBool = Pin<Box<dyn Future<Output = bool> + Send>>;
+type Revalidator = Box<dyn Fn() -> BoxFutureBool + Send>;
+
 /// The `text/event-stream` body of `/api/events`.
 ///
 /// A spawned pump turns the broadcast subscription into frames, so the body is
@@ -165,19 +171,55 @@ pub fn keepalive_frame() -> Bytes {
 /// client disconnects and the channel closes.
 pub struct SseStream {
     rx: mpsc::Receiver<Bytes>,
+    permit: Option<StreamPermit>,
 }
 
 impl SseStream {
     /// Subscribe to `bus` and start pumping frames every `keepalive` idle.
     pub fn start(bus: &EventBus, keepalive: Duration) -> Self {
+        Self::start_inner(bus, keepalive, None, None, None)
+    }
+
+    /// Start a limited stream that re-checks its authorization every
+    /// `recheck` and closes itself when `revalidate` returns `false`.
+    pub fn start_limited<F, Fut>(
+        bus: &EventBus,
+        keepalive: Duration,
+        permit: StreamPermit,
+        recheck: Duration,
+        revalidate: F,
+    ) -> Self
+    where
+        F: Fn() -> Fut + Send + 'static,
+        Fut: Future<Output = bool> + Send + 'static,
+    {
+        let revalidator: Revalidator = Box::new(move || Box::pin(revalidate()));
+        Self::start_inner(
+            bus,
+            keepalive,
+            Some(permit),
+            Some(recheck),
+            Some(revalidator),
+        )
+    }
+
+    fn start_inner(
+        bus: &EventBus,
+        keepalive: Duration,
+        permit: Option<StreamPermit>,
+        recheck: Option<Duration>,
+        revalidate: Option<Revalidator>,
+    ) -> Self {
         let (tx, rx) = mpsc::channel(8);
         let mut subscription = bus.subscribe();
         tokio::spawn(async move {
             if tx.send(connected_frame()).await.is_err() {
                 return;
             }
+            let mut recheck_at = recheck.map(|d| tokio::time::Instant::now() + d);
             loop {
                 tokio::select! {
+                    _ = tx.closed() => break,
                     event = subscription.recv() => match event {
                         Ok(event) => {
                             if tx.send(data_frame(&event)).await.is_err() {
@@ -194,18 +236,41 @@ impl SseStream {
                             break;
                         }
                     }
+                    _ = async {
+                        match recheck_at {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        let allowed = match &revalidate {
+                            Some(check) => check().await,
+                            None => true,
+                        };
+                        if !allowed {
+                            break;
+                        }
+                        let interval = recheck.expect("recheck_at implies an interval");
+                        recheck_at = Some(tokio::time::Instant::now() + interval);
+                    }
                 }
             }
         });
-        Self { rx }
+        Self { rx, permit }
     }
 }
 
 impl Stream for SseStream {
     type Item = Result<Bytes, Infallible>;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.rx.poll_recv(cx).map(|chunk| chunk.map(Ok))
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        match this.rx.poll_recv(cx) {
+            Poll::Ready(None) => {
+                this.permit = None;
+                Poll::Ready(None)
+            }
+            other => other.map(|chunk| chunk.map(Ok)),
+        }
     }
 }
 
@@ -227,9 +292,35 @@ async fn events_stream(
 ) -> Result<impl IntoResponse, RouteError> {
     let ip = client_ip(&headers, &state.config, peer_addr(peer));
     // Authenticated via the Authorization header, like every other route.
-    let _principal = authenticate(&state, &headers, ip.as_deref()).await?;
+    let principal = authenticate(&state, &headers, ip.as_deref()).await?;
+    let permit = state
+        .stream_limits
+        .try_acquire(&principal.actor_id, StreamKind::EventStream)
+        .map_err(|e| {
+            RouteError::new(ApiError::too_many_requests(
+                "too many active streams; slow down",
+            ))
+            .with_retry_after(e.retry_after_seconds)
+        })?;
 
-    let stream = SseStream::start(&state.bus, Duration::from_secs_f64(KEEPALIVE_SECONDS));
+    // Revalidate the token and account for the lifetime of the stream: a
+    // deactivated user or an expired/revoked token closes it at the next tick.
+    let recheck_state = state.clone();
+    let recheck_headers = headers.clone();
+    let recheck_ip = ip;
+    let revalidate = move || {
+        let state = recheck_state.clone();
+        let headers = recheck_headers.clone();
+        let ip = recheck_ip.clone();
+        async move { authenticate(&state, &headers, ip.as_deref()).await.is_ok() }
+    };
+    let stream = SseStream::start_limited(
+        &state.bus,
+        Duration::from_secs_f64(KEEPALIVE_SECONDS),
+        permit,
+        state.stream_recheck_interval,
+        revalidate,
+    );
     let mut response_headers = HeaderMap::new();
     response_headers.insert(
         CONTENT_TYPE,
@@ -246,6 +337,7 @@ async fn events_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use tokio_stream::StreamExt;
 
     async fn next_frame(stream: &mut SseStream) -> String {
@@ -331,6 +423,68 @@ mod tests {
         assert!(stream.next().await.is_none(), "closed bus ends the stream");
     }
 
+    #[tokio::test]
+    async fn limited_stream_closes_when_revalidation_fails() {
+        let bus = EventBus::new_default();
+        let limits = Arc::new(crate::services::stream_limits::StreamLimits::new());
+        let permit = limits
+            .try_acquire("alice", StreamKind::EventStream)
+            .unwrap();
+        let mut stream = SseStream::start_limited(
+            &bus,
+            Duration::from_secs(60),
+            permit,
+            Duration::from_millis(20),
+            || async { false },
+        );
+        assert_eq!(next_frame(&mut stream).await, ": connected\n\n");
+        let ended = tokio::time::timeout(Duration::from_millis(500), stream.next())
+            .await
+            .expect("stream must close after a failed revalidation");
+        assert!(ended.is_none());
+        assert_eq!(limits.active_total(), 0, "slot released when it closes");
+    }
+
+    #[tokio::test]
+    async fn dropping_the_client_releases_the_stream_slot_immediately() {
+        let bus = EventBus::new_default();
+        let limits = Arc::new(crate::services::stream_limits::StreamLimits::new());
+        let permit = limits
+            .try_acquire("alice", StreamKind::EventStream)
+            .unwrap();
+        let mut stream = SseStream::start_limited(
+            &bus,
+            Duration::from_secs(60),
+            permit,
+            Duration::from_secs(60),
+            || async { true },
+        );
+        next_frame(&mut stream).await;
+        assert_eq!(limits.active_total(), 1);
+        drop(stream);
+        assert_eq!(limits.active_total(), 0, "drop frees the permit");
+    }
+
+    #[tokio::test]
+    async fn dropping_the_client_unsubscribes_without_waiting_for_a_send() {
+        let bus = EventBus::new_default();
+        let mut stream = SseStream::start(&bus, Duration::from_secs(60));
+        next_frame(&mut stream).await;
+        assert_eq!(bus.receiver_count(), 1);
+        drop(stream);
+        for _ in 0..100 {
+            if bus.receiver_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            bus.receiver_count(),
+            0,
+            "pump notices the disconnect before the next keepalive"
+        );
+    }
+
     #[test]
     fn data_lines_use_python_json_dumps_separators() {
         assert_eq!(
@@ -356,5 +510,86 @@ mod tests {
             .unwrap();
         let response = app.oneshot(request).await.unwrap();
         assert_eq!(response.status(), axum::http::StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn deactivated_account_closes_its_event_stream() {
+        use crate::models::enums::UserRole;
+        use crate::models::user::{self, UserNew, UserPatch};
+        use axum::body::Body;
+        use tower::ServiceExt;
+
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let _guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = crate::db::connect(&url, 4).await.expect("connect");
+        sqlx::query("DROP SCHEMA public CASCADE")
+            .execute(&pool)
+            .await
+            .expect("drop schema");
+        sqlx::query("CREATE SCHEMA public")
+            .execute(&pool)
+            .await
+            .expect("create schema");
+        crate::db::run_migrations(&pool).await.expect("migrations");
+
+        let mut state = FleetState::new(pool.clone(), crate::config::Config::default());
+        state.stream_recheck_interval = Duration::from_millis(10);
+        let user = user::create(
+            &pool,
+            UserNew {
+                username: "stream-user".into(),
+                password_hash: Some("test-hash".into()),
+                role: UserRole::Readonly,
+                is_active: true,
+                ..UserNew::default()
+            },
+        )
+        .await
+        .unwrap();
+        let token = state
+            .security
+            .jwt()
+            .create_access_token(
+                &user.id.to_string(),
+                user.role.as_str(),
+                60,
+                user.session_epoch,
+            )
+            .unwrap();
+        let app = router(state.clone());
+        let request = axum::http::Request::builder()
+            .uri("/api/events")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let mut body = response.into_body().into_data_stream();
+        let connected = body.next().await.expect("first frame").unwrap();
+        assert_eq!(&connected[..], b": connected\n\n");
+
+        user::update(
+            &pool,
+            user.id,
+            UserPatch {
+                is_active: Some(false),
+                ..UserPatch::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let ended = tokio::time::timeout(Duration::from_secs(2), body.next())
+            .await
+            .expect("the stream must close after the account is disabled");
+        assert!(ended.is_none());
+        assert_eq!(
+            state.stream_limits.active_total(),
+            0,
+            "closing the stream releases its slot"
+        );
     }
 }

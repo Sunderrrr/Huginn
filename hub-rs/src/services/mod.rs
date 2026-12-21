@@ -12,7 +12,7 @@
 
 pub mod task_events;
 
-pub use task_events::{PendingQueueWakes, QueueWaiter, TaskEvents, TaskWaiter};
+pub use task_events::{PendingQueueWakes, QueuePollGuard, QueueWaiter, TaskEvents, TaskWaiter};
 pub mod audit_anchor;
 pub mod backup;
 pub mod browser_engine;
@@ -23,6 +23,7 @@ pub mod notifications;
 pub mod oidc;
 pub mod rate_limit;
 pub mod retention;
+pub mod stream_limits;
 pub mod versioning;
 pub mod webauthn;
 

@@ -38,6 +38,17 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   rows, continuing on the next tick if a sweep hits the cap, and audits each
   run that changed something (migration 0017). The task API returns
   `output_deleted` and the dashboard shows "Output deleted".
+- **Live streams, task waits and MCP calls have limits.** A user can keep 5
+  `/api/events` streams and 20 `/api/tasks/{id}/wait` calls open, with 200 in
+  all, and the hub answers 429 with `Retry-After` beyond that. Open streams and
+  waits check the token and the account again every 60 seconds and close when
+  they are refused, so a disabled account loses its stream. A newer worker
+  long-poll for a VM replaces the parked one, which answers at once without
+  losing a claimed task. Each MCP call has a 90-second deadline and a token
+  can run 4 calls at once, with a clear error for the agent. A task already
+  created keeps its id in the response. Password hashing runs off the async
+  runtime, so a few logins no longer slow every request. `/metrics` caches its
+  figures for 5 seconds.
 - **Caddy no longer asks Let's Encrypt for a certificate it does not need.**
   With the certificate files of `deploy/certs/`, it still sent requests for
   `HUGINN_DOMAIN`, failed and retried for 30 days. To use Let's Encrypt, remove
