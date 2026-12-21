@@ -137,7 +137,7 @@ describe("AccountPage factor re-authentication", () => {
   beforeEach(() => setToken("test-token"));
   afterEach(() => vi.unstubAllGlobals());
 
-  it("asks for proof before registering a passkey and sends it to both ceremonies", async () => {
+  it("asks for proof before registering a passkey and sends it only to the finish ceremony", async () => {
     const { calls } = stubApi();
     const user = userEvent.setup();
     renderPage();
@@ -162,17 +162,13 @@ describe("AccountPage factor re-authentication", () => {
         ),
       ).toBe(true),
     );
-    expect(
-      calls.some(
-        (c) =>
-          c.method === "POST" &&
-          c.url.includes("/register/begin") &&
-          (c.body as { password?: string })?.password === "correct horse battery",
-      ),
-    ).toBe(true);
+    const begin = calls.find(
+      (c) => c.method === "POST" && c.url.includes("/register/begin"),
+    );
+    expect(begin?.body).toEqual({});
   });
 
-  it("asks for proof before enabling TOTP and sends it with the finish request", async () => {
+  it("asks for proof before enabling TOTP and sends it only with the finish request", async () => {
     const { calls } = stubApi();
     const user = userEvent.setup();
     renderPage();
@@ -187,6 +183,9 @@ describe("AccountPage factor re-authentication", () => {
     await user.type(screen.getByPlaceholderText("Enter your password"), "correct horse battery");
     await user.click(screen.getByRole("button", { name: /^confirm$/i }));
     await screen.findByText("JBSWY3DPEHPK3PXP");
+    expect(
+      calls.find((c) => c.method === "POST" && c.url.includes("/totp/enroll/begin"))?.body,
+    ).toEqual({});
 
     await user.type(screen.getByLabelText(/6-digit code/i), "123456");
     await user.click(screen.getByRole("button", { name: /^enable$/i }));
@@ -202,6 +201,42 @@ describe("AccountPage factor re-authentication", () => {
         ),
       ).toBe(true),
     );
+  });
+
+  it("sends the activation code intact at TOTP finish when the proof is a code", async () => {
+    const { calls } = stubApi();
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(await screen.findByRole("button", { name: /^enable$/i }));
+    await user.type(
+      screen.getByLabelText(/current authenticator code/i),
+      "654321",
+    );
+    await user.click(screen.getByRole("button", { name: /^confirm$/i }));
+    await screen.findByText("JBSWY3DPEHPK3PXP");
+
+    expect(
+      calls.find((c) => c.method === "POST" && c.url.includes("/totp/enroll/begin"))?.body,
+    ).toEqual({});
+
+    await user.type(screen.getByLabelText(/6-digit code/i), "123456");
+    await user.click(screen.getByRole("button", { name: /^enable$/i }));
+
+    await waitFor(() =>
+      expect(
+        calls.some(
+          (c) =>
+            c.method === "POST" &&
+            c.url.includes("/totp/enroll/finish") &&
+            (c.body as { code?: string })?.code === "123456",
+        ),
+      ).toBe(true),
+    );
+    const finish = calls.find(
+      (c) => c.method === "POST" && c.url.includes("/totp/enroll/finish"),
+    );
+    expect(finish?.body).not.toHaveProperty("code", "654321");
   });
 
   it("refuses a second confirmation while a passkey registration is pending", async () => {

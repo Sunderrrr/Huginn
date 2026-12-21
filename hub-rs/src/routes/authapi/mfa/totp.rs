@@ -20,8 +20,8 @@ use super::{
     backup_code_hash, claim_totp_code, client_ip, db_err, decrypt_totp_secret, encrypt_totp_secret,
     enrolling_actor, generate_backup_codes, map_json_rejection, mfa_throttle, now_unix,
     parse_optional_json, peer_addr, present, record_audit, require_recent_auth,
-    set_pending_totp_secret, token_response, validate_len, validate_optional_len,
-    validate_recent_auth_if_provided, AuthState, ReauthProof, TotpCodeClaim,
+    set_pending_totp_secret, token_response, validate_len, validate_optional_len, AuthState,
+    ReauthProof, TotpCodeClaim,
 };
 
 /// `TotpEnrollBeginResponse`.
@@ -106,11 +106,11 @@ pub(super) async fn totp_enroll_begin(
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     body: Bytes,
 ) -> Result<Json<TotpEnrollBeginResponse>, ApiError> {
-    let (user, is_setup) = enrolling_actor(&state, &headers, peer_addr(peer), true).await?;
-    let body = parse_optional_json::<TotpEnrollBeginRequest>(&body)?;
-    if !is_setup {
-        validate_recent_auth_if_provided(&state, &user, &body.reauth).await?;
-    }
+    let (user, _is_setup) = enrolling_actor(&state, &headers, peer_addr(peer), true).await?;
+    // The begin only creates a pending secret: the recent-identity proof is
+    // checked once at finish (after the throttle). Any proof field sent here is
+    // still accepted for older clients and ignored.
+    parse_optional_json::<TotpEnrollBeginRequest>(&body)?;
     if user.totp_enabled {
         return Err(ApiError::conflict("TOTP already enabled"));
     }

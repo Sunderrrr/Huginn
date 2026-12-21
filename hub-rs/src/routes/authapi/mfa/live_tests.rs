@@ -1224,3 +1224,263 @@ async fn an_sso_only_account_can_enrol_its_first_factor() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
+
+#[tokio::test]
+async fn totp_enroll_begin_does_not_consume_a_backup_code_proof() {
+    let Some((state, _guard)) = fresh_state(Config::default()).await else {
+        return;
+    };
+    let user_id = make_user(&state, "totp-backup-proof").await;
+    let access = state
+        .security
+        .jwt()
+        .create_access_token(&user_id.to_string(), "readonly", 5, 0)
+        .unwrap();
+    let backup_code = "12345-67890";
+    let hash = backup_code_hash(&state, backup_code);
+    crate::models::webauthn::replace_backup_codes(&state.pool, user_id, &[hash])
+        .await
+        .unwrap();
+
+    // The begin installs only a pending secret: it must not consume the proof
+    // the finish will need.
+    let (status, begin) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/totp/enroll/begin",
+            json!({"backup_code": backup_code}),
+            Some(&access),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{begin}");
+    let secret = begin["secret"].as_str().unwrap();
+    let code = crate::security::totp_code_at(secret, now_unix()).unwrap();
+
+    let (status, body) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/totp/enroll/finish",
+            json!({"code": code, "backup_code": backup_code}),
+            Some(&access),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["backup_codes"]
+        .as_array()
+        .is_some_and(|c| !c.is_empty()));
+}
+
+#[tokio::test]
+async fn totp_enroll_begin_requires_no_proof_and_ignores_supplied_proof() {
+    let Some((state, _guard)) = fresh_state(Config::default()).await else {
+        return;
+    };
+    let user_id = make_user(&state, "totp-begin-no-proof").await;
+    let access = state
+        .security
+        .jwt()
+        .create_access_token(&user_id.to_string(), "readonly", 5, 0)
+        .unwrap();
+
+    let (status, body) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/totp/enroll/begin",
+            json!({}),
+            Some(&access),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Proof is only checked at finish (after the throttle): a begin carrying a
+    // wrong password succeeds instead of probing password hashes.
+    let (status, body) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/totp/enroll/begin",
+            json!({"password": "wrong password"}),
+            Some(&access),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn webauthn_register_begin_requires_no_proof_and_ignores_supplied_proof() {
+    let Some((state, _guard)) = fresh_state(wa_config()).await else {
+        return;
+    };
+    let user_id = make_user(&state, "passkey-begin-no-proof").await;
+    let access = state
+        .security
+        .jwt()
+        .create_access_token(&user_id.to_string(), "readonly", 5, 0)
+        .unwrap();
+
+    let (status, body) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/webauthn/register/begin",
+            json!({}),
+            Some(&access),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/webauthn/register/begin",
+            json!({"password": "wrong password"}),
+            Some(&access),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn passkey_enroll_accepts_a_totp_code_sent_to_begin_and_finish() {
+    let Some((state, _guard)) = fresh_state(wa_config()).await else {
+        return;
+    };
+    let (user_id, secret) = make_totp_user(&state, "passkey-totp-proof").await;
+    let (access, _challenge) = totp_tokens(&state, user_id);
+    let code = crate::security::totp_code_at(&secret, now_unix()).unwrap();
+    let key = FabricatedKey::es256();
+
+    let (status, options) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/webauthn/register/begin",
+            json!({"code": code}),
+            Some(&access),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{options}");
+    let attestation = make_attestation(
+        &key,
+        &challenge_bytes(&options),
+        b"passkey-totp-proof-credential-32!",
+        0,
+    );
+
+    let (status, body) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/webauthn/register/finish",
+            json!({"name": "totp proof", "credential": attestation, "code": code}),
+            Some(&access),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["name"], json!("totp proof"));
+}
+
+#[tokio::test]
+async fn totp_enroll_finish_without_proof_is_unauthorized() {
+    let Some((state, _guard)) = fresh_state(Config::default()).await else {
+        return;
+    };
+    let user_id = make_user(&state, "totp-finish-no-proof").await;
+    let access = state
+        .security
+        .jwt()
+        .create_access_token(&user_id.to_string(), "readonly", 5, 0)
+        .unwrap();
+    let (status, begin) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/totp/enroll/begin",
+            json!({}),
+            Some(&access),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{begin}");
+    let secret = begin["secret"].as_str().unwrap();
+    let code = crate::security::totp_code_at(secret, now_unix()).unwrap();
+
+    let (status, body) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/totp/enroll/finish",
+            json!({"code": code}),
+            Some(&access),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+}
+
+#[tokio::test]
+async fn totp_enroll_finish_bad_password_goes_through_the_throttle() {
+    let Some((state, _guard)) = fresh_state(Config::default()).await else {
+        return;
+    };
+    let user_id = make_user(&state, "totp-finish-throttle").await;
+    let access = state
+        .security
+        .jwt()
+        .create_access_token(&user_id.to_string(), "readonly", 5, 0)
+        .unwrap();
+    let (status, begin) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/totp/enroll/begin",
+            json!({}),
+            Some(&access),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{begin}");
+    let secret = begin["secret"].as_str().unwrap();
+    let code = crate::security::totp_code_at(secret, now_unix()).unwrap();
+
+    for attempt in 0..10 {
+        let (status, body) = send(
+            &state,
+            request(
+                "POST",
+                "/api/auth/mfa/totp/enroll/finish",
+                json!({"code": code, "password": "wrong password"}),
+                Some(&access),
+            ),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "attempt {attempt}: {body}"
+        );
+    }
+    let (status, body) = send(
+        &state,
+        request(
+            "POST",
+            "/api/auth/mfa/totp/enroll/finish",
+            json!({"code": code, "password": "wrong password"}),
+            Some(&access),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+}

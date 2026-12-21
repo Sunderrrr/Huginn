@@ -166,13 +166,6 @@ impl ReauthProof {
         validate_optional_len("code", &self.code, 10)?;
         validate_optional_len("backup_code", &self.backup_code, 16)
     }
-
-    fn is_empty(&self) -> bool {
-        present(&self.password).is_none()
-            && present(&self.code).is_none()
-            && present(&self.backup_code).is_none()
-            && self.credential.as_ref().is_none_or(|v| v.is_null())
-    }
 }
 
 /// Whether a sensitive factor change needs a recent-identity proof. A
@@ -242,24 +235,6 @@ pub(super) async fn require_recent_auth(
 ) -> Result<(), ApiError> {
     proof.validate()?;
     if !reauth_required(state, user).await? {
-        return Ok(());
-    }
-    if reauth_proof_valid(state, user, proof).await? {
-        Ok(())
-    } else {
-        Err(ApiError::unauthorized("re-authentication required"))
-    }
-}
-
-/// Validate a proof only when one was supplied (used at enroll/begin so a
-/// wrong password fails early without making proof mandatory there).
-pub(super) async fn validate_recent_auth_if_provided(
-    state: &AuthState,
-    user: &crate::models::user::User,
-    proof: &ReauthProof,
-) -> Result<(), ApiError> {
-    proof.validate()?;
-    if proof.is_empty() {
         return Ok(());
     }
     if reauth_proof_valid(state, user, proof).await? {
