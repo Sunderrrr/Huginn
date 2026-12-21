@@ -563,8 +563,10 @@ export interface ReauthProof {
 
 export function useTotpEnrollBegin() {
   return useMutation({
-    mutationFn: (proof?: ReauthProof) =>
-      api.post<TotpEnrollBegin>("/api/auth/mfa/totp/enroll/begin", proof ?? {}),
+    // The begin installs a pending secret only; the recent-identity proof is
+    // checked at finish (after the throttle), never at begin.
+    mutationFn: () =>
+      api.post<TotpEnrollBegin>("/api/auth/mfa/totp/enroll/begin", {}),
   });
 }
 
@@ -608,9 +610,11 @@ export function useRegisterPasskey() {
     mutationFn: async (vars?: { name?: string } & ReauthProof) => {
       const { name: requestedName, ...proof } = vars ?? {};
       const { startRegistration } = await import("@simplewebauthn/browser");
+      // The begin only creates the single-use challenge; the proof is checked
+      // once at finish (after the guard), so it is sent only there.
       const options = await api.post<Record<string, unknown>>(
         "/api/auth/mfa/webauthn/register/begin",
-        proof,
+        {},
       );
       const attestation = await startRegistration({ optionsJSON: options as never });
       const name = requestedName || `Passkey · ${new Date().toLocaleDateString()}`;

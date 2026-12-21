@@ -20,7 +20,7 @@ use super::{
     client_ip, db_err, enrolling_actor, get_principal, map_json_rejection, parse_optional_json,
     peer_addr, purge_expired_webauthn_challenges, record_audit, reject_mcp_principal,
     require_human, require_recent_auth, token_response, validate_len, validate_optional_len,
-    validate_recent_auth_if_provided, AuthState, ReauthProof, TokenResponse,
+    AuthState, ReauthProof, TokenResponse,
 };
 
 /// Optional body of `register/begin` (recent-identity proof fields).
@@ -141,11 +141,11 @@ pub(super) async fn webauthn_register_begin(
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     body: Bytes,
 ) -> Result<Json<RegistrationOptions>, ApiError> {
-    let (user, is_setup) = enrolling_actor(&state, &headers, peer_addr(peer), true).await?;
-    let body = parse_optional_json::<WebAuthnRegisterBeginRequest>(&body)?;
-    if !is_setup {
-        validate_recent_auth_if_provided(&state, &user, &body.reauth).await?;
-    }
+    let (user, _is_setup) = enrolling_actor(&state, &headers, peer_addr(peer), true).await?;
+    // The begin only stores a single-use challenge: the recent-identity proof
+    // is checked once at finish (after the guard). Any proof field sent here
+    // is still accepted for older clients and ignored.
+    parse_optional_json::<WebAuthnRegisterBeginRequest>(&body)?;
     webauthn_guard(&state, &headers, peer_addr(peer))?;
     // Opportunistic cleanup of the challenges that can no longer be used.
     purge_expired_webauthn_challenges(&state).await;

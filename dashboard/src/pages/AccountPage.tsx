@@ -129,7 +129,7 @@ export function AccountPage() {
     if (enrollBegin.isPending || registerPasskey.isPending) return;
     try {
       if (reauthAction === "totp") {
-        setSecret(await enrollBegin.mutateAsync(proof));
+        setSecret(await enrollBegin.mutateAsync());
         setTotpProof(proof);
       } else if (reauthAction === "passkey") {
         await registerPasskey.mutateAsync(proof);
@@ -164,7 +164,9 @@ export function AccountPage() {
     e.preventDefault();
     if (enrollFinish.isPending) return;
     try {
-      const res = await enrollFinish.mutateAsync({ code: totpCode, ...totpProof });
+      // `code` is the 6-digit activation code: it must win over any `code`
+      // field carried by the re-authentication proof.
+      const res = await enrollFinish.mutateAsync({ ...totpProof, code: totpCode });
       setBackupCodes(res.backup_codes);
       setSecret(null);
       setTotpCode("");
