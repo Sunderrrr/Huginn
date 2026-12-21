@@ -735,12 +735,15 @@ async fn network_filter_probe_distinguishes_timeout_success_and_local_errors() {
         "{err}"
     );
 
-    // A closed port (connection refused) is a distinct probe failure.
-    let closed = tokio::net::TcpListener::bind((address, 0))
-        .await
+    // A closed port (connection refused) is a distinct probe failure. Bind
+    // without listening and keep the socket alive: the bound port stays
+    // reserved for the whole check, so a parallel test cannot steal it by
+    // listening on 0.0.0.0 and turn the refuse into a success.
+    let closed = tokio::net::TcpSocket::new_v4().expect("tcp socket");
+    closed
+        .bind(std::net::SocketAddr::from((address, 0)))
         .expect("bind");
     let closed_port = closed.local_addr().expect("addr").port();
-    drop(closed);
     let err = verify_network_filter_from(
         std::net::Ipv4Addr::LOCALHOST,
         address,
