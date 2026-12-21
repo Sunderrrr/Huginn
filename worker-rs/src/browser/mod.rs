@@ -117,17 +117,64 @@ pub(crate) const MAX_STDOUT: usize = 1 << 20;
 // Obscura install discovery
 // ---------------------------------------------------------------------------
 
+/// Ordering key for an installed version directory. Real semver versions
+/// (prereleases included) rank above names that [`install::version_gate`]
+/// accepts but `semver` rejects, so every installable name stays discoverable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ParsedVersion {
+    Semver(semver::Version),
+    NonSemver(String),
+}
+
+impl Ord for ParsedVersion {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Semver(a), Self::Semver(b)) => a.cmp(b),
+            (Self::Semver(_), Self::NonSemver(_)) => std::cmp::Ordering::Greater,
+            (Self::NonSemver(_), Self::Semver(_)) => std::cmp::Ordering::Less,
+            (Self::NonSemver(a), Self::NonSemver(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for ParsedVersion {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// Parse an installed version directory name using the install naming rule
-/// and semver ordering. Non-version directories are skipped by the caller.
-pub(crate) fn parse_version(name: &str) -> Option<semver::Version> {
+/// and semver ordering. Short numeric tags accepted by `version_gate` (`v1`,
+/// `v0.2`) are completed to semver (`1.0.0`, `0.2.0`); any other accepted name
+/// is still returned as [`ParsedVersion::NonSemver`] so it is discovered.
+/// Non-version directories are skipped by the caller.
+pub(crate) fn parse_version(name: &str) -> Option<ParsedVersion> {
     install::version_gate(name).ok()?;
-    semver::Version::parse(name.strip_prefix('v')?).ok()
+    let raw = name.strip_prefix('v')?;
+    if let Ok(version) = semver::Version::parse(raw) {
+        return Some(ParsedVersion::Semver(version));
+    }
+    let parts: Vec<&str> = raw.split('.').collect();
+    if (1..=2).contains(&parts.len())
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+    {
+        let mut padded = raw.to_owned();
+        for _ in parts.len()..3 {
+            padded.push_str(".0");
+        }
+        if let Ok(version) = semver::Version::parse(&padded) {
+            return Some(ParsedVersion::Semver(version));
+        }
+    }
+    Some(ParsedVersion::NonSemver(name.to_owned()))
 }
 
 /// The newest `<root>/<version>/obscura` binary under one install root.
 pub(crate) fn newest_binary(root: &Path) -> Option<PathBuf> {
     let entries = std::fs::read_dir(root).ok()?;
-    let mut best: Option<(semver::Version, PathBuf)> = None;
+    let mut best: Option<(ParsedVersion, PathBuf)> = None;
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };

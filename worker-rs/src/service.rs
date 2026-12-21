@@ -77,7 +77,7 @@ pub(crate) fn quote_systemd_path(path: &std::path::Path) -> String {
         .replace('$', "$$");
     if text
         .chars()
-        .any(|c| c.is_whitespace() || c == '"' || c == '\\')
+        .any(|c| c.is_whitespace() || c == '"' || c == '\\' || c == '\'')
     {
         format!("\"{escaped}\"")
     } else {
@@ -243,6 +243,14 @@ mod tests {
         assert!(
             content.contains("ExecStart=\"/opt/a\\\"b\\\\c\" run --state-dir /var/lib/huginn"),
             "{content}"
+        );
+    }
+
+    #[test]
+    fn test_quote_systemd_path_wraps_single_quote_in_double_quotes() {
+        assert_eq!(
+            quote_systemd_path(std::path::Path::new("/opt/it's/huginn-worker")),
+            "\"/opt/it's/huginn-worker\""
         );
     }
 

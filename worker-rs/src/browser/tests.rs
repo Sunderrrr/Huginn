@@ -589,6 +589,67 @@ fn prerelease_version_directory_is_discovered_and_reported() {
 }
 
 #[test]
+fn short_and_non_semver_names_accepted_by_version_gate_are_discovered() {
+    // `v0.2` is a path-safe name accepted by the install gate: it must be
+    // discovered (completed to 0.2.0) and still rank below a real semver.
+    let dir = crate::config::testutil::temp_dir("obscura-short-version");
+    for version in ["v0.2", "v0.3.0"] {
+        let v = dir.join(version);
+        std::fs::create_dir_all(&v).unwrap();
+        std::fs::write(v.join("obscura"), b"#!/bin/sh\n").unwrap();
+    }
+    assert_eq!(
+        newest_binary(&dir),
+        Some(dir.join("v0.3.0").join("obscura"))
+    );
+
+    let only_short = crate::config::testutil::temp_dir("obscura-only-short");
+    let short = only_short.join("v0.2");
+    std::fs::create_dir_all(&short).unwrap();
+    std::fs::write(short.join("obscura"), b"#!/bin/sh\n").unwrap();
+    assert_eq!(
+        newest_binary(&only_short),
+        Some(short.join("obscura")),
+        "v0.2/obscura must be found"
+    );
+
+    // Prereleases still order below the release.
+    let prerelease = crate::config::testutil::temp_dir("obscura-prerelease-order");
+    for version in ["v1.0.0-rc.1", "v1.0.0"] {
+        let v = prerelease.join(version);
+        std::fs::create_dir_all(&v).unwrap();
+        std::fs::write(v.join("obscura"), b"#!/bin/sh\n").unwrap();
+    }
+    assert_eq!(
+        newest_binary(&prerelease),
+        Some(prerelease.join("v1.0.0").join("obscura"))
+    );
+
+    // A name that stays non-semver (four numbers) is still discovered, but
+    // ranks below every semver name.
+    let four = crate::config::testutil::temp_dir("obscura-four-numbers");
+    let four_dir = four.join("v0.2.4.1");
+    std::fs::create_dir_all(&four_dir).unwrap();
+    std::fs::write(four_dir.join("obscura"), b"#!/bin/sh\n").unwrap();
+    assert_eq!(
+        newest_binary(&four),
+        Some(four_dir.join("obscura")),
+        "v0.2.4.1/obscura must be found when it is alone"
+    );
+    let with_semver = crate::config::testutil::temp_dir("obscura-four-with-semver");
+    for version in ["v0.2.4.1", "v0.1.0"] {
+        let v = with_semver.join(version);
+        std::fs::create_dir_all(&v).unwrap();
+        std::fs::write(v.join("obscura"), b"#!/bin/sh\n").unwrap();
+    }
+    assert_eq!(
+        newest_binary(&with_semver),
+        Some(with_semver.join("v0.1.0").join("obscura")),
+        "a non-semver name must rank below any semver version"
+    );
+}
+
+#[test]
 fn the_installed_engine_version_is_reported() {
     // The heartbeat reports the installed engine version so the dashboard
     // can show whether a node can run browser steps.
