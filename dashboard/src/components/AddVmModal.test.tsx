@@ -27,7 +27,7 @@ function user(): User {
   };
 }
 
-type Handler = (url: string, init?: RequestInit) => Response;
+type Handler = (url: string, init?: RequestInit) => Response | Promise<Response>;
 
 interface StubOptions {
   scriptHtml?: boolean;
@@ -511,8 +511,7 @@ describe("AddVmModal", () => {
     });
   });
 
-  it("flags legacy unlimited auto-approve tokens in the list", async () => {
-    const base = {
+  it("flags legacy unlimited auto-approve tokens in the list", async () => {    const base = {
       uses_count: 0,
       install_browser: false,
       revoked_at: null,
@@ -558,5 +557,43 @@ describe("AddVmModal", () => {
     expect(await screen.findByText("legacy-no-uses")).toBeInTheDocument();
     expect(screen.getByText("limited-auto")).toBeInTheDocument();
     expect(screen.getAllByText(/auto-approve ignored/i)).toHaveLength(2);
+  });
+
+  it("disables every revoke button while a revocation is pending", async () => {
+    const base = {
+      uses_count: 0,
+      max_uses: 1,
+      auto_approve: false,
+      install_browser: false,
+      revoked_at: null,
+      expires_at: "2099-01-01T00:00:00Z",
+      created_at: "2026-01-01T00:00:00Z",
+    };
+    const tokens = [
+      { ...base, id: "t1", label: "first-invite" },
+      { ...base, id: "t2", label: "second-invite" },
+    ];
+    stubApi({}, (url, init) => {
+      const method = init?.method ?? "GET";
+      if (url.includes("/api/enrollment-tokens") && method === "GET") {
+        return new Response(JSON.stringify(tokens), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/api/enrollment-tokens") && method === "DELETE") {
+        return new Promise<Response>(() => {});
+      }
+      return new Response("[]", { status: 200 });
+    });
+    renderModal();
+
+    expect(await screen.findByText("first-invite")).toBeInTheDocument();
+    const buttons = screen.getAllByRole("button", { name: "Revoke" });
+    expect(buttons).toHaveLength(2);
+
+    fireEvent.click(buttons[0]);
+    await waitFor(() => expect(buttons[0]).toBeDisabled());
+    expect(buttons[1]).toBeDisabled();
   });
 });

@@ -118,12 +118,13 @@ function resultColor(status: string | null): string {
 export function HomePage() {
   const { user } = useAuth();
   const toast = useToast();
+  const isAdmin = user?.role === "admin";
+  const canViewAudit = isAdmin || user?.role === "operator";
   const { data: vms, error: vmsError } = useVms();
   const { data: settings, error: settingsError } = useSettings();
-  const { data: audit, error: auditError } = useAudit({ limit: 14 });
-  const isAdmin = user?.role === "admin";
+  const { data: audit, error: auditError } = useAudit({ limit: 14, enabled: canViewAudit });
   const { data: schedules, error: schedulesError } = useSchedules({ enabled: isAdmin });
-  const pageError = vmsError ?? settingsError ?? auditError ?? schedulesError;
+  const pageError = vmsError ?? settingsError ?? (canViewAudit ? auditError : undefined) ?? schedulesError;
   const triggerUpdate = useTriggerUpdate();
   const [updatingAll, setUpdatingAll] = useState(false);
 

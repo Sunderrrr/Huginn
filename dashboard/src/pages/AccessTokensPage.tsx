@@ -236,7 +236,7 @@ export function AccessTokensPage() {
                         className="field"
                         style={{ height: 28, width: 100, padding: "2px 8px" }}
                         value={t.rate_profile}
-                        disabled={setProfile.isPending && setProfile.variables?.id === t.id}
+                        disabled={setProfile.isPending}
                         onChange={(e) => saveProfile(t.id, e.target.value as RateProfile)}
                       >
                         {RATE_PROFILES.map((profile) => (
@@ -267,7 +267,7 @@ export function AccessTokensPage() {
                         <button
                           className="btn btn--sm btn--primary"
                           onClick={() => saveIp(t.id)}
-                          disabled={update.isPending && update.variables?.id === t.id}
+                          disabled={update.isPending}
                           aria-busy={update.isPending && update.variables?.id === t.id}
                           aria-label="save"
                         >
@@ -315,7 +315,7 @@ export function AccessTokensPage() {
                     {t.owner_id === me?.id && (
                       <button
                         className="btn btn--danger btn--sm"
-                        disabled={revoke.isPending && revoke.variables === t.id}
+                        disabled={revoke.isPending}
                         aria-busy={revoke.isPending && revoke.variables === t.id}
                         aria-label="Revoke"
                         onClick={async () => {

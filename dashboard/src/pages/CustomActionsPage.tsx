@@ -156,7 +156,7 @@ export function CustomActionsPage() {
                   <td>
                     <button
                       className={`btn btn--sm ${a.enabled ? "btn--ghost" : ""}`}
-                      disabled={update.isPending && update.variables?.id === a.id}
+                      disabled={update.isPending}
                       aria-busy={update.isPending && update.variables?.id === a.id}
                       aria-label={a.enabled ? "on" : "off"}
                       onClick={() => {
@@ -179,7 +179,7 @@ export function CustomActionsPage() {
                   <td style={{ textAlign: "right" }}>
                     <button
                       className="btn btn--danger btn--sm"
-                      disabled={del.isPending && del.variables === a.id}
+                      disabled={del.isPending}
                       aria-busy={del.isPending && del.variables === a.id}
                       aria-label="Delete"
                       onClick={() => {

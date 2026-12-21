@@ -22,6 +22,24 @@ const ADMIN: User = {
   vm_ids: [VM_ID],
 };
 
+const OPERATOR: User = {
+  id: "u2",
+  username: "operator",
+  email: null,
+  role: "operator",
+  is_active: true,
+  vm_ids: [VM_ID],
+};
+
+const READONLY: User = {
+  id: "u3",
+  username: "viewer",
+  email: null,
+  role: "readonly",
+  is_active: true,
+  vm_ids: [VM_ID],
+};
+
 function vm(os: string | null = "linux"): VM {
   return {
     id: VM_ID,
@@ -117,9 +135,12 @@ function renderPage() {
 
 interface DetailStubOptions {
   currentVm?: VM;
+  user?: User;
   vmError?: { status: number; detail: string };
   execModeError?: { status: number; detail: string };
   revokeError?: { status: number; detail: string };
+  auditError?: { status: number; detail: string };
+  tagsError?: { status: number; detail: string };
 }
 
 function stubDetail(options: DetailStubOptions = {}) {
@@ -142,10 +163,20 @@ function stubDetail(options: DetailStubOptions = {}) {
       const method = init?.method ?? "GET";
       const body = init?.body ? JSON.parse(String(init.body)) : undefined;
       calls.push({ method, url, body });
-      if (url.includes("/api/auth/me")) return json(ADMIN);
+      if (url.includes("/api/auth/me")) return json(options.user ?? ADMIN);
       if (url.includes("/api/settings")) return json({});
-      if (url.includes("/api/audit")) return json([]);
-      if (url.includes("/api/tags")) return json([]);
+      if (url.includes("/api/audit")) {
+        if (options.auditError) {
+          return json({ detail: options.auditError.detail }, options.auditError.status);
+        }
+        return json([]);
+      }
+      if (url.includes("/api/tags")) {
+        if (options.tagsError) {
+          return json({ detail: options.tagsError.detail }, options.tagsError.status);
+        }
+        return json([]);
+      }
       if (url.includes("/api/actions")) return json([]);
       if (url.includes(`/api/vms/${VM_ID}/exec-mode`)) {
         if (options.execModeError) {
@@ -345,5 +376,42 @@ describe("VMDetailPage states and actions", () => {
     const dialog = await screen.findByRole("dialog", { name: /revoke node/i });
     expect(dialog).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /cancel/i })).toHaveFocus();
+  });
+
+  it("does not request audit or show its error for a read-only user", async () => {
+    const stub = stubDetail({
+      user: READONLY,
+      auditError: { status: 403, detail: "operator privileges required" },
+    });
+    renderPage();
+
+    await screen.findByText("vm-1");
+    await waitFor(() => expect(stub.calls.some((c) => c.url.includes("/api/settings"))).toBe(true));
+    expect(stub.calls.some((c) => c.url.includes("/api/audit"))).toBe(false);
+    expect(screen.queryByText(/could not load activity/i)).toBeNull();
+  });
+
+  it("does not request tags or show the tag-list error for a read-only user", async () => {
+    const stub = stubDetail({
+      user: READONLY,
+      tagsError: { status: 403, detail: "operator privileges required" },
+    });
+    renderPage();
+
+    await screen.findByText("vm-1");
+    await waitFor(() => expect(stub.calls.some((c) => c.url.includes("/api/settings"))).toBe(true));
+    expect(stub.calls.some((c) => c.url.includes("/api/tags"))).toBe(false);
+    expect(screen.queryByText(/could not load tags/i)).toBeNull();
+  });
+
+  it("requests tags and shows the tag-list error for an operator", async () => {
+    const stub = stubDetail({
+      user: OPERATOR,
+      tagsError: { status: 500, detail: "tags unavailable" },
+    });
+    renderPage();
+
+    expect(await screen.findByText(/could not load tags/i)).toHaveTextContent(/tags unavailable/i);
+    expect(stub.calls.some((c) => c.url.includes("/api/tags"))).toBe(true);
   });
 });
