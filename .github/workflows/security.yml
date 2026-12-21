@@ -65,7 +65,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Review the dependency changes
-        uses: actions/dependency-review-action@2031cfc080254a8a887f58cffee85186f0e49e48 # v4
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v4
         with:
           # Only HIGH/CRITICAL block a merge: a moderate advisory in a
           # dev-only dependency is reported but does not stop the day.
