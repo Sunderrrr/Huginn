@@ -9,6 +9,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ApiError;
+use crate::models::enums::ExecMode;
 use crate::models::task::UpdateTaskNew;
 use crate::models::vm::{VmPatch, VM};
 use crate::models::VMState;
@@ -38,6 +39,10 @@ pub struct HeartbeatRequest {
     /// existing value; the value is validated using enrollment's constraints.
     #[serde(default)]
     pub os_info: Option<serde_json::Value>,
+    /// Local max exec mode ceiling from worker.json. Only known modes are
+    /// stored; an invalid value is ignored and preserves the previous report.
+    #[serde(default)]
+    pub max_exec_mode: Option<String>,
 }
 
 /// Distinguish an absent field (`None`) from an explicit `null`
@@ -51,6 +56,17 @@ where
 }
 
 impl HeartbeatRequest {
+    /// Known local ceiling reported by the worker; unknown values are ignored.
+    /// This value is displayed only and never used to authorize a task.
+    fn reported_max_exec_mode(&self) -> Option<ExecMode> {
+        match self.max_exec_mode.as_deref() {
+            Some("whitelist") => Some(ExecMode::Whitelist),
+            Some("custom") => Some(ExecMode::Custom),
+            Some("unrestricted") => Some(ExecMode::Unrestricted),
+            _ => None,
+        }
+    }
+
     fn validate(&self) -> Result<(), ApiError> {
         if let Some(v) = &self.worker_version {
             if v.chars().count() > 64 {
@@ -146,6 +162,15 @@ pub(super) async fn heartbeat(
         .is_none()
     {
         return Err(ApiError::forbidden("worker not approved"));
+    }
+    if let Some(mode) = body.reported_max_exec_mode() {
+        if crate::models::vm::update_max_exec_mode(&state.pool, vm.id, mode, Utc::now())
+            .await
+            .map_err(db_err)?
+            .is_none()
+        {
+            return Err(ApiError::forbidden("worker not approved"));
+        }
     }
     // The engine state the worker reports (migrations/0009): a node with no
     // engine reports an explicit null, which the dashboard shows as "not
@@ -281,6 +306,7 @@ mod tests {
             ip_address: Some("192.168.1.9".into()),
             browser_engine_version: None,
             os_info: None,
+            max_exec_mode: None,
         };
         assert!(ok.validate().is_ok());
         let bad = HeartbeatRequest {
@@ -288,6 +314,7 @@ mod tests {
             ip_address: Some("<script>".into()),
             browser_engine_version: None,
             os_info: None,
+            max_exec_mode: None,
         };
         assert!(bad.validate().is_err());
     }
@@ -301,6 +328,7 @@ mod tests {
             ip_address: None,
             browser_engine_version: Some(Some("v0.2.5".into())),
             os_info: None,
+            max_exec_mode: None,
         };
         assert!(ok.validate().is_ok());
         // Explicitly "no engine" is valid.
@@ -309,6 +337,7 @@ mod tests {
             ip_address: None,
             browser_engine_version: Some(None),
             os_info: None,
+            max_exec_mode: None,
         };
         assert!(none.validate().is_ok());
         // A version with a space or a control character is refused.
@@ -317,6 +346,7 @@ mod tests {
             ip_address: None,
             browser_engine_version: Some(Some("v0.2.5\nrm -rf /".into())),
             os_info: None,
+            max_exec_mode: None,
         };
         assert!(bad.validate().is_err());
         let empty = HeartbeatRequest {
@@ -324,6 +354,7 @@ mod tests {
             ip_address: None,
             browser_engine_version: Some(Some(String::new())),
             os_info: None,
+            max_exec_mode: None,
         };
         assert!(empty.validate().is_err());
     }
@@ -350,6 +381,28 @@ mod tests {
             nested_os_info.validate().is_err(),
             "nested os_info must respect a total bound"
         );
+    }
+
+    #[test]
+    fn heartbeat_parses_only_known_max_exec_modes() {
+        let known = |raw: &str| HeartbeatRequest {
+            max_exec_mode: Some(raw.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            known("whitelist").reported_max_exec_mode(),
+            Some(ExecMode::Whitelist)
+        );
+        assert_eq!(
+            known("custom").reported_max_exec_mode(),
+            Some(ExecMode::Custom)
+        );
+        assert_eq!(
+            known("unrestricted").reported_max_exec_mode(),
+            Some(ExecMode::Unrestricted)
+        );
+        assert_eq!(known("root").reported_max_exec_mode(), None);
+        assert_eq!(HeartbeatRequest::default().reported_max_exec_mode(), None);
     }
 
     #[test]
@@ -1013,6 +1066,70 @@ mod tests {
             .headers_mut()
             .insert("x-worker-secret", fixture.secret.parse().unwrap());
         fixture.app.clone().oneshot(request).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn heartbeat_records_valid_max_exec_mode_and_ignores_invalid_or_absent() {
+        use axum::http::StatusCode;
+        use tower::ServiceExt;
+
+        let Some((_guard, fx)) = setup_auto_update_fixture("v1.0.0").await else {
+            return;
+        };
+        let send = |body: serde_json::Value| {
+            let fx = &fx;
+            async move {
+                let mut request = crate::routes::worker::testing::json_request(
+                    "POST",
+                    "/api/worker/heartbeat",
+                    body,
+                );
+                request
+                    .headers_mut()
+                    .insert("x-worker-id", fx.vm.id.to_string().parse().unwrap());
+                request
+                    .headers_mut()
+                    .insert("x-worker-secret", fx.secret.parse().unwrap());
+                fx.app.clone().oneshot(request).await.unwrap()
+            }
+        };
+        let stored_mode = || async {
+            let (mode,): (Option<String>,) =
+                sqlx::query_as("SELECT max_exec_mode::text FROM vms WHERE id = $1")
+                    .bind(fx.vm.id)
+                    .fetch_one(&fx.pool)
+                    .await
+                    .expect("read max_exec_mode");
+            mode
+        };
+
+        let response = send(serde_json::json!({"max_exec_mode": "whitelist"})).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(stored_mode().await.as_deref(), Some("whitelist"));
+
+        let response = send(serde_json::json!({"max_exec_mode": "root"})).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "invalid value is ignored"
+        );
+        assert_eq!(
+            stored_mode().await.as_deref(),
+            Some("whitelist"),
+            "an invalid value must not overwrite the stored limit"
+        );
+
+        let response = send(serde_json::json!({"max_exec_mode": "custom"})).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(stored_mode().await.as_deref(), Some("custom"));
+
+        let response = send(serde_json::json!({"worker_version": "v1.0.0"})).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            stored_mode().await.as_deref(),
+            Some("custom"),
+            "an absent field must preserve the stored limit"
+        );
     }
 
     async fn pending_update_count(pool: &sqlx::PgPool, vm_id: uuid::Uuid) -> i64 {

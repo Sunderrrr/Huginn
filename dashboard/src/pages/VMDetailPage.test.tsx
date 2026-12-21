@@ -40,7 +40,7 @@ const READONLY: User = {
   vm_ids: [VM_ID],
 };
 
-function vm(os: string | null = "linux"): VM {
+function vm(os: string | null = "linux", overrides: Partial<VM> = {}): VM {
   return {
     id: VM_ID,
     name: "vm-1",
@@ -50,6 +50,7 @@ function vm(os: string | null = "linux"): VM {
     os,
     state: "active",
     exec_mode: "whitelist",
+    max_exec_mode: null,
     worker_version: "1.0.0",
     last_heartbeat_at: null,
     enrolled_at: null,
@@ -59,6 +60,7 @@ function vm(os: string | null = "linux"): VM {
     browser_enabled: false,
     browser_engine_version: null,
     browser_engine_reported_at: null,
+    ...overrides,
   };
 }
 
@@ -66,6 +68,7 @@ interface StubOptions {
   scriptHtml?: boolean;
   scriptStatus?: number;
   os?: string | null;
+  vmOverrides?: Partial<VM>;
 }
 
 function stubApi(options: StubOptions = {}) {
@@ -81,7 +84,8 @@ function stubApi(options: StubOptions = {}) {
           }),
         );
       if (url.includes("/api/auth/me")) return json(ADMIN);
-      if (url.includes(`/api/vms/${VM_ID}`)) return json(vm(options.os));
+      if (url.includes(`/api/vms/${VM_ID}`))
+        return json(vm(options.os, options.vmOverrides));
       if (url.includes("/api/settings")) return json({});
       if (url.includes("/api/audit")) return json([]);
       if (url.includes("/api/tags")) return json([]);
@@ -247,6 +251,39 @@ describe("VMDetailPage uninstall command", () => {
 
     expect(await screen.findByRole("alert")).toHaveTextContent(/500/);
     expect(screen.queryByText(/uninstall\.sh/)).toBeNull();
+  });
+
+  it("shows the requested mode, the local limit and the effective mode", async () => {
+    stubApi({
+      vmOverrides: { exec_mode: "unrestricted", max_exec_mode: "custom" },
+    });
+    renderPage();
+
+    await screen.findByText(/requested mode/i);
+    expect(
+      screen.getByText(/^requested mode$/i).parentElement,
+    ).toHaveTextContent(/unrestricted/);
+    expect(screen.getByText(/^local limit$/i).parentElement).toHaveTextContent(
+      /custom/,
+    );
+    expect(
+      screen.getByText(/^effective mode$/i).parentElement,
+    ).toHaveTextContent(/custom/);
+  });
+
+  it("shows not reported for the local limit of an old worker", async () => {
+    stubApi({
+      vmOverrides: { exec_mode: "unrestricted", max_exec_mode: null },
+    });
+    renderPage();
+
+    await screen.findByText(/requested mode/i);
+    expect(screen.getByText(/^local limit$/i).parentElement).toHaveTextContent(
+      /not reported/i,
+    );
+    expect(
+      screen.getByText(/^effective mode$/i).parentElement,
+    ).toHaveTextContent(/unrestricted/);
   });
 });
 

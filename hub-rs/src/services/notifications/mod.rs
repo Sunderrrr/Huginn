@@ -429,6 +429,7 @@ pub(crate) mod testing {
             os_info: json!({"os": "linux"}),
             state: VMState::Active,
             exec_mode: ExecMode::Whitelist,
+            max_exec_mode: None,
             worker_version: Some("1.0.0".into()),
             worker_secret_hash: Some("deadbeef".into()),
             enrollment_token_id: None,

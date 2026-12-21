@@ -29,8 +29,14 @@ fn token_cache_key(token: &str) -> String {
     hex
 }
 
+struct CacheEntry {
+    ok: bool,
+    role: Option<String>,
+    expires_at: Instant,
+}
+
 pub struct TokenValidator {
-    cache: Mutex<HashMap<(String, String), (bool, Instant)>>,
+    cache: Mutex<HashMap<(String, String), CacheEntry>>,
     /// Insertion order for FIFO eviction — `clear()` on cap let an attacker
     /// flush every valid entry with a burst of bogus bearers.
     order: Mutex<Vec<(String, String)>>,
@@ -56,16 +62,22 @@ impl TokenValidator {
         );
         {
             let cache = self.cache.lock().await;
-            if let Some((ok, expires_at)) = cache.get(&key) {
-                if Instant::now() < *expires_at {
-                    return *ok;
+            if let Some(entry) = cache.get(&key) {
+                if Instant::now() < entry.expires_at {
+                    return entry.ok;
                 }
             }
         }
-        let ok = match self.client.whoami(presented, client_ip).await {
-            Ok(_) => true,
-            Err(e) if e.status_code == 0 => false, // hub unreachable → deny
-            Err(_) => false,
+        let (ok, role) = match self.client.whoami(presented, client_ip).await {
+            Ok(value) => (
+                true,
+                value
+                    .get("role")
+                    .and_then(|r| r.as_str())
+                    .map(str::to_owned),
+            ),
+            Err(e) if e.status_code == 0 => (false, None), // hub unreachable → deny
+            Err(_) => (false, None),
         };
         // Negative results get a short TTL: a flood of distinct bogus bearers
         // must not evict valid entries (and each bogus hit costs a whoami
@@ -89,8 +101,32 @@ impl TokenValidator {
         if !cache.contains_key(&key) {
             order.push(key.clone());
         }
-        cache.insert(key, (ok, Instant::now() + ttl));
+        cache.insert(
+            key,
+            CacheEntry {
+                ok,
+                role: if ok { role } else { None },
+                expires_at: Instant::now() + ttl,
+            },
+        );
         ok
+    }
+
+    /// Role cached by the last successful validation for this credential.
+    /// Reads the cache only: never triggers an extra whoami call.
+    pub async fn cached_role(&self, presented: &str, client_ip: Option<&str>) -> Option<String> {
+        if presented.is_empty() {
+            return None;
+        }
+        let key = (
+            token_cache_key(presented),
+            client_ip.unwrap_or("").to_string(),
+        );
+        let cache = self.cache.lock().await;
+        match cache.get(&key) {
+            Some(entry) if entry.ok && Instant::now() < entry.expires_at => entry.role.clone(),
+            _ => None,
+        }
     }
 }
 
@@ -510,9 +546,9 @@ mod tests {
         let validator = TokenValidator::new(Arc::new(HubClient::new(&settings)));
         assert!(validator.valid("abc", Some("1.2.3.4")).await);
         let cache = validator.cache.lock().await;
-        let (key, (_, expiry)) = cache.iter().next().expect("cached entry");
+        let (key, entry) = cache.iter().next().expect("cached entry");
         assert!(
-            *expiry > Instant::now(),
+            entry.expires_at > Instant::now(),
             "cache entry must store an expiry in the future"
         );
         let expected_hash: String = Sha256::digest(b"abc")

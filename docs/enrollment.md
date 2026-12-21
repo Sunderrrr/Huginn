@@ -162,6 +162,11 @@ New installations default to `whitelist`. Set the ceiling at install time with
 pwsh -NoProfile -ExecutionPolicy Bypass -File $installer -HUB_URL "https://<hub>" -Token "<token>" -CaSha256 "<ca-sha256>" -MaxExecMode custom
 ```
 
+The worker reports its local ceiling in every heartbeat. The dashboard shows
+the requested mode alongside the local limit and the stricter effective mode. A worker
+that does not report the value shows `not reported` for the local limit. The
+reported value is display-only and never used to authorize a task.
+
 Workers installed before this field existed adopt the mode sent by the hub on
 their first successful heartbeat as their ceiling. To change the ceiling on an
 existing VM, run as root (Administrator on Windows) and restart the service:

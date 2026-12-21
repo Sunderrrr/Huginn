@@ -28,6 +28,17 @@ import { fmtTime, timeAgo } from "../lib/format";
 import { scriptFile, uninstallCommand } from "../lib/commands";
 import { useCommandPins } from "../lib/commandPins";
 
+const EXEC_MODE_RANK: Record<ExecMode, number> = {
+  whitelist: 0,
+  custom: 1,
+  unrestricted: 2,
+};
+
+function effectiveMode(requested: ExecMode, local: ExecMode | null): ExecMode {
+  if (!local) return requested;
+  return EXEC_MODE_RANK[requested] <= EXEC_MODE_RANK[local] ? requested : local;
+}
+
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <div>
@@ -313,6 +324,19 @@ export function VMDetailPage() {
                 </span>
               </Field>
               <Field label="target">{settings?.target_worker_version ?? "—"}</Field>
+              <Field label="requested mode">
+                <ModeBadge mode={vm.exec_mode} />
+              </Field>
+              <Field label="local limit">
+                {vm.max_exec_mode ? (
+                  <ModeBadge mode={vm.max_exec_mode} />
+                ) : (
+                  <span className="muted">not reported</span>
+                )}
+              </Field>
+              <Field label="effective mode">
+                <ModeBadge mode={effectiveMode(vm.exec_mode, vm.max_exec_mode)} />
+              </Field>
               <Field label="heartbeat">{timeAgo(vm.last_heartbeat_at)}</Field>
               <Field label="enrolled">{fmtTime(vm.enrolled_at)}</Field>
               <Field label="approved">{fmtTime(vm.approved_at)}</Field>

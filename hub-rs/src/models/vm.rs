@@ -14,7 +14,8 @@ use super::enums::{ExecMode, VMState, WorkerArch};
 const COLUMNS: &str = "id, name, hostname, ip_address, arch, os_info, state, exec_mode, \
                       worker_version, worker_secret_hash, enrollment_token_id, approved_by, \
                       last_heartbeat_at, enrolled_at, approved_at, created_at, updated_at, \
-                      browser_enabled, browser_engine_version, browser_engine_reported_at";
+                      browser_enabled, browser_engine_version, browser_engine_reported_at, \
+                      max_exec_mode";
 
 /// A fleet VM and its worker.
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
@@ -28,6 +29,10 @@ pub struct VM {
     pub os_info: serde_json::Value,
     pub state: VMState,
     pub exec_mode: ExecMode,
+    /// Local ceiling reported by the worker (migrations/0019); `None` when an
+    /// older worker does not report it. Informational only, never an auth gate.
+    #[serde(default)]
+    pub max_exec_mode: Option<ExecMode>,
     pub worker_version: Option<String>,
     /// HMAC of the per-worker secret issued at approval (NULL = no credential).
     pub worker_secret_hash: Option<String>,
@@ -263,6 +268,26 @@ pub async fn update_heartbeat(
          WHERE id = $1 AND state <> 'revoked'::vm_state RETURNING {COLUMNS}"
     ))
     .bind(id)
+    .bind(at)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+/// Record the local max exec mode ceiling reported by the worker
+/// (migrations/0019). Informational only: never used to authorize a task.
+pub async fn update_max_exec_mode(
+    pool: &PgPool,
+    id: Uuid,
+    mode: ExecMode,
+    at: DateTime<Utc>,
+) -> Result<Option<VM>, DbError> {
+    let row = sqlx::query_as::<_, VM>(&format!(
+        "UPDATE vms SET max_exec_mode = $2, updated_at = $3 \
+         WHERE id = $1 RETURNING {COLUMNS}"
+    ))
+    .bind(id)
+    .bind(mode)
     .bind(at)
     .fetch_optional(pool)
     .await?;
@@ -594,6 +619,7 @@ mod tests {
             os_info: vm.os_info.clone(),
             state: vm.state,
             exec_mode: vm.exec_mode,
+            max_exec_mode: None,
             worker_version: vm.worker_version.clone(),
             worker_secret_hash: vm.worker_secret_hash.clone(),
             enrollment_token_id: None,
@@ -611,6 +637,7 @@ mod tests {
         assert_eq!(v["arch"], "arm64");
         assert_eq!(v["os_info"]["os"], "linux");
         assert_eq!(v["exec_mode"], "whitelist");
+        assert_eq!(v["max_exec_mode"], serde_json::Value::Null);
         assert_eq!(v["browser_enabled"], false);
 
         row.state = VMState::Active;

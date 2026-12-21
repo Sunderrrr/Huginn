@@ -298,10 +298,9 @@ mod e2e_tests {
                 "X-MCP-On-Behalf-Of",
                 "user-token-1",
             ))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"id": "u1", "username": "alice"})),
-            )
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"id": "u1", "username": "alice", "role": "operator"}),
+            ))
             .mount(&server)
             .await;
 
@@ -329,6 +328,132 @@ mod e2e_tests {
         for removed in ["browser_enable", "browser_install", "browser_engine_check"] {
             assert!(!names.contains(&removed), "{removed} must not be exposed");
         }
+    }
+
+    async fn tools_list_with_role(role: Option<&str>) -> (Vec<String>, usize) {
+        let server = wiremock::MockServer::start().await;
+        let body = match role {
+            Some(role) => serde_json::json!({"id": "u1", "username": "alice", "role": role}),
+            None => serde_json::json!({"id": "u1", "username": "alice"}),
+        };
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/mcp/whoami"))
+            .and(wiremock::matchers::header(
+                "X-MCP-On-Behalf-Of",
+                "user-token-1",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+
+        let state = state_with_hub(server.uri());
+        let mut req = rpc(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
+        req.headers_mut()
+            .insert("authorization", "Bearer user-token-1".parse().unwrap());
+        let resp = router(state).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let names: Vec<String> = json["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(str::to_owned))
+            .collect();
+        let whoami_calls = server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.url.path() == "/api/mcp/whoami")
+            .count();
+        (names, whoami_calls)
+    }
+
+    #[tokio::test]
+    async fn tools_list_filters_by_role_from_the_auth_cache() {
+        let viewer = [
+            "list_vms",
+            "get_vm_status",
+            "list_actions",
+            "get_task",
+            "wait_for_task",
+        ];
+        for role in ["viewer", "readonly", "unknown-role", ""] {
+            let (names, whoami_calls) = tools_list_with_role(Some(role)).await;
+            assert_eq!(
+                names.len(),
+                viewer.len(),
+                "role {role:?} must see the viewer tool set, got {names:?}"
+            );
+            for tool in viewer {
+                assert!(names.contains(&tool.to_string()), "missing {tool}");
+            }
+            assert!(
+                !names.contains(&"execute_command".to_string()),
+                "role {role:?} must not see execute_command"
+            );
+            assert_eq!(whoami_calls, 1, "tools/list must reuse the auth cache");
+        }
+        let (missing, _) = tools_list_with_role(None).await;
+        assert_eq!(missing.len(), viewer.len(), "missing role sees viewer list");
+
+        for role in ["operator", "admin"] {
+            let (names, whoami_calls) = tools_list_with_role(Some(role)).await;
+            assert_eq!(names.len(), 15, "role {role:?} must see all tools");
+            assert!(names.contains(&"execute_command".to_string()));
+            assert!(names.contains(&"browser_start".to_string()));
+            assert_eq!(whoami_calls, 1, "tools/list must reuse the auth cache");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hidden_viewer_tool_call_is_still_refused_by_the_hub() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/mcp/whoami"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"username": "alice", "role": "readonly"})),
+            )
+            .mount(&server)
+            .await;
+        let vm_id = "55555555-5555-5555-5555-555555555555";
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(format!(
+                "/api/vms/{vm_id}/commands"
+            )))
+            .and(wiremock::matchers::header(
+                "X-MCP-On-Behalf-Of",
+                "user-token-1",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(403)
+                    .set_body_json(serde_json::json!({"detail": "operator privileges required"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let state = state_with_hub(server.uri());
+        let mut req = rpc(&format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"execute_command","arguments":{{"vm_id":"{vm_id}","command":"id"}}}}}}"#
+        ));
+        req.headers_mut()
+            .insert("authorization", "Bearer user-token-1".parse().unwrap());
+        let resp = router(state).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["result"]["isError"], true);
+        let text = json["result"]["content"][0]["text"].as_str().unwrap();
+        let out: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(out["error"]["status"], 403);
+        assert_eq!(out["error"]["detail"], "operator privileges required");
     }
 
     #[tokio::test]
