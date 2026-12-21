@@ -4,7 +4,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::db::DbError;
@@ -298,18 +298,27 @@ pub async fn approve(
     approved_by: Option<Uuid>,
 ) -> Result<Option<VM>, DbError> {
     let mut tx = pool.begin().await?;
+    let vm = approve_tx(&mut tx, id, approved_by).await?;
+    tx.commit().await?;
+    Ok(vm)
+}
+
+/// Approve a PENDING VM using the caller's transaction.
+pub async fn approve_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    approved_by: Option<Uuid>,
+) -> Result<Option<VM>, DbError> {
     let row = sqlx::query_as::<_, VM>(&format!(
         "SELECT {COLUMNS} FROM vms WHERE id = $1 FOR UPDATE"
     ))
     .bind(id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?;
     let Some(mut vm) = row else {
-        tx.commit().await?;
         return Ok(None);
     };
     if vm.state == VMState::Revoked {
-        tx.rollback().await?;
         return Err(DbError::Invalid("cannot approve a revoked VM".into()));
     }
     if vm.state == VMState::Pending {
@@ -320,28 +329,36 @@ pub async fn approve(
         .bind(id)
         .bind(Utc::now())
         .bind(approved_by)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
     }
-    tx.commit().await?;
     Ok(Some(vm))
 }
 
 /// Set the execution mode; the VM must already be approved (active/offline).
 pub async fn set_exec_mode(pool: &PgPool, id: Uuid, mode: ExecMode) -> Result<Option<VM>, DbError> {
     let mut tx = pool.begin().await?;
+    let vm = set_exec_mode_tx(&mut tx, id, mode).await?;
+    tx.commit().await?;
+    Ok(vm)
+}
+
+/// Set the execution mode using the caller's transaction.
+pub async fn set_exec_mode_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    mode: ExecMode,
+) -> Result<Option<VM>, DbError> {
     let row = sqlx::query_as::<_, VM>(&format!(
         "SELECT {COLUMNS} FROM vms WHERE id = $1 FOR UPDATE"
     ))
     .bind(id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?;
     let Some(vm) = row else {
-        tx.commit().await?;
         return Ok(None);
     };
     if !matches!(vm.state, VMState::Active | VMState::Offline) {
-        tx.rollback().await?;
         return Err(DbError::Invalid(
             "VM must be approved before changing exec mode".into(),
         ));
@@ -352,9 +369,8 @@ pub async fn set_exec_mode(pool: &PgPool, id: Uuid, mode: ExecMode) -> Result<Op
     .bind(id)
     .bind(mode)
     .bind(Utc::now())
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await?;
-    tx.commit().await?;
     Ok(Some(vm))
 }
 
@@ -367,18 +383,27 @@ pub async fn set_browser_enabled(
     enabled: bool,
 ) -> Result<Option<VM>, DbError> {
     let mut tx = pool.begin().await?;
+    let vm = set_browser_enabled_tx(&mut tx, id, enabled).await?;
+    tx.commit().await?;
+    Ok(vm)
+}
+
+/// Enable/disable browser automation using the caller's transaction.
+pub async fn set_browser_enabled_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    enabled: bool,
+) -> Result<Option<VM>, DbError> {
     let row = sqlx::query_as::<_, VM>(&format!(
         "SELECT {COLUMNS} FROM vms WHERE id = $1 FOR UPDATE"
     ))
     .bind(id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?;
     let Some(vm) = row else {
-        tx.commit().await?;
         return Ok(None);
     };
     if !matches!(vm.state, VMState::Active | VMState::Offline) {
-        tx.rollback().await?;
         return Err(DbError::Invalid(
             "VM must be approved before changing the browser capability".into(),
         ));
@@ -389,9 +414,8 @@ pub async fn set_browser_enabled(
     .bind(id)
     .bind(enabled)
     .bind(Utc::now())
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await?;
-    tx.commit().await?;
     Ok(Some(vm))
 }
 
@@ -438,18 +462,27 @@ pub struct RevokeOutcome {
 /// can no longer authenticate (parity with `vms_service.revoke`). Queued
 /// pending tasks are cancelled in the same transaction (locks: vms then tasks).
 pub async fn revoke(pool: &PgPool, id: Uuid) -> Result<Option<RevokeOutcome>, DbError> {
-    let now = Utc::now();
     let mut tx = pool.begin().await?;
+    let outcome = revoke_tx(&mut tx, id).await?;
+    tx.commit().await?;
+    Ok(outcome)
+}
+
+/// Revoke a VM using the caller's transaction (locks vms then tasks).
+pub async fn revoke_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+) -> Result<Option<RevokeOutcome>, DbError> {
+    let now = Utc::now();
     let row = sqlx::query_as::<_, VM>(&format!(
         "UPDATE vms SET state = 'revoked'::vm_state, worker_secret_hash = NULL, updated_at = $2 \
          WHERE id = $1 RETURNING {COLUMNS}"
     ))
     .bind(id)
     .bind(now)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?;
     let Some(vm) = row else {
-        tx.commit().await?;
         return Ok(None);
     };
     let cancelled: Vec<(Uuid,)> = sqlx::query_as(
@@ -459,9 +492,8 @@ pub async fn revoke(pool: &PgPool, id: Uuid) -> Result<Option<RevokeOutcome>, Db
     )
     .bind(id)
     .bind(now)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut **tx)
     .await?;
-    tx.commit().await?;
     Ok(Some(RevokeOutcome {
         vm,
         cancelled_task_ids: cancelled.into_iter().map(|(id,)| id).collect(),
@@ -472,42 +504,46 @@ pub async fn revoke(pool: &PgPool, id: Uuid) -> Result<Option<RevokeOutcome>, Db
 /// The audit log is intentionally untouched (immutable history).
 pub async fn delete(pool: &PgPool, id: Uuid) -> Result<(), DbError> {
     let mut tx = pool.begin().await?;
+    delete_tx(&mut tx, id).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Delete a revoked VM using the caller's transaction.
+pub async fn delete_tx(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<(), DbError> {
     let state: Option<(VMState,)> =
         sqlx::query_as("SELECT state FROM vms WHERE id = $1 FOR UPDATE")
             .bind(id)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?;
     let Some((state,)) = state else {
-        tx.commit().await?;
         return Err(DbError::NotFound);
     };
     if state != VMState::Revoked {
-        tx.rollback().await?;
         return Err(DbError::Invalid("only revoked VMs can be deleted".into()));
     }
     // Dependent rows without FKs to vms are cleared explicitly (parity with
     // vms_service.delete): tasks and schedules would otherwise dangle.
     sqlx::query("DELETE FROM tasks WHERE vm_id = $1")
         .bind(id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     sqlx::query("DELETE FROM vm_tags WHERE vm_id = $1")
         .bind(id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     sqlx::query("DELETE FROM user_vm_access WHERE vm_id = $1")
         .bind(id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     sqlx::query("DELETE FROM scheduled_commands WHERE target_vm_id = $1")
         .bind(id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     sqlx::query("DELETE FROM vms WHERE id = $1")
         .bind(id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-    tx.commit().await?;
     Ok(())
 }
 

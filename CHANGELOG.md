@@ -743,6 +743,18 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the manifest has no entry for the expected one.
 
 ### Changed
+- **The audit log is append-only in the database too.** Triggers refuse
+  `UPDATE`, `DELETE` and `TRUNCATE` on `audit_log` (migration 0018). An action
+  and its audit entry are now written in one transaction, so a crash between
+  the two no longer leaves an action without a trace.
+- **A pending task expires after 24 hours.** A command queued for a VM that is
+  off no longer runs weeks later when the VM comes back. The hub cancels it
+  with the reason and a `task_cancelled` audit entry. Set
+  `HUGINN_PENDING_TASK_MAX_AGE_HOURS` to change the delay, or to `0` to turn
+  it off. On upgrade, pending tasks older than that are cancelled.
+- **The hub stops cleanly.** On shutdown, open live streams close and worker
+  long-polls answer at once, and the hub exits within 8 seconds, before the
+  container engine kills it.
 - **The documentation was refreshed** against the code it describes, and now
   passes an automated writing check. The pages cover what actually shipped in
   this cycle: the browser automation subsystem (engine state, step reference,

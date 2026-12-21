@@ -19,8 +19,8 @@ use std::net::SocketAddr;
 use uuid::Uuid;
 
 use super::{
-    audit_record, authenticate, enforce_body_size, json_body, path_uuid, peer_addr, AdminState,
-    RouteError,
+    audit_entry, audit_record, authenticate, enforce_body_size, json_body, path_uuid, peer_addr,
+    AdminState, RouteError,
 };
 use crate::models::mcp_token::{McpToken, McpTokenNew, RateProfile};
 use crate::models::user::User;
@@ -275,25 +275,26 @@ async fn create_token(
     };
 
     let plaintext = crate::security::generate_secret();
-    let token = state
-        .store
-        .create_mcp_token(McpTokenNew {
-            user_id: user.id,
-            token_hash: state.security.hash_secret(&plaintext),
-            // `mcp_tokens_service.create` falls back to "token" for an empty
-            // name; the schema (min_length=1) makes that unreachable.
-            name: body.name.clone(),
-            allowed_ip: allowed_ip.clone(),
-            expires_in_days,
-        })
-        .await?;
-    audit_record(
-        &state,
+    let entry = audit_entry(
         &caller,
         "mcp_token_created",
-        serde_json::json!({"name": token.name, "allowed_ip": token.allowed_ip}),
-    )
-    .await?;
+        serde_json::json!({"name": &body.name, "allowed_ip": &allowed_ip}),
+    );
+    let token = state
+        .store
+        .create_mcp_token_audited(
+            McpTokenNew {
+                user_id: user.id,
+                token_hash: state.security.hash_secret(&plaintext),
+                // `mcp_tokens_service.create` falls back to "token" for an empty
+                // name; the schema (min_length=1) makes that unreachable.
+                name: body.name.clone(),
+                allowed_ip: allowed_ip.clone(),
+                expires_in_days,
+            },
+            entry,
+        )
+        .await?;
     let expires_at = token.expires_at;
     Ok((
         axum::http::StatusCode::CREATED,
@@ -393,16 +394,18 @@ async fn revoke_token(
     let user = caller.require_user()?;
     let token_id = path_uuid(&token_id, "token id")?;
 
-    if !state.store.revoke_mcp_token(token_id, user.id).await? {
-        return Err(RouteError::not_found("token not found"));
-    }
-    audit_record(
-        &state,
+    let entry = audit_entry(
         &caller,
         "mcp_token_revoked",
         serde_json::json!({"token_id": token_id.to_string()}),
-    )
-    .await?;
+    );
+    if !state
+        .store
+        .revoke_mcp_token_audited(token_id, user.id, entry)
+        .await?
+    {
+        return Err(RouteError::not_found("token not found"));
+    }
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 

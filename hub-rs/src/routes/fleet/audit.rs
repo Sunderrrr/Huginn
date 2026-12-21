@@ -869,6 +869,7 @@ mod tests {
         let ok = verify_json(&app, &token).await;
         assert_eq!(ok["intact"], serde_json::json!(true), "{ok}");
 
+        crate::db::disable_audit_log_mutation_trigger(&pool).await;
         sqlx::query("UPDATE audit_log SET ts = ts + interval '1 second' WHERE id = $1")
             .bind(first.id)
             .execute(&pool)
@@ -903,6 +904,7 @@ mod tests {
         let third = record_event(&pool, "three", serde_json::json!({})).await;
         assert_eq!(verify_json(&app, &token).await["intact"], true);
 
+        crate::db::disable_audit_log_mutation_trigger(&pool).await;
         sqlx::query("DELETE FROM audit_log WHERE id = $1")
             .bind(third.id)
             .execute(&pool)
@@ -937,6 +939,7 @@ mod tests {
 
         record_event(&pool, "one", serde_json::json!({})).await;
         let second = record_event(&pool, "two", serde_json::json!({})).await;
+        crate::db::disable_audit_log_mutation_trigger(&pool).await;
         sqlx::query("DELETE FROM audit_log")
             .execute(&pool)
             .await
@@ -975,6 +978,7 @@ mod tests {
         let last = record_event(&pool, "three", serde_json::json!({})).await;
         assert_eq!(verify_json(&app, &token).await["intact"], true);
 
+        crate::db::disable_audit_log_mutation_trigger(&pool).await;
         sqlx::query("DELETE FROM audit_log WHERE id = $1")
             .bind(middle.id)
             .execute(&pool)
@@ -999,6 +1003,7 @@ mod tests {
         let second = record_event(&pool, "two", serde_json::json!({})).await;
         assert_eq!(verify_json(&app, &token).await["intact"], true);
 
+        crate::db::disable_audit_log_mutation_trigger(&pool).await;
         sqlx::query("UPDATE audit_log SET hash_version = 1 WHERE id = $1")
             .bind(second.id)
             .execute(&pool)

@@ -86,20 +86,27 @@ pub(super) async fn next_task(
     }
 
     let vm_id = vm.id;
-    let task = long_poll(
+    let pending_max_age_hours = state.config.pending_task_max_age_hours;
+    let shutdown = state.shutdown.subscribe();
+    let task = long_poll_with_shutdown(
         &state.events,
         &vm_id.to_string(),
         Duration::from_secs_f64(wait),
         Duration::from_secs_f64(MAX_WAIT_SECONDS),
+        shutdown,
         || {
             let pool = state.pool.clone();
             let events = Arc::clone(&state.events);
             let bus = Arc::clone(&state.bus);
             async move {
                 loop {
-                    let outcome = crate::models::task::claim_next_task(&pool, vm_id)
-                        .await
-                        .map_err(db_err)?;
+                    let outcome = crate::models::task::claim_next_task_with_max_age(
+                        &pool,
+                        vm_id,
+                        pending_max_age_hours,
+                    )
+                    .await
+                    .map_err(db_err)?;
                     if !outcome.cancelled.is_empty() {
                         if let Some(audit) = notify_and_spawn_cancelled_audits(
                             &pool,
@@ -197,12 +204,50 @@ pub(crate) async fn long_poll<T, F, Fut>(
     vm_id: &str,
     wait: Duration,
     max_wait: Duration,
+    claim: F,
+) -> Result<Option<T>, ApiError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Option<T>, ApiError>>,
+{
+    long_poll_inner(events, vm_id, wait, max_wait, None, claim).await
+}
+
+/// Like [`long_poll`], but returns `None` as soon as the shared shutdown
+/// signal fires so a graceful server stop does not park a worker connection.
+pub(crate) async fn long_poll_with_shutdown<T, F, Fut>(
+    events: &Arc<TaskEvents>,
+    vm_id: &str,
+    wait: Duration,
+    max_wait: Duration,
+    shutdown: crate::services::shutdown::ShutdownSignal,
+    claim: F,
+) -> Result<Option<T>, ApiError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Option<T>, ApiError>>,
+{
+    long_poll_inner(events, vm_id, wait, max_wait, Some(shutdown), claim).await
+}
+
+async fn long_poll_inner<T, F, Fut>(
+    events: &Arc<TaskEvents>,
+    vm_id: &str,
+    wait: Duration,
+    max_wait: Duration,
+    shutdown: Option<crate::services::shutdown::ShutdownSignal>,
     mut claim: F,
 ) -> Result<Option<T>, ApiError>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<Option<T>, ApiError>>,
 {
+    if shutdown
+        .as_ref()
+        .is_some_and(crate::services::shutdown::ShutdownSignal::is_shutting_down)
+    {
+        return Ok(None);
+    }
     // Subscribe and register BEFORE the first claim so a task committed in
     // the gap still wakes us instead of stalling until the wait elapses. A
     // newer long-poll for the same VM replaces this one: parked polls return
@@ -211,9 +256,19 @@ where
     let wake = events.subscribe_queue(vm_id);
     let mut poll = events.register_queue_poll(vm_id);
     let mut task = claim().await?;
+    if shutdown
+        .as_ref()
+        .is_some_and(crate::services::shutdown::ShutdownSignal::is_shutting_down)
+    {
+        return Ok(None);
+    }
     let deadline = Instant::now() + wait.min(max_wait);
     while task.is_none() {
-        if poll.is_cancelled() {
+        if poll.is_cancelled()
+            || shutdown
+                .as_ref()
+                .is_some_and(crate::services::shutdown::ShutdownSignal::is_shutting_down)
+        {
             break;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -223,10 +278,16 @@ where
         let woke = tokio::select! {
             biased;
             _ = poll.cancelled() => false,
+            _ = async {
+                match &shutdown {
+                    Some(signal) => signal.wait().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => false,
             woken = wake.wait(remaining) => woken,
         };
         if !woke {
-            break; // timed out or replaced by a newer long-poll
+            break; // timed out, replaced by a newer long-poll, or shutting down
         }
         wake.clear(); // consume this wake round, like `wake.clear()` in Python
         task = claim().await?;
@@ -357,6 +418,35 @@ mod tests {
             2,
             "claim after the wake"
         );
+    }
+
+    #[tokio::test]
+    async fn long_poll_returns_none_promptly_on_shutdown() {
+        let events = TaskEvents::new();
+        let shutdown = crate::services::shutdown::Shutdown::new();
+        let signal = shutdown.subscribe();
+        let started = Instant::now();
+        let events_for_task = Arc::clone(&events);
+        let waiter = tokio::spawn(async move {
+            long_poll_with_shutdown(
+                &events_for_task,
+                "vm-shutdown",
+                Duration::from_secs(25),
+                Duration::from_secs(25),
+                signal,
+                move || std::future::ready(Ok(None::<&str>)),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        shutdown.trigger();
+        let result = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("long-poll must return promptly on shutdown")
+            .unwrap()
+            .unwrap();
+        assert!(result.is_none(), "the long-poll returns null on shutdown");
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[tokio::test]
@@ -1030,5 +1120,108 @@ mod tests {
 
         blocker.rollback().await.expect("release audit lock");
         wait_for_audit_rows(&pool, 1, Duration::from_secs(10)).await;
+    }
+
+    #[derive(Clone)]
+    struct GracefulTestState {
+        shutdown: crate::services::shutdown::Shutdown,
+        events: Arc<TaskEvents>,
+        bus: Arc<crate::routes::fleet::events::EventBus>,
+    }
+
+    async fn graceful_test_sse(
+        axum::extract::State(state): axum::extract::State<GracefulTestState>,
+    ) -> impl axum::response::IntoResponse {
+        let stream = crate::routes::fleet::events::SseStream::start_with_shutdown(
+            &state.bus,
+            Duration::from_secs(60),
+            state.shutdown.subscribe(),
+        );
+        (
+            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+            axum::body::Body::from_stream(stream),
+        )
+    }
+
+    async fn graceful_test_poll(
+        axum::extract::State(state): axum::extract::State<GracefulTestState>,
+    ) -> axum::Json<Option<u32>> {
+        let signal = state.shutdown.subscribe();
+        let events = Arc::clone(&state.events);
+        let task = long_poll_with_shutdown(
+            &events,
+            "vm-graceful-test",
+            Duration::from_secs(25),
+            Duration::from_secs(25),
+            signal,
+            move || std::future::ready(Ok(None::<u32>)),
+        )
+        .await
+        .ok()
+        .flatten();
+        axum::Json(task)
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_drains_an_open_sse_and_long_poll_within_eight_seconds() {
+        let state = GracefulTestState {
+            shutdown: crate::services::shutdown::Shutdown::new(),
+            events: TaskEvents::new(),
+            bus: Arc::new(crate::routes::fleet::events::EventBus::new_default()),
+        };
+        let app = axum::Router::new()
+            .route("/sse", axum::routing::get(graceful_test_sse))
+            .route("/poll", axum::routing::get(graceful_test_poll))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let shutdown_wait = state.shutdown.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    shutdown_wait.wait().await;
+                })
+                .await
+                .expect("serve");
+        });
+
+        let sse = tokio::spawn(async move {
+            let response = reqwest::get(format!("http://{addr}/sse"))
+                .await
+                .expect("sse request");
+            assert_eq!(response.status(), 200);
+            let body = response.bytes().await.expect("sse body");
+            assert!(String::from_utf8_lossy(&body).contains(": connected"));
+        });
+        let poll = tokio::spawn(async move {
+            let response = reqwest::get(format!("http://{addr}/poll"))
+                .await
+                .expect("poll request");
+            assert_eq!(response.status(), 200);
+            response.json::<Option<u32>>().await.expect("poll json")
+        });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let started = Instant::now();
+        state.shutdown.trigger();
+        let poll_result = tokio::time::timeout(Duration::from_secs(8), poll)
+            .await
+            .expect("long-poll finishes on shutdown")
+            .expect("poll task");
+        assert!(poll_result.is_none(), "the long-poll returns null");
+        tokio::time::timeout(Duration::from_secs(8), sse)
+            .await
+            .expect("SSE finishes on shutdown")
+            .expect("sse task");
+        tokio::time::timeout(Duration::from_secs(8), server)
+            .await
+            .expect("server drains on shutdown")
+            .expect("server task");
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "graceful drain must finish within 8 seconds"
+        );
     }
 }

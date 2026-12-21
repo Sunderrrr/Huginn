@@ -10,6 +10,10 @@ const BOOTSTRAP_ADMIN_PASSWORD_MIN_LEN: usize = 12;
 /// Upper bound for the retention window settings (100 years).
 pub const MAX_RETENTION_DAYS: i64 = 36_500;
 
+/// Pending tasks older than this are cancelled by the sweeper and refused at
+/// claim time. `0` disables the expiry.
+pub const DEFAULT_PENDING_TASK_MAX_AGE_HOURS: u64 = 24;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     // Core
@@ -76,6 +80,8 @@ pub struct Config {
     pub max_output_bytes: usize,
     pub default_task_timeout_seconds: u64,
     pub task_dead_letter_retries: i32,
+    /// Maximum age of a pending task before it is cancelled. `0` disables it.
+    pub pending_task_max_age_hours: u64,
     pub rate_limit_enroll_per_minute: u32,
     pub rate_limit_vm_per_minute: u32,
     pub rate_limit_global_per_minute: u32,
@@ -133,6 +139,7 @@ impl Default for Config {
             max_output_bytes: 1_048_576,
             default_task_timeout_seconds: 60,
             task_dead_letter_retries: 3,
+            pending_task_max_age_hours: DEFAULT_PENDING_TASK_MAX_AGE_HOURS,
             rate_limit_enroll_per_minute: 30,
             rate_limit_vm_per_minute: 60,
             rate_limit_global_per_minute: 600,
@@ -311,6 +318,9 @@ impl Config {
         }
         if let Some(v) = get("HUGINN_TASK_DEAD_LETTER_RETRIES") {
             c.task_dead_letter_retries = v.parse().unwrap_or(c.task_dead_letter_retries);
+        }
+        if let Some(v) = get("HUGINN_PENDING_TASK_MAX_AGE_HOURS") {
+            c.pending_task_max_age_hours = v.parse().unwrap_or(c.pending_task_max_age_hours);
         }
         if let Some(v) = get("HUGINN_RATE_LIMIT_ENROLL_PER_MINUTE") {
             c.rate_limit_enroll_per_minute =
@@ -967,5 +977,10 @@ mod tests {
         assert_eq!(config.task_output_retention_days, MAX_RETENTION_DAYS);
         assert_eq!(config.task_retention_days, MAX_RETENTION_DAYS);
         assert_eq!(config.browser_output_retention_days, MAX_RETENTION_DAYS);
+    }
+
+    #[test]
+    fn pending_task_max_age_defaults_to_24_hours() {
+        assert_eq!(Config::default().pending_task_max_age_hours, 24);
     }
 }

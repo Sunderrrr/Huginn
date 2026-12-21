@@ -72,11 +72,37 @@ pub trait AdminStore: Send + Sync {
     // settings (single row)
     fn get_settings(&self) -> StoreFuture<'_, Result<Option<Setting>, DbError>>;
     fn save_settings(&self, values: SettingValues) -> StoreFuture<'_, Result<Setting, DbError>>;
+    fn save_settings_audited(
+        &self,
+        values: SettingValues,
+        entry: AuditNew,
+    ) -> StoreFuture<'_, Result<Setting, DbError>> {
+        Box::pin(async move {
+            let row = self.save_settings(values).await?;
+            let event_type = entry.event_type.clone();
+            self.record_audit(entry).await?;
+            crate::services::audit_anchor::notify_if_sensitive(&event_type);
+            Ok(row)
+        })
+    }
 
     // mcp tokens
     fn list_mcp_tokens(&self, user_id: Uuid) -> StoreFuture<'_, Result<Vec<McpToken>, DbError>>;
     fn list_all_mcp_tokens(&self) -> StoreFuture<'_, Result<Vec<(McpToken, User)>, DbError>>;
     fn create_mcp_token(&self, new: McpTokenNew) -> StoreFuture<'_, Result<McpToken, DbError>>;
+    fn create_mcp_token_audited(
+        &self,
+        new: McpTokenNew,
+        entry: AuditNew,
+    ) -> StoreFuture<'_, Result<McpToken, DbError>> {
+        Box::pin(async move {
+            let token = self.create_mcp_token(new).await?;
+            let event_type = entry.event_type.clone();
+            self.record_audit(entry).await?;
+            crate::services::audit_anchor::notify_if_sensitive(&event_type);
+            Ok(token)
+        })
+    }
     fn set_mcp_allowed_ip(
         &self,
         token_id: Uuid,
@@ -93,6 +119,22 @@ pub trait AdminStore: Send + Sync {
         token_id: Uuid,
         user_id: Uuid,
     ) -> StoreFuture<'_, Result<bool, DbError>>;
+    fn revoke_mcp_token_audited(
+        &self,
+        token_id: Uuid,
+        user_id: Uuid,
+        entry: AuditNew,
+    ) -> StoreFuture<'_, Result<bool, DbError>> {
+        Box::pin(async move {
+            if !self.revoke_mcp_token(token_id, user_id).await? {
+                return Ok(false);
+            }
+            let event_type = entry.event_type.clone();
+            self.record_audit(entry).await?;
+            crate::services::audit_anchor::notify_if_sensitive(&event_type);
+            Ok(true)
+        })
+    }
     fn mcp_token_candidate(
         &self,
         token_hash: &str,
@@ -151,11 +193,50 @@ pub trait AdminStore: Send + Sync {
         &self,
         new: EnrollmentTokenNew,
     ) -> StoreFuture<'_, Result<EnrollmentToken, DbError>>;
+    fn create_enrollment_token_audited(
+        &self,
+        new: EnrollmentTokenNew,
+        actor_type: crate::models::enums::ActorType,
+        actor_id: String,
+        source_ip: Option<String>,
+    ) -> StoreFuture<'_, Result<EnrollmentToken, DbError>> {
+        Box::pin(async move {
+            let max_uses = new.max_uses;
+            let auto_approve = new.auto_approve;
+            let token = self.create_enrollment_token(new).await?;
+            let mut entry = AuditNew::new(actor_type, actor_id, "token_create");
+            entry.detail = serde_json::json!({
+                "token_id": token.id.to_string(),
+                "max_uses": max_uses,
+                "auto_approve": auto_approve,
+            });
+            entry.source_ip = source_ip;
+            let event_type = entry.event_type.clone();
+            self.record_audit(entry).await?;
+            crate::services::audit_anchor::notify_if_sensitive(&event_type);
+            Ok(token)
+        })
+    }
     fn list_enrollment_tokens(&self) -> StoreFuture<'_, Result<Vec<EnrollmentToken>, DbError>>;
     fn revoke_enrollment_token(
         &self,
         token_id: Uuid,
     ) -> StoreFuture<'_, Result<Option<EnrollmentToken>, DbError>>;
+    fn revoke_enrollment_token_audited(
+        &self,
+        token_id: Uuid,
+        entry: AuditNew,
+    ) -> StoreFuture<'_, Result<Option<EnrollmentToken>, DbError>> {
+        Box::pin(async move {
+            let Some(token) = self.revoke_enrollment_token(token_id).await? else {
+                return Ok(None);
+            };
+            let event_type = entry.event_type.clone();
+            self.record_audit(entry).await?;
+            crate::services::audit_anchor::notify_if_sensitive(&event_type);
+            Ok(Some(token))
+        })
+    }
 
     // audit chain
     fn record_audit(&self, entry: AuditNew) -> StoreFuture<'_, Result<(), DbError>>;
@@ -179,6 +260,21 @@ impl AdminStore for PgStore {
         Box::pin(async move { crate::models::setting::upsert(&self.pool, values).await })
     }
 
+    fn save_settings_audited(
+        &self,
+        values: SettingValues,
+        entry: AuditNew,
+    ) -> StoreFuture<'_, Result<Setting, DbError>> {
+        Box::pin(async move {
+            let mut tx = self.pool.begin().await?;
+            let updated = crate::models::setting::upsert_tx(&mut tx, values).await?;
+            let audit = crate::models::audit::append_chained_on(&mut tx, entry).await?;
+            tx.commit().await?;
+            crate::services::audit_anchor::notify_if_sensitive(&audit.event_type);
+            Ok(updated)
+        })
+    }
+
     fn list_mcp_tokens(&self, user_id: Uuid) -> StoreFuture<'_, Result<Vec<McpToken>, DbError>> {
         Box::pin(
             async move { crate::models::mcp_token::list_for_user(&self.pool, user_id, true).await },
@@ -193,6 +289,21 @@ impl AdminStore for PgStore {
 
     fn create_mcp_token(&self, new: McpTokenNew) -> StoreFuture<'_, Result<McpToken, DbError>> {
         Box::pin(async move { crate::models::mcp_token::create(&self.pool, new).await })
+    }
+
+    fn create_mcp_token_audited(
+        &self,
+        new: McpTokenNew,
+        entry: AuditNew,
+    ) -> StoreFuture<'_, Result<McpToken, DbError>> {
+        Box::pin(async move {
+            let mut tx = self.pool.begin().await?;
+            let token = crate::models::mcp_token::create_tx(&mut tx, new).await?;
+            let audit = crate::models::audit::append_chained_on(&mut tx, entry).await?;
+            tx.commit().await?;
+            crate::services::audit_anchor::notify_if_sensitive(&audit.event_type);
+            Ok(token)
+        })
     }
 
     fn set_mcp_allowed_ip(
@@ -230,6 +341,24 @@ impl AdminStore for PgStore {
         Box::pin(
             async move { crate::models::mcp_token::revoke(&self.pool, token_id, user_id).await },
         )
+    }
+
+    fn revoke_mcp_token_audited(
+        &self,
+        token_id: Uuid,
+        user_id: Uuid,
+        entry: AuditNew,
+    ) -> StoreFuture<'_, Result<bool, DbError>> {
+        Box::pin(async move {
+            let mut tx = self.pool.begin().await?;
+            if !crate::models::mcp_token::revoke_tx(&mut tx, token_id, user_id).await? {
+                return Ok(false);
+            }
+            let audit = crate::models::audit::append_chained_on(&mut tx, entry).await?;
+            tx.commit().await?;
+            crate::services::audit_anchor::notify_if_sensitive(&audit.event_type);
+            Ok(true)
+        })
     }
 
     fn mcp_token_candidate(
@@ -383,6 +512,32 @@ impl AdminStore for PgStore {
         Box::pin(async move { crate::models::enrollment::create_token(&self.pool, new).await })
     }
 
+    fn create_enrollment_token_audited(
+        &self,
+        new: EnrollmentTokenNew,
+        actor_type: crate::models::enums::ActorType,
+        actor_id: String,
+        source_ip: Option<String>,
+    ) -> StoreFuture<'_, Result<EnrollmentToken, DbError>> {
+        Box::pin(async move {
+            let max_uses = new.max_uses;
+            let auto_approve = new.auto_approve;
+            let mut tx = self.pool.begin().await?;
+            let token = crate::models::enrollment::create_token_tx(&mut tx, new).await?;
+            let mut entry = AuditNew::new(actor_type, actor_id, "token_create");
+            entry.detail = serde_json::json!({
+                "token_id": token.id.to_string(),
+                "max_uses": max_uses,
+                "auto_approve": auto_approve,
+            });
+            entry.source_ip = source_ip;
+            let audit = crate::models::audit::append_chained_on(&mut tx, entry).await?;
+            tx.commit().await?;
+            crate::services::audit_anchor::notify_if_sensitive(&audit.event_type);
+            Ok(token)
+        })
+    }
+
     fn list_enrollment_tokens(&self) -> StoreFuture<'_, Result<Vec<EnrollmentToken>, DbError>> {
         Box::pin(async move { crate::models::enrollment::list_tokens(&self.pool).await })
     }
@@ -392,6 +547,24 @@ impl AdminStore for PgStore {
         token_id: Uuid,
     ) -> StoreFuture<'_, Result<Option<EnrollmentToken>, DbError>> {
         Box::pin(async move { crate::models::enrollment::revoke_token(&self.pool, token_id).await })
+    }
+
+    fn revoke_enrollment_token_audited(
+        &self,
+        token_id: Uuid,
+        entry: AuditNew,
+    ) -> StoreFuture<'_, Result<Option<EnrollmentToken>, DbError>> {
+        Box::pin(async move {
+            let mut tx = self.pool.begin().await?;
+            let Some(token) = crate::models::enrollment::revoke_token_tx(&mut tx, token_id).await?
+            else {
+                return Ok(None);
+            };
+            let audit = crate::models::audit::append_chained_on(&mut tx, entry).await?;
+            tx.commit().await?;
+            crate::services::audit_anchor::notify_if_sensitive(&audit.event_type);
+            Ok(Some(token))
+        })
     }
 
     fn record_audit(&self, entry: AuditNew) -> StoreFuture<'_, Result<(), DbError>> {

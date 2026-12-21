@@ -16,6 +16,16 @@ pub const MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 #[cfg(test)]
 pub(crate) static LIVE_DB_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Disables the append-only trigger for tests that deliberately falsify
+/// `audit_log` to exercise tamper detection.
+#[cfg(test)]
+pub(crate) async fn disable_audit_log_mutation_trigger(pool: &PgPool) {
+    sqlx::query("ALTER TABLE public.audit_log DISABLE TRIGGER audit_log_no_update_delete")
+        .execute(pool)
+        .await
+        .expect("disable audit_log mutation trigger");
+}
+
 /// Errors surfaced by the data layer.
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {

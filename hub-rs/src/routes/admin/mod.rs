@@ -253,13 +253,8 @@ async fn principal_of(
     Ok(Principal::from_user(&user))
 }
 
-/// `audit.record(...)` — append one tamper-evident audit entry.
-pub async fn audit_record(
-    state: &AdminState,
-    caller: &Caller,
-    event_type: &str,
-    detail: serde_json::Value,
-) -> Result<(), RouteError> {
+/// Build an audit entry for the authenticated caller.
+pub fn audit_entry(caller: &Caller, event_type: &str, detail: serde_json::Value) -> AuditNew {
     let mut entry = AuditNew::new(
         caller.principal.actor_type,
         caller.principal.actor_id.clone(),
@@ -267,7 +262,21 @@ pub async fn audit_record(
     );
     entry.detail = detail;
     entry.source_ip = caller.source_ip.clone();
-    state.store.record_audit(entry).await.map_err(Into::into)
+    entry
+}
+
+/// `audit.record(...)` — append one tamper-evident audit entry.
+pub async fn audit_record(
+    state: &AdminState,
+    caller: &Caller,
+    event_type: &str,
+    detail: serde_json::Value,
+) -> Result<(), RouteError> {
+    state
+        .store
+        .record_audit(audit_entry(caller, event_type, detail))
+        .await
+        .map_err(Into::into)
 }
 
 /// Parse a path id the way FastAPI parses `uuid.UUID` path params.

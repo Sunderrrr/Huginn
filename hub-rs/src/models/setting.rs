@@ -3,7 +3,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::db::DbError;
@@ -357,6 +357,17 @@ pub fn values_from(row: &Setting) -> SettingValues {
 
 /// Insert or replace the singleton settings row.
 pub async fn upsert(pool: &PgPool, values: SettingValues) -> Result<Setting, DbError> {
+    let mut tx = pool.begin().await?;
+    let row = upsert_tx(&mut tx, values).await?;
+    tx.commit().await?;
+    Ok(row)
+}
+
+/// Insert or replace the singleton settings row using the caller's transaction.
+pub async fn upsert_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    values: SettingValues,
+) -> Result<Setting, DbError> {
     let now = Utc::now();
     let row = sqlx::query_as::<_, Setting>(&format!(
         "INSERT INTO settings (id, target_worker_version, target_release_repo, \
@@ -480,7 +491,7 @@ pub async fn upsert(pool: &PgPool, values: SettingValues) -> Result<Setting, DbE
     .bind(&values.browser_engine_last_check_result)
     .bind(&values.backup_age_recipient)
     .bind(values.backup_allow_unencrypted)
-    .fetch_one(pool)
+    .fetch_one(&mut **tx)
     .await?;
     Ok(row)
 }

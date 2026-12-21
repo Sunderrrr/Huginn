@@ -980,6 +980,7 @@ mod tests {
         assert_eq!(rows.len(), 3);
         let mut prev = GENESIS_HASH.to_owned();
         let mut last_id = 0;
+        crate::db::disable_audit_log_mutation_trigger(&pool).await;
         for mut row in rows {
             row.event_type = format!("rewritten_{}", row.event_type);
             let hash = crate::security::audit::compute_row_hash(&prev, &row.hash_fields());
@@ -1041,6 +1042,7 @@ mod tests {
         let snapshot = read_anchor_snapshot(&pool).await.unwrap();
         let anchor_line = snapshot.format_line(fixed_time());
 
+        crate::db::disable_audit_log_mutation_trigger(&pool).await;
         sqlx::query("DELETE FROM audit_log WHERE id = $1")
             .bind(last.id)
             .execute(&pool)
@@ -1118,6 +1120,7 @@ mod tests {
             .iter()
             .map(|(_, snapshot)| snapshot.format_line(fixed_time()))
             .collect();
+        crate::db::disable_audit_log_mutation_trigger(&pool).await;
         sqlx::query("DELETE FROM audit_log WHERE id = $1")
             .bind(snapshots[1].0)
             .execute(&pool)
@@ -1148,6 +1151,7 @@ mod tests {
         let last = append(&pool, "login").await;
         let snapshot = read_anchor_snapshot(&pool).await.unwrap();
         let anchor_line = snapshot.format_line(fixed_time());
+        crate::db::disable_audit_log_mutation_trigger(&pool).await;
         sqlx::query("DELETE FROM audit_log WHERE id = $1")
             .bind(deleted.id)
             .execute(&pool)

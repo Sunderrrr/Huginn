@@ -19,7 +19,7 @@ use axum::{Json, Router};
 use std::net::SocketAddr;
 
 use super::{
-    audit_record, authenticate, enforce_body_size, json_body, peer_addr, py_repr, AdminState,
+    audit_entry, authenticate, enforce_body_size, json_body, peer_addr, py_repr, AdminState,
     RouteError,
 };
 
@@ -303,8 +303,10 @@ async fn update_settings_endpoint(
     // Never write secrets into the audit log.
     let detail = body.audit_detail();
 
-    let updated = state.store.save_settings(values).await?;
-    audit_record(&state, &caller, "settings_update", detail).await?;
+    let updated = state
+        .store
+        .save_settings_audited(values, audit_entry(&caller, "settings_update", detail))
+        .await?;
     Ok(Json(SettingsOut::from_row(&updated)))
 }
 

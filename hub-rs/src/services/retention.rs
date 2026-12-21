@@ -1061,6 +1061,7 @@ mod tests {
         let old_audit = crate::models::audit::append_chained(&pool, entry)
             .await
             .unwrap();
+        crate::db::disable_audit_log_mutation_trigger(&pool).await;
         sqlx::query("UPDATE audit_log SET ts = now() - interval '500 days' WHERE id = $1")
             .bind(old_audit.id)
             .execute(&pool)

@@ -247,6 +247,8 @@ pub struct FleetState {
     /// How often live streams re-check their token and account (60 s in
     /// production; tests can shorten it).
     pub stream_recheck_interval: std::time::Duration,
+    /// Shared graceful-shutdown signal for SSE streams and long-polls.
+    pub shutdown: crate::services::shutdown::Shutdown,
 }
 
 impl FleetState {
@@ -288,6 +290,7 @@ impl FleetState {
             stream_recheck_interval: std::time::Duration::from_secs(
                 crate::services::stream_limits::STREAM_RECHECK_SECONDS,
             ),
+            shutdown: crate::services::shutdown::Shutdown::new(),
         }
     }
 }

@@ -96,13 +96,39 @@ where
         .await
 }
 
+/// Like [`wait_for_task_row`], but also stops when the shared shutdown signal
+/// fires so a graceful server stop does not wait for the long-poll timeout.
+pub async fn wait_for_task_row_with_shutdown<T, F, Fut>(
+    events: &Arc<TaskEvents>,
+    task_id: Uuid,
+    timeout: Duration,
+    shutdown: Option<crate::services::shutdown::ShutdownSignal>,
+    load: F,
+    is_terminal: impl Fn(&T) -> bool,
+) -> Option<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<T>>,
+{
+    events
+        .wait_for_terminal_checked_shutdown(
+            &task_id.to_string(),
+            timeout,
+            shutdown,
+            load,
+            is_terminal,
+        )
+        .await
+}
+
 /// Wait for a task to reach a terminal state (or `timeout`), re-reading its row
 /// on every completion wake.
 pub async fn wait_for_task(state: &FleetState, task_id: Uuid, timeout: Duration) -> Option<Task> {
-    wait_for_task_row(
+    wait_for_task_row_with_shutdown(
         &state.events,
         task_id,
         timeout,
+        Some(state.shutdown.subscribe()),
         || async { task::get_by_id(&state.pool, task_id).await.ok().flatten() },
         |task: &Task| task.status.is_terminal(),
     )
