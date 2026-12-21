@@ -307,6 +307,18 @@ impl SettingsUpdate {
                 ));
             }
         }
+        // A non-empty LDAP filter without the placeholder (or any filter when
+        // LDAP is being enabled) would match an arbitrary directory account.
+        if let Some(filter) = &self.ldap_user_search_filter {
+            let enabled = self.ldap_enabled.unwrap_or(false);
+            if (!filter.is_empty() || enabled)
+                && !crate::services::ldap::filter_has_username_placeholder(filter)
+            {
+                return Err(RouteError::unprocessable_entity(
+                    "ldap_user_search_filter must contain {username}",
+                ));
+            }
+        }
         // Backup encryption recipient: empty or a valid age public key. A
         // private key gets its own message and is never echoed back.
         if let Some(recipient) = &self.backup_age_recipient {

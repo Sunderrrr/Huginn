@@ -290,6 +290,15 @@ async fn update_settings_endpoint(
     if let Some(v) = &body.browser_engine_check_time {
         values.browser_engine_check_time = v.clone();
     }
+    // Validate the final LDAP state too: enabling LDAP with an inherited empty
+    // filter (or saving an already-bad stored filter) must be refused.
+    if (values.ldap_enabled || !values.ldap_user_search_filter.is_empty())
+        && !crate::services::ldap::filter_has_username_placeholder(&values.ldap_user_search_filter)
+    {
+        return Err(RouteError::unprocessable_entity(
+            "ldap_user_search_filter must contain {username}",
+        ));
+    }
     // `row.updated_by = principal.user.id` when a real user is behind it.
     values.updated_by = caller.principal.user.as_ref().map(|u| u.id);
     // Never write secrets into the audit log.
@@ -628,7 +637,12 @@ mod tests {
         let request = json_request_with(
             "PUT",
             "/api/settings",
-            json!({"ldap_bind_password": "s3cret", "oidc_client_secret": "s3cret", "ldap_enabled": true}),
+            json!({
+                "ldap_bind_password": "s3cret",
+                "oidc_client_secret": "s3cret",
+                "ldap_enabled": true,
+                "ldap_user_search_filter": "(uid={username})",
+            }),
             &[(
                 "authorization",
                 format!("Bearer {}", bearer(&state, &admin)),
@@ -703,6 +717,60 @@ mod tests {
         assert!(entry.detail.get("generic_webhook_url").is_none());
         let row = db.settings.as_ref().expect("saved settings");
         assert_eq!(row.discord_webhook_url.as_deref(), Some(""));
+    }
+
+    #[tokio::test]
+    async fn put_settings_rejects_ldap_filter_without_username_placeholder() {
+        let (store, state, admin) = setup();
+        let auth = format!("Bearer {}", bearer(&state, &admin));
+        for bad in ["(uid=*)", "(&(objectClass=person)(cn=alice))"] {
+            let app = router(state.clone());
+            let request = json_request_with(
+                "PUT",
+                "/api/settings",
+                json!({"ldap_user_search_filter": bad}),
+                &[("authorization", auth.clone())],
+            );
+            let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "filter={bad:?}"
+            );
+        }
+        assert!(
+            store.db.lock().unwrap().audit.is_empty(),
+            "a refused setting must not be audited as updated"
+        );
+
+        // A working filter keeps working, and an empty filter stays allowed
+        // while LDAP is disabled (the dashboard sends it on every save).
+        for good in ["(cn={username})", ""] {
+            let app = router(state.clone());
+            let request = json_request_with(
+                "PUT",
+                "/api/settings",
+                json!({"ldap_user_search_filter": good}),
+                &[("authorization", auth.clone())],
+            );
+            let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "filter={good:?} must keep working"
+            );
+        }
+
+        // Enabling LDAP with an empty filter is refused too.
+        let app = router(state.clone());
+        let request = json_request_with(
+            "PUT",
+            "/api/settings",
+            json!({"ldap_enabled": true}),
+            &[("authorization", auth)],
+        );
+        let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 
     #[tokio::test]

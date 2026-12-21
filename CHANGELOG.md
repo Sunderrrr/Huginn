@@ -63,6 +63,16 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   sends the request twice.
 - **Tag colours must be `#rgb` or `#rrggbb`** in the dashboard too. Any other
   stored value shows the default colour.
+- **LDAP login refuses ambiguous directories and unchecked filters.** The
+  user search must return exactly one entry, otherwise the login is refused
+  and logged without entry names. The search filter must contain
+  `{username}`: settings refuse a filter without it with 422, and saving the
+  settings with LDAP on and such a filter is refused too. Each operation has a
+  timeout, and so does the whole attempt. Only `ldap://` and `ldaps://` are
+  accepted, in any case. The stored username comes from the directory when it
+  matches the typed name, otherwise the typed name in lowercase, and accounts
+  linked by their DN keep their name. An empty DN or password is refused
+  before the bind.
 - **A crafted link can no longer log you in to someone else's account
   through OIDC.** The dashboard no longer takes a token from the URL. After
   the identity provider, the hub gives a one-time code that lasts 60 seconds
