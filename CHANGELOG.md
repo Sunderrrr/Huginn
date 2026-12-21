@@ -579,6 +579,17 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   follows the usual cron rule. A panic in one background step is logged and
   the others keep running. An `all_active` schedule logs and audits the
   offline VMs it skips.
+- **An idempotency key belongs to its author.** The same key from another
+  user creates a new task instead of returning someone else's, and the same
+  key with a different content answers 409 (migration 0016). A task and its
+  audit entry are written in one transaction, and the worker is woken only
+  after it. The hub and the worker share one set of browser step rules,
+  checked by the same test cases. The browser engine check updates only its
+  own columns, so an admin change made at the same time is kept, and it
+  audits each new proposal. Release and webhook hosts are compared in
+  canonical form (case, trailing dot, numeric IPv4). An empty VM name or one
+  with control characters is refused with 422. A tag-wide bulk action no
+  longer lists VMs that a limited operator cannot see.
 - **Custom-action schedules run again:** the scheduler now queues them with their fixed commands payload, so the worker can claim and execute them instead of being refused.
 - **A Windows worker could keep running with a stale identity.** After a
   re-enrollment, the running service still held the previous (revoked)

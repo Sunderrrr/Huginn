@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::db::DbError;
@@ -46,6 +47,7 @@ impl From<DbError> for ExecError {
     fn from(err: DbError) -> Self {
         match err {
             DbError::VmRevoked => ExecError::Forbidden("VM is not approved/active".into()),
+            DbError::Conflict(detail) => ExecError::Conflict(detail),
             other => ExecError::Db(other),
         }
     }
@@ -74,12 +76,44 @@ pub async fn create_action_task(
     idempotency_key: Option<&str>,
 ) -> Result<Task, ExecError> {
     require_active(vm)?;
-    if let Some(task) = find_idempotent(state, vm.id, idempotency_key).await? {
-        return Ok(task);
-    }
+    let mut tx = state.pool.begin().await.map_err(DbError::from)?;
+    let task = create_action_task_tx(
+        &mut tx,
+        state,
+        vm,
+        action_name,
+        params,
+        created_by,
+        idempotency_key,
+    )
+    .await?;
+    tx.commit().await.map_err(DbError::from)?;
+    wake_queue(state, vm.id);
+    Ok(task)
+}
+
+/// Transactional variant of [`create_action_task`]: the caller commits the
+/// task together with its audit entry before waking the worker.
+pub async fn create_action_task_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    state: &FleetState,
+    vm: &VM,
+    action_name: &str,
+    params: &BTreeMap<String, String>,
+    created_by: &str,
+    idempotency_key: Option<&str>,
+) -> Result<Task, ExecError> {
+    require_active(vm)?;
     if action_spec(action_name).is_none() {
-        return create_custom_action_task(state, vm, action_name, created_by, idempotency_key)
-            .await;
+        return create_custom_action_task_tx(
+            tx,
+            state,
+            vm,
+            action_name,
+            created_by,
+            idempotency_key,
+        )
+        .await;
     }
     let normalized = validate_action(action_name, params).map_err(ExecError::Action)?;
     if action_name == "update_worker" {
@@ -87,18 +121,19 @@ pub async fn create_action_task(
         let Some(row) = row else {
             return Err(ExecError::Settings);
         };
-        return create_update_task(
-            state,
+        return create_update_task_tx(
+            tx,
             vm,
             &row.target_worker_version,
             &row.target_release_repo,
             &row.allowed_release_domains_vec(),
             created_by,
+            idempotency_key,
         )
         .await;
     }
-    let task = task::create_action_task(
-        &state.pool,
+    let task = task::create_action_task_in(
+        tx,
         ActionTaskNew {
             vm_id: vm.id,
             action_name: action_name.to_owned(),
@@ -109,7 +144,6 @@ pub async fn create_action_task(
         },
     )
     .await?;
-    wake_queue(state, vm.id);
     Ok(task)
 }
 
@@ -123,13 +157,15 @@ fn wake_queue(state: &FleetState, vm_id: Uuid) {
 /// `_create_custom_action_task` — an admin-defined custom command, gated on the
 /// VM's mode AND tags. The fixed-argv commands ship in the task payload; the
 /// worker runs them in order without a shell.
-async fn create_custom_action_task(
+async fn create_custom_action_task_tx(
+    tx: &mut Transaction<'_, Postgres>,
     state: &FleetState,
     vm: &VM,
     action_name: &str,
     created_by: &str,
     idempotency_key: Option<&str>,
 ) -> Result<Task, ExecError> {
+    require_active(vm)?;
     let action = crate::models::custom_action::get_by_name(&state.pool, action_name).await?;
     let Some(action) = action.filter(|a| a.enabled) else {
         return Err(ExecError::Action(format!(
@@ -154,8 +190,8 @@ async fn create_custom_action_task(
         &action.commands,
         state.config.default_task_timeout_seconds as i64,
     );
-    let task = task::insert_idempotent(
-        &state.pool,
+    let task = task::insert_idempotent_in(
+        tx,
         TaskNew {
             vm_id: vm.id,
             task_type: crate::models::enums::TaskType::Action,
@@ -166,8 +202,20 @@ async fn create_custom_action_task(
         },
     )
     .await?;
-    wake_queue(state, vm.id);
     Ok(task)
+}
+
+fn validate_command_inputs(state: &FleetState, vm: &VM, command: &str) -> Result<(), ExecError> {
+    require_active(vm)?;
+    if vm.exec_mode != ExecMode::Unrestricted {
+        return Err(ExecError::Forbidden(
+            "VM is not in unrestricted mode".into(),
+        ));
+    }
+    if command.is_empty() || command.len() > state.config.max_body_bytes {
+        return Err(ExecError::Input("command is empty or too large".into()));
+    }
+    Ok(())
 }
 
 /// `create_command_task` — a free-form command. Only allowed in `unrestricted`
@@ -180,20 +228,36 @@ pub async fn create_command_task(
     created_by: &str,
     idempotency_key: Option<&str>,
 ) -> Result<Task, ExecError> {
-    require_active(vm)?;
-    if vm.exec_mode != ExecMode::Unrestricted {
-        return Err(ExecError::Forbidden(
-            "VM is not in unrestricted mode".into(),
-        ));
-    }
-    if command.is_empty() || command.len() > state.config.max_body_bytes {
-        return Err(ExecError::Input("command is empty or too large".into()));
-    }
-    if let Some(task) = find_idempotent(state, vm.id, idempotency_key).await? {
-        return Ok(task);
-    }
-    let task = task::create_command_task(
-        &state.pool,
+    validate_command_inputs(state, vm, command)?;
+    let mut tx = state.pool.begin().await.map_err(DbError::from)?;
+    let task = create_command_task_tx(
+        &mut tx,
+        state,
+        vm,
+        command,
+        timeout,
+        created_by,
+        idempotency_key,
+    )
+    .await?;
+    tx.commit().await.map_err(DbError::from)?;
+    wake_queue(state, vm.id);
+    Ok(task)
+}
+
+/// Transactional variant of [`create_command_task`].
+pub async fn create_command_task_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    state: &FleetState,
+    vm: &VM,
+    command: &str,
+    timeout: Option<i64>,
+    created_by: &str,
+    idempotency_key: Option<&str>,
+) -> Result<Task, ExecError> {
+    validate_command_inputs(state, vm, command)?;
+    let task = task::create_command_task_in(
+        tx,
         CommandTaskNew {
             vm_id: vm.id,
             command: command.to_owned(),
@@ -203,24 +267,14 @@ pub async fn create_command_task(
         },
     )
     .await?;
-    wake_queue(state, vm.id);
     Ok(task)
 }
 
-/// `create_browser_task` — queue an Obscura/CDP automation run. Steps are
-/// validated by the model layer (non-empty array, ≤ 50 steps, non-empty
-/// `action` per step, http(s)-only `navigate` URLs) and the serialized
-/// payload is capped; the worker re-validates every field before executing.
-/// Linux workers execute the steps; any other OS answers "browser not
-/// supported on this OS".
-pub async fn create_browser_task(
-    state: &FleetState,
+fn validate_browser_inputs(
     vm: &VM,
     steps: &serde_json::Value,
     timeout_seconds: i64,
-    created_by: &str,
-    idempotency_key: Option<&str>,
-) -> Result<(Task, usize), ExecError> {
+) -> Result<usize, ExecError> {
     require_active(vm)?;
     // The per-VM capability gate (migrations/0005): browser automation is
     // off until an admin enables it on the VM — the browser equivalent of
@@ -243,11 +297,51 @@ pub async fn create_browser_task(
             "browser task payload exceeds {MAX_BROWSER_PAYLOAD_BYTES} bytes"
         )));
     }
-    if let Some(task) = find_idempotent(state, vm.id, idempotency_key).await? {
-        return Ok((task, step_count));
-    }
-    let task = task::create_browser_task(
-        &state.pool,
+    Ok(step_count)
+}
+
+/// `create_browser_task` — queue an Obscura/CDP automation run. Steps are
+/// validated by the model layer (non-empty array, ≤ 50 steps, non-empty
+/// `action` per step, http(s)-only `navigate` URLs) and the serialized
+/// payload is capped; the worker re-validates every field before executing.
+/// Linux workers execute the steps; any other OS answers "browser not
+/// supported on this OS".
+pub async fn create_browser_task(
+    state: &FleetState,
+    vm: &VM,
+    steps: &serde_json::Value,
+    timeout_seconds: i64,
+    created_by: &str,
+    idempotency_key: Option<&str>,
+) -> Result<(Task, usize), ExecError> {
+    validate_browser_inputs(vm, steps, timeout_seconds)?;
+    let mut tx = state.pool.begin().await.map_err(DbError::from)?;
+    let (task, step_count) = create_browser_task_tx(
+        &mut tx,
+        vm,
+        steps,
+        timeout_seconds,
+        created_by,
+        idempotency_key,
+    )
+    .await?;
+    tx.commit().await.map_err(DbError::from)?;
+    wake_queue(state, vm.id);
+    Ok((task, step_count))
+}
+
+/// Transactional variant of [`create_browser_task`].
+pub async fn create_browser_task_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    vm: &VM,
+    steps: &serde_json::Value,
+    timeout_seconds: i64,
+    created_by: &str,
+    idempotency_key: Option<&str>,
+) -> Result<(Task, usize), ExecError> {
+    let step_count = validate_browser_inputs(vm, steps, timeout_seconds)?;
+    let task = task::create_browser_task_in(
+        tx,
         BrowserTaskNew {
             vm_id: vm.id,
             steps: steps.clone(),
@@ -257,7 +351,6 @@ pub async fn create_browser_task(
         },
     )
     .await?;
-    wake_queue(state, vm.id);
     Ok((task, step_count))
 }
 
@@ -273,6 +366,21 @@ pub async fn create_browser_install_task(
     created_by: &str,
 ) -> Result<(Task, String), ExecError> {
     require_active(vm)?;
+    let mut tx = state.pool.begin().await.map_err(DbError::from)?;
+    let (task, version) = create_browser_install_task_tx(&mut tx, state, vm, created_by).await?;
+    tx.commit().await.map_err(DbError::from)?;
+    wake_queue(state, vm.id);
+    Ok((task, version))
+}
+
+/// Transactional variant of [`create_browser_install_task`].
+pub async fn create_browser_install_task_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    state: &FleetState,
+    vm: &VM,
+    created_by: &str,
+) -> Result<(Task, String), ExecError> {
+    require_active(vm)?;
     // Never fetch a release here: only the approved pin may be installed.
     let settings = crate::models::setting::get_settings_row(&state.pool)
         .await?
@@ -280,8 +388,8 @@ pub async fn create_browser_install_task(
     if settings.browser_engine_version.is_empty() {
         return Err(ExecError::Conflict("no approved engine version".into()));
     }
-    let task = task::create_browser_install_task(
-        &state.pool,
+    let task = task::create_browser_install_task_in(
+        tx,
         task::BrowserInstallTaskNew {
             vm_id: vm.id,
             version: settings.browser_engine_version.clone(),
@@ -293,7 +401,6 @@ pub async fn create_browser_install_task(
         },
     )
     .await?;
-    wake_queue(state, vm.id);
     Ok((task, settings.browser_engine_version))
 }
 
@@ -307,6 +414,34 @@ pub async fn create_update_task(
     created_by: &str,
 ) -> Result<Task, ExecError> {
     require_active(vm)?;
+    let mut tx = state.pool.begin().await.map_err(DbError::from)?;
+    let task = create_update_task_tx(
+        &mut tx,
+        vm,
+        target_version,
+        repo,
+        allowed_domains,
+        created_by,
+        None,
+    )
+    .await?;
+    tx.commit().await.map_err(DbError::from)?;
+    wake_queue(state, vm.id);
+    Ok(task)
+}
+
+/// Transactional variant of [`create_update_task`], optionally carrying the
+/// `update_worker` action's idempotency key.
+pub async fn create_update_task_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    vm: &VM,
+    target_version: &str,
+    repo: &str,
+    allowed_domains: &[String],
+    created_by: &str,
+    idempotency_key: Option<&str>,
+) -> Result<Task, ExecError> {
+    require_active(vm)?;
     let urls = build_release_urls(
         repo,
         target_version,
@@ -315,17 +450,17 @@ pub async fn create_update_task(
         allowed_domains,
     )
     .map_err(ExecError::Ssrf)?;
-    let task = task::create_update_task(
-        &state.pool,
+    let task = task::create_update_task_with_key_in(
+        tx,
         UpdateTaskNew {
             vm_id: vm.id,
             target_version: target_version.to_owned(),
             urls,
             created_by: created_by.to_owned(),
         },
+        idempotency_key.map(str::to_owned),
     )
     .await?;
-    wake_queue(state, vm.id);
     Ok(task)
 }
 
@@ -339,17 +474,6 @@ pub async fn create_uninstall_task(
     let created = task::create_uninstall_task(&state.pool, vm.id, created_by).await?;
     wake_queue(state, vm.id);
     Ok(created)
-}
-
-async fn find_idempotent(
-    state: &FleetState,
-    vm_id: Uuid,
-    idempotency_key: Option<&str>,
-) -> Result<Option<Task>, ExecError> {
-    match idempotency_key {
-        Some(key) => Ok(task::find_idempotent(&state.pool, vm_id, key).await?),
-        None => Ok(None),
-    }
 }
 
 #[cfg(test)]

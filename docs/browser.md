@@ -219,7 +219,9 @@ the worker), so an invalid step never reaches the browser:
   known limits above).
 
 The hub's validator is the canonical gate: a step it rejects comes back as a
-400 with the reason, instead of being queued and failing on the worker.
+400 with the reason, instead of being queued and failing on the worker. Both
+sides run the shared cases in `hub-rs/src/models/browser_steps_cases.json`, so
+the accepted step rules stay identical.
 
 ## Security model
 

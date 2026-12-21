@@ -60,6 +60,7 @@ impl WorkerEnrollRequest {
                 "name must be at most 255 characters",
             ));
         }
+        crate::models::vm::validate_vm_name(&self.name)?;
         check_len("hostname", &self.hostname, 255)?;
         check_len("ip_address", &self.ip_address, 64)?;
         check_len("worker_version", &self.worker_version, 64)?;

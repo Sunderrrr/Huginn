@@ -232,7 +232,7 @@ async fn record_proposal(pool: &PgPool, info: ReleaseInfo) -> Result<String, DbE
     } else {
         &sha256_arm64
     };
-    sqlx::query(
+    let update = sqlx::query(
         "UPDATE settings SET \
             browser_engine_last_check_at = $1, \
             browser_engine_last_check_result = $2, \
@@ -241,7 +241,13 @@ async fn record_proposal(pool: &PgPool, info: ReleaseInfo) -> Result<String, DbE
             browser_engine_proposal_sha256_arm64 = $5, \
             browser_engine_proposal_at = $6, \
             browser_engine_proposal_digest_changed = $7 \
-         WHERE id = $8",
+         WHERE id = $8 \
+           AND browser_engine_version = $9 \
+           AND browser_engine_sha256_amd64 = $10 \
+           AND browser_engine_sha256_arm64 = $11 \
+           AND browser_engine_dismissed_version = $12 \
+           AND browser_engine_dismissed_sha256_amd64 = $13 \
+           AND browser_engine_dismissed_sha256_arm64 = $14",
     )
     .bind(now)
     .bind(&result)
@@ -251,9 +257,39 @@ async fn record_proposal(pool: &PgPool, info: ReleaseInfo) -> Result<String, DbE
     .bind(proposal_at)
     .bind(digest_changed)
     .bind(crate::models::setting::SETTINGS_SINGLETON_ID)
+    .bind(&row.browser_engine_version)
+    .bind(&row.browser_engine_sha256_amd64)
+    .bind(&row.browser_engine_sha256_arm64)
+    .bind(&row.browser_engine_dismissed_version)
+    .bind(&row.browser_engine_dismissed_sha256_amd64)
+    .bind(&row.browser_engine_dismissed_sha256_arm64)
     .execute(&mut *tx)
     .await?;
+
+    let audit_row = if update.rows_affected() == 0 {
+        tracing::info!(
+            "browser engine check skipped audit (settings changed concurrently): {result}"
+        );
+        None
+    } else if proposal_version.is_empty() {
+        None
+    } else {
+        let mut audit = crate::models::audit::AuditNew::new(
+            crate::models::enums::ActorType::System,
+            "browser-engine",
+            "browser_engine_check",
+        );
+        audit.detail = serde_json::json!({
+            "result": &result,
+            "version": info.version,
+            "proposed": true,
+        });
+        Some(crate::models::audit::append_chained_on(&mut tx, audit).await?)
+    };
     tx.commit().await?;
+    if let Some(audit_row) = audit_row {
+        crate::services::audit_anchor::notify_if_sensitive(&audit_row.event_type);
+    }
     Ok(result)
 }
 
@@ -928,6 +964,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn check_records_an_audit_entry_without_clobbering_settings() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        seed_pin(&pool, "v0.2.4", &"a".repeat(64), &"b".repeat(64)).await;
+        sqlx::query("UPDATE settings SET target_worker_version = 'v9.9.9' WHERE id = 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (server, url) = mount_release("v0.2.5", "amd64-v0.2.5", "arm64-v0.2.5").await;
+
+        let result = check_for_update_with(&pool, &url, &test_policy())
+            .await
+            .expect("check");
+        assert!(result.contains("v0.2.5"), "{result}");
+        drop(server);
+
+        let row = crate::models::setting::get_settings_row(&pool)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.target_worker_version, "v9.9.9");
+        assert_eq!(row.browser_engine_proposal_version, "v0.2.5");
+
+        let (event_type, detail): (String, serde_json::Value) = sqlx::query_as(
+            "SELECT event_type, detail FROM audit_log \
+             WHERE event_type = 'browser_engine_check' ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(event_type, "browser_engine_check");
+        assert_eq!(detail["version"], serde_json::json!("v0.2.5"));
+        assert_eq!(detail["proposed"], serde_json::json!(true));
+        assert!(detail["result"].as_str().unwrap().contains("proposed"));
+
+        let audit_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE event_type = 'browser_engine_check'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(audit_count, 1);
+    }
+
+    #[tokio::test]
     async fn check_same_version_and_digests_creates_no_proposal() {
         let Some((pool, _guard)) = fresh_pool().await else {
             return;
@@ -950,6 +1032,14 @@ mod tests {
         assert_eq!(row.browser_engine_version, "v0.2.4");
         assert_eq!(row.browser_engine_proposal_version, "");
         assert!(row.browser_engine_proposal_at.is_none());
+
+        let audit_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE event_type = 'browser_engine_check'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(audit_count, 0);
     }
 
     #[tokio::test]

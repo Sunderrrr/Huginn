@@ -46,6 +46,7 @@ fn normalize(v: &Value) -> Value {
             // `{"status": "ok"}` stay compared).
             let mcp_token = map.contains_key("allowed_ip");
             let audit_report = map.contains_key("intact");
+            let audit_list = map.get("path").and_then(Value::as_str) == Some("/api/audit?limit=5");
             Value::Object(
                 map.iter()
                     // `backup_s3_*`, `backup_age_recipient`,
@@ -103,12 +104,48 @@ fn normalize(v: &Value) -> Value {
                                         | "at_id"
                                 ))
                     })
-                    .map(|(k, val)| (k.clone(), normalize(val)))
+                    .map(|(k, val)| {
+                        let val = if audit_list && k == "body" {
+                            normalize_audit_list(val)
+                        } else {
+                            normalize(val)
+                        };
+                        (k.clone(), val)
+                    })
                     .collect(),
             )
         }
         other => other.clone(),
     }
+}
+
+/// Normalize the audit list body: a fresh hub's startup browser engine
+/// check is a system row that depends on the network, so drop those entries
+/// and renumber the remaining ids in API order (oldest kept row is 1).
+fn normalize_audit_list(body: &Value) -> Value {
+    let Value::Array(items) = body else {
+        return normalize(body);
+    };
+    let kept: Vec<Value> = items
+        .iter()
+        .map(normalize)
+        .filter(|entry| {
+            !(entry.get("event_type").and_then(Value::as_str) == Some("browser_engine_check")
+                && entry.get("actor_type").and_then(Value::as_str) == Some("system"))
+        })
+        .collect();
+    let len = kept.len();
+    kept.into_iter()
+        .enumerate()
+        .map(|(i, mut entry)| {
+            if let Some(obj) = entry.as_object_mut() {
+                if matches!(obj.get("id"), Some(Value::Number(n)) if n.is_i64()) {
+                    obj.insert("id".into(), json!(len - i));
+                }
+            }
+            entry
+        })
+        .collect()
 }
 
 fn normalize_str(input: &str) -> String {
@@ -681,6 +718,77 @@ mod tests {
         assert_eq!(out["reason"], json!("kept"));
         assert_eq!(out["last_id"], json!(7));
         assert_eq!(out["at_id"], json!(8));
+    }
+
+    #[test]
+    fn normalize_audit_list_drops_system_browser_engine_check_only() {
+        let with_probe = json!({
+            "method": "GET",
+            "path": "/api/audit?limit=5",
+            "status": 200,
+            "body": [
+                {
+                    "id": 2,
+                    "event_type": "login",
+                    "actor_type": "user",
+                    "actor_label": "admin",
+                },
+                {
+                    "id": 1,
+                    "event_type": "browser_engine_check",
+                    "actor_type": "system",
+                    "actor_label": "system",
+                },
+            ],
+        });
+        let without_probe = json!({
+            "method": "GET",
+            "path": "/api/audit?limit=5",
+            "status": 200,
+            "body": [
+                {
+                    "id": 1,
+                    "event_type": "login",
+                    "actor_type": "user",
+                    "actor_label": "admin",
+                },
+            ],
+        });
+        assert_eq!(normalize(&with_probe), normalize(&without_probe));
+
+        let user_probe = json!({
+            "method": "GET",
+            "path": "/api/audit?limit=5",
+            "status": 200,
+            "body": [
+                {
+                    "id": 1,
+                    "event_type": "browser_engine_check",
+                    "actor_type": "user",
+                    "actor_label": "admin",
+                },
+            ],
+        });
+        let out = normalize(&user_probe);
+        assert_eq!(out["body"].as_array().unwrap().len(), 1);
+        assert_eq!(out["body"][0]["event_type"], json!("browser_engine_check"));
+        assert_eq!(out["body"][0]["actor_type"], json!("user"));
+
+        let other_endpoint = json!({
+            "method": "GET",
+            "path": "/api/audit/verify",
+            "status": 200,
+            "body": {
+                "id": 1,
+                "event_type": "browser_engine_check",
+                "actor_type": "system",
+            },
+        });
+        assert_eq!(
+            normalize(&other_endpoint)["body"]["event_type"],
+            json!("browser_engine_check"),
+            "only the audit list response is filtered"
+        );
     }
 
     #[test]

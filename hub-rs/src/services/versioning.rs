@@ -111,21 +111,69 @@ pub fn valid_repo(repo: &str) -> bool {
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
         })
 }
+/// Canonical host name for an allow-list domain: trimmed, lower-case, without
+/// a trailing dot, and with numeric IPv4 forms (octal, hex, integer) parsed to
+/// the regular dotted-quad form. Returns `None` for anything that is not a
+/// bare hostname or IP literal.
+pub(crate) fn canonical_domain(domain: &str) -> Option<String> {
+    let trimmed = domain.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        || trimmed
+            .chars()
+            .any(|c| matches!(c, '/' | ':' | '?' | '#' | '@' | '\\'))
+    {
+        return None;
+    }
+    let stripped = trimmed.trim_end_matches('.');
+    if stripped.is_empty() {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(&format!("http://{stripped}/")).ok()?;
+    if parsed.scheme() != "http"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+    {
+        return None;
+    }
+    let host = parsed
+        .host_str()?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    Some(host)
+}
+
 /// Every release URL host must be on the allowlist (defense in depth; the
-/// worker enforces the same list on its side).
+/// worker enforces the same list on its side). Both sides are compared in
+/// canonical form so case, a trailing dot and numeric IPv4 spellings cannot
+/// bypass the check.
 pub fn validate_url_host(url: &str, allowed_domains: &[String]) -> Result<(), String> {
-    let Some((scheme, rest)) = url.split_once("://") else {
+    let Some((scheme, _)) = url.split_once("://") else {
         return Err(format!("release URL must be http or https: {url:?}"));
     };
-    if scheme != "https" && scheme != "http" {
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         return Err(format!("release URL must be http or https: {url:?}"));
     }
-    let authority = rest.split('/').next().unwrap_or("");
-    let host = authority.rsplit('@').next().unwrap_or("");
-    let host = host.split(':').next().unwrap_or("").to_ascii_lowercase();
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return Err(format!("release URL must be http or https: {url:?}"));
+    };
+    let host = parsed
+        .host_str()
+        .unwrap_or_default()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if !allowed_domains
         .iter()
-        .any(|d| d.trim().to_ascii_lowercase() == host)
+        .filter_map(|d| canonical_domain(d))
+        .any(|d| d == host)
     {
         return Err(format!("release host {host:?} not in allowlist"));
     }
@@ -135,6 +183,20 @@ pub fn validate_url_host(url: &str, allowed_domains: &[String]) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn url_host_allowlist_uses_canonical_hosts() {
+        let domains = vec!["GITHUB.COM.".to_string()];
+        assert!(validate_url_host("https://github.com./x", &domains).is_ok());
+        assert!(validate_url_host("https://GITHUB.COM/x", &domains).is_ok());
+        assert!(validate_url_host("https://evil.example/x", &domains).is_err());
+        let loopback = vec!["127.0.0.1".to_string()];
+        assert!(validate_url_host("https://0177.0.0.1/x", &loopback).is_ok());
+        assert!(validate_url_host("https://0x7f000001/x", &loopback).is_ok());
+        assert!(validate_url_host("https://2130706433/x", &loopback).is_ok());
+        assert!(validate_url_host("not a url", &domains).is_err());
+        assert!(validate_url_host("https://", &domains).is_err());
+    }
 
     #[test]
     fn is_downgrade_uses_semver_precedence_with_optional_v() {

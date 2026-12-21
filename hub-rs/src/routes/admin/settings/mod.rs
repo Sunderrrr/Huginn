@@ -52,10 +52,9 @@ pub fn is_registrable_domain(rp_id: &str) -> bool {
 /// but loopback, link-local (cloud metadata) and the unspecified address are
 /// always rejected, as are `localhost`/`.local`/`.internal` names.
 pub fn validate_release_domain(domain: &str) -> Result<(), String> {
-    let host = domain.trim().to_lowercase();
-    if host.is_empty() || host.contains('/') || host.contains(':') {
+    let Some(host) = crate::services::versioning::canonical_domain(domain) else {
         return Err(format!("invalid release domain: {}", py_repr(domain)));
-    }
+    };
     if host == "localhost" || host.ends_with(".local") || host.ends_with(".internal") {
         return Err(format!("release domain not allowed: {}", py_repr(domain)));
     }

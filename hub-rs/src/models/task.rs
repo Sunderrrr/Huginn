@@ -8,7 +8,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -256,7 +256,7 @@ pub fn validate_browser_steps(steps: &serde_json::Value) -> Result<usize, String
                 }
             }
             "click" | "hover" | "wait_for" => {
-                let Some(sel) = field("selector") else {
+                let Some(sel) = field("selector").filter(|s| !s.is_empty()) else {
                     return Err(format!("step {n}: {action} requires selector"));
                 };
                 if sel.chars().count() > MAX_BROWSER_SELECTOR_CHARS {
@@ -266,7 +266,7 @@ pub fn validate_browser_steps(steps: &serde_json::Value) -> Result<usize, String
                 }
             }
             "type" => {
-                let Some(sel) = field("selector") else {
+                let Some(sel) = field("selector").filter(|s| !s.is_empty()) else {
                     return Err(format!("step {n}: type requires selector"));
                 };
                 if sel.chars().count() > MAX_BROWSER_SELECTOR_CHARS {
@@ -285,7 +285,7 @@ pub fn validate_browser_steps(steps: &serde_json::Value) -> Result<usize, String
                 }
             }
             "eval" => {
-                let Some(js) = field("js") else {
+                let Some(js) = field("js").filter(|s| !s.is_empty()) else {
                     return Err(format!("step {n}: eval requires js"));
                 };
                 if js.len() > MAX_BROWSER_JS_BYTES {
@@ -300,7 +300,7 @@ pub fn validate_browser_steps(steps: &serde_json::Value) -> Result<usize, String
                     return Err(format!("step {n}: press_key requires key"));
                 };
                 let named = BROWSER_NAMED_KEYS.contains(&key.to_lowercase().as_str());
-                let single = key.len() == 1 && key.as_bytes()[0].is_ascii_graphic();
+                let single = key.len() == 1 && (0x20..=0x7e).contains(&key.as_bytes()[0]);
                 if !(named || single) {
                     return Err(format!(
                         "step {n}: press_key key must be a named key or a single ASCII char"
@@ -332,7 +332,7 @@ pub fn validate_browser_steps(steps: &serde_json::Value) -> Result<usize, String
                 }
             }
             "wait_for_text" => {
-                let Some(text) = field("text") else {
+                let Some(text) = field("text").filter(|s| !s.is_empty()) else {
                     return Err(format!("step {n}: wait_for_text requires text"));
                 };
                 if text.chars().count() > MAX_BROWSER_WAIT_TEXT_CHARS {
@@ -381,9 +381,29 @@ pub fn validate_browser_steps(steps: &serde_json::Value) -> Result<usize, String
                     }
                 }
             }
-            // Parameterless reads/captures; their own parameters (format,
-            // quality, full_page, pdf paper) are validated worker-side.
-            "screenshot" | "pdf" | "get_text" | "get_html" | "title" | "get_cookies" => {}
+            "screenshot" => {
+                if let Some(format) = field("format") {
+                    if format != "jpeg" && format != "png" {
+                        return Err(format!(
+                            "step {n}: screenshot format must be jpeg or png (got {format:?})"
+                        ));
+                    }
+                }
+            }
+            "pdf" => {
+                for (name, raw) in [
+                    ("paper_width", obj.get("paper_width")),
+                    ("paper_height", obj.get("paper_height")),
+                ] {
+                    if let Some(value) = raw.and_then(serde_json::Value::as_f64) {
+                        if !(1.0..=100.0).contains(&value) {
+                            return Err(format!("step {n}: pdf {name} must be 1-100 inches"));
+                        }
+                    }
+                }
+            }
+            // Parameterless reads/captures.
+            "get_text" | "get_html" | "title" | "get_cookies" => {}
             other => {
                 return Err(format!("step {n}: unknown action \"{other}\""));
             }
@@ -396,6 +416,17 @@ pub fn validate_browser_steps(steps: &serde_json::Value) -> Result<usize, String
 /// (validated by [`validate_browser_steps`]; the total payload is capped at
 /// [`MAX_BROWSER_PAYLOAD_BYTES`]).
 pub async fn create_browser_task(pool: &PgPool, new: BrowserTaskNew) -> Result<Task, DbError> {
+    let mut tx = pool.begin().await?;
+    let task = create_browser_task_in(&mut tx, new).await?;
+    tx.commit().await?;
+    Ok(task)
+}
+
+/// Transactional variant of [`create_browser_task`].
+pub async fn create_browser_task_in(
+    tx: &mut Transaction<'_, Postgres>,
+    new: BrowserTaskNew,
+) -> Result<Task, DbError> {
     // Defense in depth: the service layer validated the same rules (and
     // answers with a 400); this re-check keeps the queue itself honest.
     validate_browser_steps(&new.steps)
@@ -409,8 +440,8 @@ pub async fn create_browser_task(pool: &PgPool, new: BrowserTaskNew) -> Result<T
             "browser task payload exceeds {MAX_BROWSER_PAYLOAD_BYTES} bytes"
         )));
     }
-    insert_idempotent(
-        pool,
+    insert_idempotent_in(
+        tx,
         TaskNew {
             vm_id: new.vm_id,
             task_type: TaskType::Browser,
@@ -462,6 +493,17 @@ pub async fn create_browser_install_task(
     pool: &PgPool,
     new: BrowserInstallTaskNew,
 ) -> Result<Task, DbError> {
+    let mut tx = pool.begin().await?;
+    let task = create_browser_install_task_in(&mut tx, new).await?;
+    tx.commit().await?;
+    Ok(task)
+}
+
+/// Transactional variant of [`create_browser_install_task`].
+pub async fn create_browser_install_task_in(
+    tx: &mut Transaction<'_, Postgres>,
+    new: BrowserInstallTaskNew,
+) -> Result<Task, DbError> {
     if !engine_version_allowed(&new.version) {
         return Err(DbError::Invalid(
             "invalid browser engine version (expected a v-prefixed tag, e.g. v0.2.4)".into(),
@@ -489,8 +531,8 @@ pub async fn create_browser_install_task(
             )));
         }
     }
-    insert_idempotent(
-        pool,
+    insert_idempotent_in(
+        tx,
         TaskNew {
             vm_id: new.vm_id,
             task_type: TaskType::BrowserInstall,
@@ -555,49 +597,78 @@ pub async fn get_by_id(pool: &PgPool, id: Uuid) -> Result<Option<Task>, DbError>
     Ok(row)
 }
 
-/// Existing task for (vm_id, idempotency_key), if any.
+/// Existing task for (vm_id, created_by, idempotency_key), if any.
 pub async fn find_idempotent(
     pool: &PgPool,
     vm_id: Uuid,
+    created_by: &str,
     idempotency_key: &str,
 ) -> Result<Option<Task>, DbError> {
     let row = sqlx::query_as::<_, Task>(&format!(
-        "SELECT {COLUMNS} FROM tasks WHERE vm_id = $1 AND idempotency_key = $2"
+        "SELECT {COLUMNS} FROM tasks \
+         WHERE vm_id = $1 AND created_by = $2 AND idempotency_key = $3"
     ))
     .bind(vm_id)
+    .bind(created_by)
     .bind(idempotency_key)
     .fetch_optional(pool)
     .await?;
     Ok(row)
 }
 
+fn same_idempotent_task(existing: &Task, new: &TaskNew) -> bool {
+    existing.task_type == new.task_type
+        && existing.action_name == new.action_name
+        && existing.payload == new.payload
+}
+
+fn idempotency_conflict() -> DbError {
+    DbError::Conflict("idempotency_key was already used for a different task".into())
+}
+
 /// Insert a task, returning the existing one if a concurrent insert won the
 /// race. The partial unique index `uq_tasks_vm_idempotency` makes the DB the
 /// authority (parity with `tasks_service._insert_idempotent`).
 pub async fn insert_idempotent(pool: &PgPool, new: TaskNew) -> Result<Task, DbError> {
-    let now = Utc::now();
     let mut tx = pool.begin().await?;
+    let task = insert_idempotent_in(&mut tx, new).await?;
+    tx.commit().await?;
+    Ok(task)
+}
+
+/// Insert a task inside the caller's transaction. The unique key is scoped to
+/// `(vm_id, created_by)`; replaying the same key with different content is a
+/// conflict instead of silently returning the original task.
+pub async fn insert_idempotent_in(
+    tx: &mut Transaction<'_, Postgres>,
+    new: TaskNew,
+) -> Result<Task, DbError> {
+    let now = Utc::now();
     // Same lock order as revoke, claim and sweep: vms first, then tasks.
     let vm_row: Option<(VMState,)> =
         sqlx::query_as("SELECT state FROM vms WHERE id = $1 FOR SHARE")
             .bind(new.vm_id)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?;
     if matches!(vm_row, Some((VMState::Revoked,))) {
-        tx.rollback().await?;
         return Err(DbError::VmRevoked);
     }
     if let Some(key) = new.idempotency_key.as_deref() {
         let existing = sqlx::query_as::<_, Task>(&format!(
-            "SELECT {COLUMNS} FROM tasks WHERE vm_id = $1 AND idempotency_key = $2"
+            "SELECT {COLUMNS} FROM tasks \
+             WHERE vm_id = $1 AND created_by = $2 AND idempotency_key = $3"
         ))
         .bind(new.vm_id)
+        .bind(&new.created_by)
         .bind(key)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?;
         if let Some(existing) = existing {
-            tx.commit().await?;
-            return Ok(existing);
+            return if same_idempotent_task(&existing, &new) {
+                Ok(existing)
+            } else {
+                Err(idempotency_conflict())
+            };
         }
     }
     let inserted = sqlx::query_as::<_, Task>(&format!(
@@ -606,7 +677,8 @@ pub async fn insert_idempotent(pool: &PgPool, new: TaskNew) -> Result<Task, DbEr
          finished_at, created_at, updated_at) \
          VALUES ($1, $2, $3, $4, $5, 'pending'::task_status, NULL, NULL, NULL, NULL, 0, \
          $6, $7, NULL, NULL, NULL, $8, $8) \
-         ON CONFLICT (vm_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING \
+         ON CONFLICT (vm_id, created_by, idempotency_key) \
+           WHERE idempotency_key IS NOT NULL DO NOTHING \
          RETURNING {COLUMNS}"
     ))
     .bind(Uuid::new_v4())
@@ -617,27 +689,30 @@ pub async fn insert_idempotent(pool: &PgPool, new: TaskNew) -> Result<Task, DbEr
     .bind(&new.created_by)
     .bind(&new.idempotency_key)
     .bind(now)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?;
     if let Some(task) = inserted {
-        tx.commit().await?;
         return Ok(task);
     }
-    // A concurrent insert with the same key won: return its row.
+    // A concurrent insert with the same key won: compare its content.
     if let Some(key) = new.idempotency_key.as_deref() {
         let existing = sqlx::query_as::<_, Task>(&format!(
-            "SELECT {COLUMNS} FROM tasks WHERE vm_id = $1 AND idempotency_key = $2"
+            "SELECT {COLUMNS} FROM tasks \
+             WHERE vm_id = $1 AND created_by = $2 AND idempotency_key = $3"
         ))
         .bind(new.vm_id)
+        .bind(&new.created_by)
         .bind(key)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?;
         if let Some(existing) = existing {
-            tx.commit().await?;
-            return Ok(existing);
+            return if same_idempotent_task(&existing, &new) {
+                Ok(existing)
+            } else {
+                Err(idempotency_conflict())
+            };
         }
     }
-    tx.rollback().await?;
     Err(DbError::Conflict("task insert conflicted".into()))
 }
 
@@ -658,13 +733,24 @@ pub fn custom_action_payload(
 /// Queue a named action. Payload shape (parity with `create_action_task`):
 /// `{"action": <name>, "params": {...}, "timeout": <s>}`.
 pub async fn create_action_task(pool: &PgPool, new: ActionTaskNew) -> Result<Task, DbError> {
+    let mut tx = pool.begin().await?;
+    let task = create_action_task_in(&mut tx, new).await?;
+    tx.commit().await?;
+    Ok(task)
+}
+
+/// Transactional variant of [`create_action_task`].
+pub async fn create_action_task_in(
+    tx: &mut Transaction<'_, Postgres>,
+    new: ActionTaskNew,
+) -> Result<Task, DbError> {
     let payload = serde_json::json!({
         "action": new.action_name,
         "params": new.params,
         "timeout": new.timeout_seconds,
     });
-    insert_idempotent(
-        pool,
+    insert_idempotent_in(
+        tx,
         TaskNew {
             vm_id: new.vm_id,
             task_type: TaskType::Action,
@@ -679,12 +765,23 @@ pub async fn create_action_task(pool: &PgPool, new: ActionTaskNew) -> Result<Tas
 
 /// Queue a free-form command. Payload: `{"command": <str>, "timeout": <s>}`.
 pub async fn create_command_task(pool: &PgPool, new: CommandTaskNew) -> Result<Task, DbError> {
+    let mut tx = pool.begin().await?;
+    let task = create_command_task_in(&mut tx, new).await?;
+    tx.commit().await?;
+    Ok(task)
+}
+
+/// Transactional variant of [`create_command_task`].
+pub async fn create_command_task_in(
+    tx: &mut Transaction<'_, Postgres>,
+    new: CommandTaskNew,
+) -> Result<Task, DbError> {
     let payload = serde_json::json!({
         "command": new.command,
         "timeout": new.timeout_seconds,
     });
-    insert_idempotent(
-        pool,
+    insert_idempotent_in(
+        tx,
         TaskNew {
             vm_id: new.vm_id,
             task_type: TaskType::Command,
@@ -697,8 +794,7 @@ pub async fn create_command_task(pool: &PgPool, new: CommandTaskNew) -> Result<T
     .await
 }
 
-/// Queue a self-update. Payload: `{"target_version": <v>, **urls}`.
-pub async fn create_update_task(pool: &PgPool, new: UpdateTaskNew) -> Result<Task, DbError> {
+fn update_task_new(new: UpdateTaskNew, idempotency_key: Option<String>) -> TaskNew {
     let mut payload = serde_json::Map::new();
     payload.insert(
         "target_version".into(),
@@ -707,18 +803,40 @@ pub async fn create_update_task(pool: &PgPool, new: UpdateTaskNew) -> Result<Tas
     if let Some(obj) = new.urls.as_object() {
         payload.extend(obj.clone());
     }
-    insert_idempotent(
-        pool,
-        TaskNew {
-            vm_id: new.vm_id,
-            task_type: TaskType::Update,
-            action_name: Some("update_worker".into()),
-            payload: serde_json::Value::Object(payload),
-            created_by: new.created_by,
-            idempotency_key: None,
-        },
-    )
-    .await
+    TaskNew {
+        vm_id: new.vm_id,
+        task_type: TaskType::Update,
+        action_name: Some("update_worker".into()),
+        payload: serde_json::Value::Object(payload),
+        created_by: new.created_by,
+        idempotency_key,
+    }
+}
+
+/// Queue a self-update. Payload: `{"target_version": <v>, **urls}`.
+pub async fn create_update_task(pool: &PgPool, new: UpdateTaskNew) -> Result<Task, DbError> {
+    let mut tx = pool.begin().await?;
+    let task = create_update_task_in(&mut tx, new).await?;
+    tx.commit().await?;
+    Ok(task)
+}
+
+/// Transactional variant of [`create_update_task`].
+pub async fn create_update_task_in(
+    tx: &mut Transaction<'_, Postgres>,
+    new: UpdateTaskNew,
+) -> Result<Task, DbError> {
+    create_update_task_with_key_in(tx, new, None).await
+}
+
+/// Transactional self-update carrying an idempotency key (`update_worker`
+/// action requests).
+pub async fn create_update_task_with_key_in(
+    tx: &mut Transaction<'_, Postgres>,
+    new: UpdateTaskNew,
+    idempotency_key: Option<String>,
+) -> Result<Task, DbError> {
+    insert_idempotent_in(tx, update_task_new(new, idempotency_key)).await
 }
 
 /// Queue a self-uninstall. Payload: `{"uninstall": true}`.
@@ -1585,6 +1703,24 @@ mod tests {
         ]);
         assert_eq!(validate_browser_steps(&all).unwrap(), 17);
         assert_eq!(BROWSER_ACTIONS.len(), 17);
+    }
+
+    #[test]
+    fn browser_step_cases_are_shared_with_worker() {
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("browser_steps_cases.json")).expect("cases");
+        for case in cases {
+            let name = case["name"].as_str().expect("case name");
+            let valid = case["valid"].as_bool().expect("case expectation");
+            let result = validate_browser_steps(&case["steps"]);
+            assert_eq!(result.is_ok(), valid, "{name}: {result:?}");
+        }
+        // The selector cap counts characters, not UTF-8 bytes.
+        let selector = "é".repeat(MAX_BROWSER_SELECTOR_CHARS);
+        assert!(validate_browser_steps(
+            &serde_json::json!([{ "action": "click", "selector": selector }])
+        )
+        .is_ok());
     }
 
     #[test]

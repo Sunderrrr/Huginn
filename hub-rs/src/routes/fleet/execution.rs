@@ -26,7 +26,7 @@ use crate::models::task::Task;
 use crate::models::vm;
 use crate::services::rate_limit::CounterKind;
 
-use super::audit::{entry, record};
+use super::audit::{entry, notify_committed, record_in_tx};
 use super::principal::Principal;
 use super::tasks::{self, ExecError, TaskOut};
 use super::{
@@ -218,7 +218,9 @@ async fn run_action(
     consume_exec_rate(&state, &principal, CounterKind::Action, &[vm_id], 1, 1)?;
     let vm = load_vm(&state, vm_id).await?;
 
-    let task = tasks::create_action_task(
+    let mut tx = state.pool.begin().await.map_err(|e| db_err(e.into()))?;
+    let task = tasks::create_action_task_tx(
+        &mut tx,
         &state,
         &vm,
         &body.action,
@@ -234,7 +236,10 @@ async fn run_action(
     new.action_name = Some(body.action.clone());
     new.detail = serde_json::json!({ "params": body.params, "task_id": task.id.to_string() });
     new.source_ip = ip;
-    record(&state.pool, new).await.map_err(db_err)?;
+    let audit_row = record_in_tx(&mut tx, new).await.map_err(db_err)?;
+    tx.commit().await.map_err(|e| db_err(e.into()))?;
+    notify_committed(&audit_row);
+    state.events.notify_queue_on_commit(&vm.id.to_string());
 
     let task = maybe_wait(&state, task, body.wait).await;
     Ok((StatusCode::ACCEPTED, Json(TaskOut::from(task))))
@@ -258,7 +263,9 @@ async fn run_command(
     consume_exec_rate(&state, &principal, CounterKind::Command, &[vm_id], 1, 1)?;
     let vm = load_vm(&state, vm_id).await?;
 
-    let task = tasks::create_command_task(
+    let mut tx = state.pool.begin().await.map_err(|e| db_err(e.into()))?;
+    let task = tasks::create_command_task_tx(
+        &mut tx,
         &state,
         &vm,
         &body.command,
@@ -275,7 +282,10 @@ async fn run_command(
     new.command = Some(truncate_chars(&body.command, 4096));
     new.detail = serde_json::json!({ "task_id": task.id.to_string() });
     new.source_ip = ip;
-    record(&state.pool, new).await.map_err(db_err)?;
+    let audit_row = record_in_tx(&mut tx, new).await.map_err(db_err)?;
+    tx.commit().await.map_err(|e| db_err(e.into()))?;
+    notify_committed(&audit_row);
+    state.events.notify_queue_on_commit(&vm.id.to_string());
 
     let task = maybe_wait(&state, task, body.wait).await;
     Ok((StatusCode::ACCEPTED, Json(TaskOut::from(task))))
@@ -305,13 +315,15 @@ async fn trigger_update(
     let Some(row) = row else {
         return Err(ApiError::internal("settings not initialized").into());
     };
-    let task = tasks::create_update_task(
-        &state,
+    let mut tx = state.pool.begin().await.map_err(|e| db_err(e.into()))?;
+    let task = tasks::create_update_task_tx(
+        &mut tx,
         &vm,
         &row.target_worker_version,
         &row.target_release_repo,
         &row.allowed_release_domains_vec(),
         &principal.actor_id,
+        None,
     )
     .await
     .map_err(action_err)?;
@@ -323,7 +335,10 @@ async fn trigger_update(
         "task_id": task.id.to_string(),
     });
     new.source_ip = ip;
-    record(&state.pool, new).await.map_err(db_err)?;
+    let audit_row = record_in_tx(&mut tx, new).await.map_err(db_err)?;
+    tx.commit().await.map_err(|e| db_err(e.into()))?;
+    notify_committed(&audit_row);
+    state.events.notify_queue_on_commit(&vm.id.to_string());
     Ok((StatusCode::ACCEPTED, Json(TaskOut::from(task))))
 }
 
@@ -406,12 +421,12 @@ async fn run_bulk_action(
 
     let mut results = Vec::with_capacity(ordered_ids.len());
     for vm_id in ordered_ids {
-        // VMs the caller cannot access are silently skipped (access filtered).
+        // VMs the caller cannot access are silently skipped (access filtered):
+        // listing them would reveal identifiers outside the operator's scope.
         if allowed_set
             .as_ref()
             .is_some_and(|allowed| !allowed.contains(&vm_id))
         {
-            results.push(BulkActionResult::error(vm_id, "access denied"));
             continue;
         }
         let vm = match vm::get_by_id(&state.pool, vm_id).await {
@@ -422,7 +437,9 @@ async fn run_bulk_action(
             }
             Err(e) => return Err(db_err(e)),
         };
-        let task = tasks::create_action_task(
+        let mut tx = state.pool.begin().await.map_err(|e| db_err(e.into()))?;
+        let task = tasks::create_action_task_tx(
+            &mut tx,
             &state,
             &vm,
             &body.action,
@@ -434,6 +451,7 @@ async fn run_bulk_action(
         let task = match task {
             Ok(task) => task,
             Err(e) => {
+                tx.rollback().await.map_err(|e| db_err(e.into()))?;
                 results.push(BulkActionResult::error(vm_id, exec_message(&e)));
                 continue;
             }
@@ -448,7 +466,10 @@ async fn run_bulk_action(
             "bulk": true,
         });
         new.source_ip = ip.clone();
-        record(&state.pool, new).await.map_err(db_err)?;
+        let audit_row = record_in_tx(&mut tx, new).await.map_err(db_err)?;
+        tx.commit().await.map_err(|e| db_err(e.into()))?;
+        notify_committed(&audit_row);
+        state.events.notify_queue_on_commit(&vm.id.to_string());
         results.push(BulkActionResult::queued(vm_id, task.id));
     }
     Ok((StatusCode::ACCEPTED, Json(results)))
@@ -1164,6 +1185,194 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn idempotency_key_is_scoped_to_author_and_rejects_different_content() {
+        use crate::models::{user, vm, ExecMode, UserRole};
+
+        let Some((pool, guard)) = fresh_test_pool().await else {
+            return;
+        };
+        let state = FleetState::new(pool.clone(), crate::config::Config::default());
+        let app = crate::routes::fleet::router(state.clone());
+        let admin_a = user::create(
+            &pool,
+            user::UserNew {
+                username: "idem-a".into(),
+                password_hash: Some("h".into()),
+                role: UserRole::Admin,
+                is_active: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let admin_b = user::create(
+            &pool,
+            user::UserNew {
+                username: "idem-b".into(),
+                password_hash: Some("h".into()),
+                role: UserRole::Admin,
+                is_active: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let vm = vm::create(
+            &pool,
+            crate::models::vm::VmNew::new("vm-idem", crate::models::WorkerArch::Amd64),
+        )
+        .await
+        .unwrap();
+        vm::approve(&pool, vm.id, None).await.unwrap().unwrap();
+        vm::set_exec_mode(&pool, vm.id, ExecMode::Unrestricted)
+            .await
+            .unwrap();
+        let token_a = jwt_for(&state, &admin_a);
+        let token_b = jwt_for(&state, &admin_b);
+        let command_uri = format!("/api/vms/{}/commands", vm.id);
+        let action_uri = format!("/api/vms/{}/actions", vm.id);
+        let body_json = super::super::testing::body_json;
+
+        let first = tower::ServiceExt::oneshot(
+            app.clone(),
+            post_jwt(
+                command_uri.clone(),
+                json!({"command": "echo one", "idempotency_key": "same-key"}),
+                &token_a,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.status(), StatusCode::ACCEPTED);
+        let first_id = body_json(first).await["id"].as_str().unwrap().to_owned();
+
+        // Same author + same content: replay returns the original task.
+        let replay = tower::ServiceExt::oneshot(
+            app.clone(),
+            post_jwt(
+                command_uri.clone(),
+                json!({"command": "echo one", "idempotency_key": "same-key"}),
+                &token_a,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(replay.status(), StatusCode::ACCEPTED);
+        assert_eq!(body_json(replay).await["id"], first_id);
+
+        // Same author + same key + different content: 409 with a clear message.
+        let conflict = tower::ServiceExt::oneshot(
+            app.clone(),
+            post_jwt(
+                command_uri.clone(),
+                json!({"command": "echo two", "idempotency_key": "same-key"}),
+                &token_a,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        assert!(body_json(conflict).await["detail"]
+            .as_str()
+            .unwrap()
+            .contains("idempotency_key"));
+
+        // Same author + same key + different task type: 409 too.
+        let conflict_type = tower::ServiceExt::oneshot(
+            app.clone(),
+            post_jwt(
+                action_uri,
+                json!({"action": "status", "idempotency_key": "same-key"}),
+                &token_a,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(conflict_type.status(), StatusCode::CONFLICT);
+
+        // Another author with the same key gets their own task.
+        let other_author = tower::ServiceExt::oneshot(
+            app.clone(),
+            post_jwt(
+                command_uri,
+                json!({"command": "echo one", "idempotency_key": "same-key"}),
+                &token_b,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(other_author.status(), StatusCode::ACCEPTED);
+        assert_ne!(body_json(other_author).await["id"], first_id);
+        let (count,): (i64,) = sqlx::query_as("SELECT count(*) FROM tasks WHERE vm_id = $1")
+            .bind(vm.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 2, "one task per author, conflicts change nothing");
+
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn task_creation_rolls_back_when_audit_fails() {
+        use crate::models::{user, vm, ExecMode, UserRole};
+
+        let Some((pool, guard)) = fresh_test_pool().await else {
+            return;
+        };
+        let state = FleetState::new(pool.clone(), crate::config::Config::default());
+        let app = crate::routes::fleet::router(state.clone());
+        let admin = user::create(
+            &pool,
+            user::UserNew {
+                username: "audit-op".into(),
+                password_hash: Some("h".into()),
+                role: UserRole::Admin,
+                is_active: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let vm = vm::create(
+            &pool,
+            crate::models::vm::VmNew::new("vm-audit", crate::models::WorkerArch::Amd64),
+        )
+        .await
+        .unwrap();
+        vm::approve(&pool, vm.id, None).await.unwrap().unwrap();
+        vm::set_exec_mode(&pool, vm.id, ExecMode::Unrestricted)
+            .await
+            .unwrap();
+        let token = jwt_for(&state, &admin);
+        sqlx::query("ALTER TABLE audit_log RENAME TO audit_log_unavailable")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (uri, body) in [
+            (
+                format!("/api/vms/{}/commands", vm.id),
+                json!({"command": "echo hi", "idempotency_key": "audit-fail-key"}),
+            ),
+            (
+                format!("/api/vms/{}/actions", vm.id),
+                json!({"action": "status"}),
+            ),
+        ] {
+            let response = tower::ServiceExt::oneshot(app.clone(), post_jwt(uri, body, &token))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        let (tasks,): (i64,) = sqlx::query_as("SELECT count(*) FROM tasks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(tasks, 0, "failed audits must roll every task back");
+        drop(guard);
+    }
+
+    #[tokio::test]
     async fn human_bulk_costs_one_profile_token_and_agent_bulk_is_capped_per_vm() {
         use crate::models::mcp_token::{self, McpTokenNew, RateProfile};
         use crate::models::{user, vm, UserRole};
@@ -1347,7 +1556,17 @@ mod tests {
         .unwrap();
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         let results = super::super::testing::body_json(response).await;
-        assert_eq!(results.as_array().unwrap().len(), 11);
+        let listed = results.as_array().unwrap();
+        assert_eq!(listed.len(), 1, "inaccessible VMs must not be listed");
+        assert_eq!(listed[0]["vm_id"], ids[0].to_string());
+        for hidden_id in &ids[1..] {
+            assert!(
+                !listed
+                    .iter()
+                    .any(|row| row["vm_id"] == hidden_id.to_string()),
+                "inaccessible VM {hidden_id} leaked"
+            );
+        }
         let (created,): (i64,) = sqlx::query_as("SELECT count(*) FROM tasks")
             .fetch_one(&pool)
             .await

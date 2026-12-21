@@ -21,7 +21,7 @@ use uuid::Uuid;
 use crate::error::ApiError;
 use crate::services::rate_limit::CounterKind;
 
-use super::audit::{entry, record};
+use super::audit::{entry, notify_committed, record, record_in_tx};
 use super::execution::{maybe_wait, require_vm_access};
 use super::tasks::{self, ExecError, TaskOut};
 use super::{
@@ -123,9 +123,11 @@ async fn run_browser_install(
     let Path(vm_id) = path.map_err(map_path_rejection)?;
     let vm = load_vm(&state, vm_id).await?;
 
-    let (task, version) = tasks::create_browser_install_task(&state, &vm, &principal.actor_id)
-        .await
-        .map_err(browser_err)?;
+    let mut tx = state.pool.begin().await.map_err(|e| db_err(e.into()))?;
+    let (task, version) =
+        tasks::create_browser_install_task_tx(&mut tx, &state, &vm, &principal.actor_id)
+            .await
+            .map_err(browser_err)?;
 
     // Audited with the pinned version only — no secrets exist in this
     // payload, but the entry stays as lean as every other task creation.
@@ -140,7 +142,10 @@ async fn run_browser_install(
         "task_id": task.id.to_string(),
     });
     new.source_ip = ip;
-    record(&state.pool, new).await.map_err(db_err)?;
+    let audit_row = record_in_tx(&mut tx, new).await.map_err(db_err)?;
+    tx.commit().await.map_err(|e| db_err(e.into()))?;
+    notify_committed(&audit_row);
+    state.events.notify_queue_on_commit(&vm.id.to_string());
 
     Ok((StatusCode::ACCEPTED, Json(TaskOut::from(task))))
 }
@@ -163,8 +168,9 @@ async fn run_browser(
     consume_exec_rate(&state, &principal, CounterKind::Browser, &[vm_id], 1, 1)?;
     let vm = load_vm(&state, vm_id).await?;
 
-    let (task, step_count) = tasks::create_browser_task(
-        &state,
+    let mut tx = state.pool.begin().await.map_err(|e| db_err(e.into()))?;
+    let (task, step_count) = tasks::create_browser_task_tx(
+        &mut tx,
         &vm,
         &body.steps,
         body.timeout,
@@ -184,7 +190,10 @@ async fn run_browser(
         "task_id": task.id.to_string(),
     });
     new.source_ip = ip;
-    record(&state.pool, new).await.map_err(db_err)?;
+    let audit_row = record_in_tx(&mut tx, new).await.map_err(db_err)?;
+    tx.commit().await.map_err(|e| db_err(e.into()))?;
+    notify_committed(&audit_row);
+    state.events.notify_queue_on_commit(&vm.id.to_string());
 
     let task = maybe_wait(&state, task, body.wait).await;
     Ok((StatusCode::ACCEPTED, Json(TaskOut::from(task))))
@@ -787,6 +796,101 @@ mod tests {
     /// `HUGINN_TEST_DATABASE_URL` is set, like the execution live test):
     /// the IDOR guard, the RBAC gate, step validation, the queued payload
     /// shape, and the audit entry (step count, never step content).
+    /// A task creation and its audit entry commit in one transaction: when
+    /// the audit append fails, no task row survives and the worker is not
+    /// woken.
+    #[tokio::test]
+    async fn browser_task_rolls_back_when_audit_fails() {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return;
+        };
+        let guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = crate::db::connect(&url, 4).await.expect("connect");
+        sqlx::query("DROP SCHEMA public CASCADE")
+            .execute(&pool)
+            .await
+            .expect("drop schema");
+        sqlx::query("CREATE SCHEMA public")
+            .execute(&pool)
+            .await
+            .expect("create schema");
+        crate::db::run_migrations(&pool).await.expect("migrations");
+
+        let state = FleetState::new(pool.clone(), crate::config::Config::default());
+        let app = crate::routes::fleet::router(state.clone());
+        let vm = crate::models::vm::create(
+            &pool,
+            crate::models::vm::VmNew::new("vm-audit-fail", crate::models::WorkerArch::Amd64),
+        )
+        .await
+        .unwrap();
+        crate::models::vm::approve(&pool, vm.id, None)
+            .await
+            .unwrap()
+            .unwrap();
+        crate::models::vm::set_browser_enabled(&pool, vm.id, true)
+            .await
+            .unwrap()
+            .unwrap();
+        let operator = crate::models::user::create(
+            &pool,
+            crate::models::user::UserNew {
+                username: "audit-fail-op".into(),
+                password_hash: Some("h".into()),
+                role: crate::models::UserRole::Operator,
+                is_active: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        crate::models::user::replace_vm_access(&pool, operator.id, &[vm.id])
+            .await
+            .unwrap();
+        let token = state
+            .security
+            .jwt()
+            .create_access_token(
+                &operator.id.to_string(),
+                operator.role.as_str(),
+                60,
+                operator.session_epoch,
+            )
+            .unwrap();
+
+        let waiter = state.events.subscribe_queue(&vm.id.to_string());
+        sqlx::query("ALTER TABLE audit_log RENAME TO audit_log_unavailable")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let response = tower::ServiceExt::oneshot(
+            app,
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(format!("/api/vms/{}/browser", vm.id))
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(axum::body::Body::from(
+                    json!({"steps": [{ "action": "get_text" }]}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let (tasks,): (i64,) = sqlx::query_as("SELECT count(*) FROM tasks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(tasks, 0, "a failed audit must roll the task back");
+        assert!(
+            !waiter.wait(std::time::Duration::from_millis(50)).await,
+            "the worker must not be woken before the audit commits"
+        );
+        drop(guard);
+    }
+
     #[tokio::test]
     async fn browser_endpoint_guards_queues_and_audits() {
         let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {

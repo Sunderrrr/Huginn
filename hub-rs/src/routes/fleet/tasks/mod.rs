@@ -58,9 +58,12 @@ mod actions;
 mod create;
 mod release_urls;
 
+#[allow(unused_imports)]
 pub use create::{
-    create_action_task, create_browser_install_task, create_browser_task, create_command_task,
-    create_uninstall_task, create_update_task, ExecError,
+    create_action_task, create_action_task_tx, create_browser_install_task,
+    create_browser_install_task_tx, create_browser_task, create_browser_task_tx,
+    create_command_task, create_command_task_tx, create_uninstall_task, create_update_task,
+    create_update_task_tx, ExecError,
 };
 
 /// Whether `name` is one of the built-in whitelisted actions (`actions.py`'s
