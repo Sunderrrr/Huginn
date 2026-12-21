@@ -114,10 +114,10 @@ pub(super) async fn submit_task_result(
     // waiters; it has no external side effect.
     state.events.notify(&task_id.to_string());
     if changed {
-        // A result that re-queues the task (status=pending) makes it claimable
-        // again — wake this VM's parked long-polls too. The Python port gets
-        // this from `notify_queue_on_commit` at task creation; the wake is only
-        // valid once the re-queued row is committed, which it now is.
+        // A stale result can arrive for a task that was already put back in
+        // the queue by the timeout sweep: the task is Pending again and
+        // claimable, so wake this VM's parked long-polls too. The row is
+        // committed at this point, so the wake is valid.
         if task.status == TaskStatus::Pending {
             state.events.notify_queue_on_commit(&vm.id.to_string());
         }
