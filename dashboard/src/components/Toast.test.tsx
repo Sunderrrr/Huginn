@@ -57,10 +57,18 @@ describe("ToastProvider", () => {
     fireEvent.click(screen.getByRole("button", { name: "push ok" }));
     expect(screen.getByRole("status")).toHaveTextContent("saved");
 
-    act(() => {
-      vi.advanceTimersByTime(5000);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4199);
     });
-    vi.useRealTimers();
-    await waitFor(() => expect(screen.queryByText("saved")).not.toBeInTheDocument());
+    expect(screen.getByText("saved")).toBeInTheDocument();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(screen.queryByText("saved")).not.toBeInTheDocument();
+    expect(vi.isFakeTimers()).toBe(true);
   });
 });
