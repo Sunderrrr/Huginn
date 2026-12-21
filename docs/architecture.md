@@ -129,9 +129,9 @@ proxy routes `/api` to the hub on the dashboard's host.
 The worker is the connection initiator:
 
 1. **Heartbeat** (`POST /api/worker/heartbeat`): liveness, installed worker
-   version, OS info, the VM's own address and the installed Obscura version. The
-   hub replies with the target version, the VM's exec mode and the allowed
-   release domains.
+   version, OS info, the VM's own address, the installed Obscura version and the
+   local `max_exec_mode` ceiling. The hub replies with the target version, the
+   VM's exec mode and the allowed release domains.
 2. **Long-poll** (`GET /api/worker/tasks/next?wait=N`, capped at 25 s): claims
    the VM's oldest pending task (row-locked in PostgreSQL), or returns `null`
    when the wait expires.
@@ -188,7 +188,7 @@ and killed with the task, so nothing is left listening after it.
 | The Obscura release is trusted on first download from its upstream GitHub project, then pinned by an admin. | Huginn verifies that the binary matches the pinned digest, not that upstream is honest. | [browser.md](browser.md) |
 | Worker releases are signed with minisign; two public key slots (current and next) are embedded. | The shipped key files are empty, so workers refuse updates until a production key is provisioned. A stolen current key can sign updates until every worker runs a release that drops it. | [deployment.md](deployment.md) |
 | Each browser task runs the engine in a transient systemd unit with its own random loopback address in `127.64.0.0/10`, the only loopback address it may use. | A compromised engine can reach a VM service listening on `0.0.0.0` through that address. A service bound to `127.0.0.1` stays unreachable. Private LAN access is a root-only local opt-in. | [browser.md](browser.md#security-model) |
-| A worker enforces a local exec-mode ceiling (`max_exec_mode`) in its root-only `worker.json`. | New installs default to `whitelist`. A worker installed before the ceiling existed adopts the first mode received from the hub after the update. The dashboard can show a wider mode than the local ceiling, which the worker still enforces. | [enrollment.md](enrollment.md#local-execution-ceiling-max_exec_mode) |
+| A worker enforces a local exec-mode ceiling (`max_exec_mode`) in its root-only `worker.json` and reports it in every heartbeat. | New installs default to `whitelist`. A worker installed before the ceiling existed adopts the first mode received from the hub after the update. The dashboard shows the requested mode alongside the local limit and the stricter effective mode. The reported value is informational and never used to authorize a task. | [enrollment.md](enrollment.md#local-execution-ceiling-max_exec_mode) |
 
 ## Data model
 
@@ -198,7 +198,7 @@ See [hub-rs/src/models/](../hub-rs/src/models/). Key tables:
 |---|---|
 | `users` | password hashes, encrypted TOTP secrets, `session_epoch` (session revocation) and `credential_epoch` (MCP token revocation) |
 | `enrollment_tokens` | HMAC of each token, use count, expiry, `auto_approve` flag |
-| `vms` | inventory, exec mode, `browser_enabled`, and the engine version the worker reported |
+| `vms` | inventory, exec mode, the worker-reported `max_exec_mode`, `browser_enabled`, and the engine version the worker reported |
 | `tasks` | the queue: one row per unit of work |
 | `audit_log` | versioned hash-chained event log (the application has no update or delete path) |
 | `audit_chain_head` | expected row count, last id and last hash of the audit chain |

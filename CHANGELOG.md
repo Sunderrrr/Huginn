@@ -755,6 +755,17 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **The hub stops cleanly.** On shutdown, open live streams close and worker
   long-polls answer at once, and the hub exits within 8 seconds, before the
   container engine kills it.
+- **The MCP server lists only the tools your role can use.** A viewer token
+  no longer sees tools that the hub would refuse. The hub still checks every
+  call.
+- **The dashboard shows a worker's local execution limit.** Each worker
+  reports its `max_exec_mode` in its heartbeat (migration 0019). The VM page
+  shows the requested mode, the local limit and the effective mode. A worker
+  that does not report it shows "not reported". The value is only shown and
+  never used to allow a task.
+- **The audit page lists every event type and keeps the chain state on
+  screen.** The result of "Verify chain" stays in a panel with the row count,
+  the last id and, when the chain is broken, the reason and the row.
 - **The documentation was refreshed** against the code it describes, and now
   passes an automated writing check. The pages cover what actually shipped in
   this cycle: the browser automation subsystem (engine state, step reference,

@@ -408,6 +408,10 @@ pub struct HeartbeatRequest {
     /// field so the hub preserves the last known value.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub os_info: Option<Value>,
+    /// Local execution-mode ceiling from worker.json; omitted while no ceiling
+    /// is fixed yet or by older workers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_exec_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

@@ -83,6 +83,9 @@ pub struct VMOut {
     pub system: Option<String>,
     pub state: VMState,
     pub exec_mode: ExecMode,
+    /// Local execution-mode ceiling reported by the worker heartbeat
+    /// (migrations/0019); null until a worker reports it. Display only.
+    pub max_exec_mode: Option<ExecMode>,
     pub worker_version: Option<String>,
     #[serde(with = "ts_opt")]
     pub last_heartbeat_at: Option<DateTime<Utc>>,
@@ -123,6 +126,7 @@ impl VMOut {
             arch: vm.arch,
             state: vm.state,
             exec_mode: vm.exec_mode,
+            max_exec_mode: vm.max_exec_mode,
             worker_version: vm.worker_version.clone(),
             last_heartbeat_at: vm.last_heartbeat_at,
             enrolled_at: vm.enrolled_at,
@@ -583,6 +587,7 @@ mod tests {
             os_info: json!({"os": "linux"}),
             state: VMState::Active,
             exec_mode: ExecMode::Whitelist,
+            max_exec_mode: None,
             worker_version: Some("v1.4.0".into()),
             worker_secret_hash: Some("hmac".into()),
             enrollment_token_id: None,
@@ -621,6 +626,7 @@ mod tests {
             "os": "linux",
             "state": "active",
             "exec_mode": "whitelist",
+            "max_exec_mode": null,
             "worker_version": "v1.4.0",
             "browser_enabled": false,
             "browser_engine_version": null,
@@ -662,6 +668,18 @@ mod tests {
         vm.os_info = json!({"os": "linux"});
         let old_worker = serde_json::to_value(VMOut::from_row(&vm)).unwrap();
         assert!(old_worker.get("system").is_none());
+    }
+
+    #[test]
+    fn vm_out_includes_the_worker_reported_max_exec_mode() {
+        let mut vm = sample_vm();
+        vm.max_exec_mode = Some(ExecMode::Custom);
+        let out = serde_json::to_value(VMOut::from_row(&vm)).unwrap();
+        assert_eq!(out["max_exec_mode"], "custom");
+
+        vm.max_exec_mode = None;
+        let old_worker = serde_json::to_value(VMOut::from_row(&vm)).unwrap();
+        assert_eq!(old_worker["max_exec_mode"], json!(null));
     }
 
     #[test]

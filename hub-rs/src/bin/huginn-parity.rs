@@ -92,6 +92,7 @@ fn normalize(v: &Value) -> Value {
                                     | "browser_engine_proposal_digest_changed"
                             )
                             && key != "browser_enabled"
+                            && key != "max_exec_mode"
                             && key != "enrollment_base_url"
                             && key != "install_browser"
                             && !(task_row && key == "output_deleted")
@@ -687,6 +688,21 @@ mod tests {
             json!("active"),
             "an object without allowed_ip is not an MCP token"
         );
+    }
+
+    #[test]
+    fn normalize_strips_worker_reported_max_exec_mode() {
+        let input = json!({
+            "id": "11111111-1111-1111-1111-111111111111",
+            "exec_mode": "unrestricted",
+            "max_exec_mode": "whitelist",
+            "max_exec_mode_future": "kept",
+        });
+        let out = normalize(&input);
+        let obj = out.as_object().unwrap();
+        assert!(!obj.contains_key("max_exec_mode"));
+        assert_eq!(obj.get("exec_mode"), Some(&json!("unrestricted")));
+        assert_eq!(obj.get("max_exec_mode_future"), Some(&json!("kept")));
     }
 
     #[test]

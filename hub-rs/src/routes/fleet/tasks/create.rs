@@ -667,6 +667,7 @@ mod tests {
             os_info: json!({}),
             state,
             exec_mode: mode,
+            max_exec_mode: None,
             worker_version: None,
             worker_secret_hash: None,
             enrollment_token_id: None,

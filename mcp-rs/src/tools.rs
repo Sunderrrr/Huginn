@@ -1118,6 +1118,41 @@ async fn call_tool_inner(
     }
 }
 
+/// Tools that only require a read-only (viewer) role.
+const VIEWER_TOOL_NAMES: &[&str] = &[
+    "list_vms",
+    "get_vm_status",
+    "list_actions",
+    "get_task",
+    "wait_for_task",
+];
+
+/// Tool schemas for `tools/list`, filtered by the role reported by the hub.
+/// This is display comfort only: the hub remains the sole access control and
+/// still refuses any hidden tool called directly. Unknown roles see the
+/// viewer list.
+pub fn tool_definitions_for_role(role: Option<&str>) -> Value {
+    let defs = tool_definitions();
+    match role {
+        Some("admin" | "operator") => defs,
+        _ => {
+            let Some(list) = defs.as_array() else {
+                return defs;
+            };
+            Value::Array(
+                list.iter()
+                    .filter(|tool| {
+                        tool.get("name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|name| VIEWER_TOOL_NAMES.contains(&name))
+                    })
+                    .cloned()
+                    .collect(),
+            )
+        }
+    }
+}
+
 /// JSON schemas for `tools/list` (derived from the Python signatures).
 pub fn tool_definitions() -> Value {
     json!([

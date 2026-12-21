@@ -28,6 +28,12 @@ Admin provisioning actions (enabling a VM's browser capability, installing or
 updating the Obscura engine) are **not** MCP tools: use the dashboard or the
 admin-only hub routes. The MCP surface keeps only the browser task tools.
 
+`tools/list` is filtered by the role the hub returns for the token. A read-only
+token sees only the read tools (`list_vms`, `get_vm_status`, `list_actions`,
+`get_task` and `wait_for_task`). An unknown role sees that same viewer list.
+This filtering is display comfort only. The hub remains the enforcement point
+and still refuses any hidden tool called directly.
+
 > **A tool that creates a task returns the result, not a handle.** The browser
 > family and the action/command tools wait for their task (the hub holds the
 > wait server-side) and hand back the finished task with its stdout inline —

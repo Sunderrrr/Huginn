@@ -80,7 +80,24 @@ pub async fn handle_message(state: &AppState, ctx: &CallCtx, msg: &Value) -> Opt
             ))
         }
         "ping" => Some(result_obj(id, json!({}))),
-        "tools/list" => Some(result_obj(id, json!({"tools": tools::tool_definitions()}))),
+        "tools/list" => {
+            // Display-only filtering: the hub still enforces every call. The
+            // role comes from the existing auth cache (no extra hub call); an
+            // unknown role sees the viewer list.
+            let role = match ctx.obo_token.as_deref() {
+                Some(token) => {
+                    state
+                        .validator
+                        .cached_role(token, ctx.client_ip.as_deref())
+                        .await
+                }
+                None => None,
+            };
+            Some(result_obj(
+                id,
+                json!({"tools": tools::tool_definitions_for_role(role.as_deref())}),
+            ))
+        }
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             if name.is_empty() {
@@ -208,7 +225,7 @@ mod tests {
                 .unwrap();
         let resp = handle_message(&s, &ctx, &list).await.unwrap();
         let tools_arr = resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools_arr.len(), 15, "15 tools expected");
+        assert_eq!(tools_arr.len(), 5, "unknown role sees the viewer tools");
         let names: Vec<&str> = tools_arr
             .iter()
             .filter_map(|t| t["name"].as_str())
@@ -217,19 +234,13 @@ mod tests {
             "list_vms",
             "get_vm_status",
             "list_actions",
-            "execute_action",
-            "bulk_action",
-            "execute_command",
-            "trigger_update",
             "get_task",
             "wait_for_task",
-            "get_audit_log",
-            "browser_start",
-            "browser_navigate",
-            "browser_screenshot",
-            "browser_eval",
         ] {
             assert!(names.contains(&expected), "missing tool {expected}");
+        }
+        for hidden in ["execute_action", "execute_command", "browser_start"] {
+            assert!(!names.contains(&hidden), "{hidden} must stay hidden");
         }
         for removed in ["browser_enable", "browser_install", "browser_engine_check"] {
             assert!(!names.contains(&removed), "{removed} must not be exposed");

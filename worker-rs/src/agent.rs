@@ -205,6 +205,14 @@ impl Agent {
         let Some(client) = self.client.clone() else {
             return;
         };
+        // Local ceiling from worker.json, shown in the dashboard; the hub
+        // never uses it to authorize anything.
+        let max_exec_mode = self
+            .local_cap
+            .lock()
+            .await
+            .mode
+            .map(|mode| mode.as_str().to_string());
         let resp = match client
             .heartbeat(HeartbeatRequest {
                 worker_version: config::VERSION.into(),
@@ -215,6 +223,7 @@ impl Agent {
                 // it saw at enrollment, which is ambiguous (podman allocates
                 // the same subnets on different hosts).
                 ip_address: crate::hubclient::outbound_ip(client.base_url()).unwrap_or_default(),
+                max_exec_mode,
             })
             .await
         {
@@ -1162,6 +1171,36 @@ mod tests {
             )
             .mount(server)
             .await;
+    }
+
+    #[tokio::test]
+    async fn heartbeat_reports_the_local_max_exec_mode_limit() {
+        let dir = config::testutil::temp_dir("report-cap");
+        let state_dir = dir.to_str().unwrap();
+        let server = wiremock::MockServer::start().await;
+        mount_heartbeat(&server, "unrestricted", &[]).await;
+        let state = state_with_cap("whitelist");
+        let client = Client::new(crate::hubclient::Options {
+            base_url: server.uri(),
+            worker_id: state.worker_id.clone(),
+            worker_secret: state.worker_secret.clone(),
+            allow_insecure: true,
+            ca_cert_path: None,
+        })
+        .expect("client");
+        let (_tx, rx) = watch::channel(());
+        let mut agent = Agent::new(Arc::new(client), state, state_dir, rx);
+        agent.runner = Arc::new(FakeRunner::new(exec(0)));
+
+        agent.heartbeat().await;
+
+        let requests = server.received_requests().await.unwrap_or_default();
+        assert_eq!(requests.len(), 1, "one heartbeat expected");
+        let body: Value = serde_json::from_slice(&requests[0].body).expect("heartbeat json");
+        assert_eq!(
+            body["max_exec_mode"], "whitelist",
+            "the heartbeat must report the local ceiling from worker.json"
+        );
     }
 
     #[tokio::test]

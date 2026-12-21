@@ -31,6 +31,7 @@ function vm(overrides: Partial<VM> = {}): VM {
     os: "linux",
     state: "active",
     exec_mode: "whitelist",
+    max_exec_mode: null,
     worker_version: "1.0.0",
     last_heartbeat_at: null,
     enrolled_at: null,

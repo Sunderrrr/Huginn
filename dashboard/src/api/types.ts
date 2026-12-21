@@ -115,6 +115,9 @@ export interface VM {
   system?: string | null;
   state: VMState;
   exec_mode: ExecMode;
+  // Local execution-mode ceiling reported by the worker heartbeat; null when
+  // an older worker does not report it yet.
+  max_exec_mode: ExecMode | null;
   worker_version: string | null;
   last_heartbeat_at: string | null;
   enrolled_at: string | null;
