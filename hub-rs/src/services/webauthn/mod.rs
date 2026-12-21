@@ -376,13 +376,74 @@ pub async fn finish_login(
 
     // Clone detection: a non-zero counter that didn't advance signals a copy.
     check_sign_counter(verified.new_sign_count, stored.sign_count)?;
-    webauthn::update_credential_usage(pool, stored.id, verified.new_sign_count, Utc::now()).await?;
+    // The conditional UPDATE closes the race between two concurrent logins
+    // that both passed the check above: only one may persist the increment.
+    if webauthn::update_credential_usage(pool, stored.id, verified.new_sign_count, Utc::now())
+        .await?
+        .is_none()
+    {
+        return Err(WebAuthnError::CounterRegression);
+    }
 
     let user = crate::models::user::get_by_id(pool, stored.user_id)
         .await?
         .filter(|u| u.is_active)
         .ok_or(WebAuthnError::UserInactive)?;
     Ok(user)
+}
+
+/// Verify a passkey assertion used as a recent-identity proof for a sensitive
+/// account change (adding a passkey, enabling TOTP). The challenge comes from
+/// the normal login challenge store (either purpose still pending) and the
+/// credential must belong to `user`.
+pub async fn verify_reauth_assertion(
+    pool: &sqlx::PgPool,
+    config: &Config,
+    user: &User,
+    credential: &serde_json::Value,
+) -> Result<(), WebAuthnError> {
+    let rp = RpConfig::resolve(pool, config).await?;
+    let challenge_b64 = client_data_challenge(credential)?;
+    let row = match webauthn::consume_challenge(pool, &challenge_b64, "login").await? {
+        Some(row) => row,
+        None => webauthn::consume_challenge(pool, &challenge_b64, "reauth")
+            .await?
+            .ok_or(WebAuthnError::BadChallenge)?,
+    };
+    if row.user_id.is_some_and(|owner| owner != user.id) {
+        return Err(WebAuthnError::ChallengeOwnerMismatch);
+    }
+
+    let cred_id = credential
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or(WebAuthnError::MissingCredentialId)?;
+    let stored = webauthn::get_credential_by_credential_id(pool, cred_id)
+        .await?
+        .filter(|c| c.user_id == user.id)
+        .ok_or(WebAuthnError::UnknownCredential)?;
+
+    let expected_challenge =
+        b64u_decode(&row.challenge).map_err(|_| WebAuthnError::MalformedCredential)?;
+    let uv = UserVerification::from_config(&config.webauthn_user_verification);
+    let verified = verify_authentication(
+        credential,
+        &expected_challenge,
+        &rp.rp_id,
+        &rp.origin,
+        &stored.public_key,
+        stored.sign_count,
+        uv.require_user_verification(),
+    )?;
+    check_sign_counter(verified.new_sign_count, stored.sign_count)?;
+    if webauthn::update_credential_usage(pool, stored.id, verified.new_sign_count, Utc::now())
+        .await?
+        .is_none()
+    {
+        return Err(WebAuthnError::CounterRegression);
+    }
+    Ok(())
 }
 
 /// `webauthn._consume_challenge` — the atomic single-use claim.

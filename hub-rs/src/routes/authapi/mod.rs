@@ -89,6 +89,9 @@ pub struct AuthState {
     pub oidc_limiter: RateLimiter,
     /// Single-use codes bridging the OIDC callback redirect and the SPA exchange.
     pub(crate) oidc_exchange: auth::OidcExchangeStore,
+    /// Consumed `jti` values of MFA challenge tokens (one success per token,
+    /// bounded and expiring with the challenge TTL).
+    pub(crate) mfa_replay: RateLimiter,
 }
 
 impl AuthState {
@@ -98,6 +101,8 @@ impl AuthState {
             &config.jwt_secret,
             &config.secret_hash_key,
         );
+        let mfa_replay_window =
+            Duration::from_secs(config.mfa_challenge_ttl_minutes.max(1) as u64 * 60);
         Self {
             login_limiter: RateLimiter::new(5),
             login_account_limiter: RateLimiter::new_with_window(
@@ -108,6 +113,7 @@ impl AuthState {
             webauthn_limiter: RateLimiter::new(20),
             oidc_limiter: RateLimiter::new(10),
             oidc_exchange: auth::OidcExchangeStore::default(),
+            mfa_replay: RateLimiter::new_with_window(1, mfa_replay_window),
             pool,
             config,
             security,
@@ -150,7 +156,7 @@ mod session_live_tests;
 
 pub(crate) use middleware::map_json_rejection;
 pub use middleware::{client_ip, peer_addr, RateLimiter};
-pub(crate) use principal::{challenge_user, enrolling_actor, reject_mcp_principal};
+pub(crate) use principal::{challenge_claims, enrolling_actor, reject_mcp_principal};
 pub use principal::{get_principal, require_admin, require_human};
 pub use schemas::{TokenResponse, UserOut};
 pub(crate) use service::{
