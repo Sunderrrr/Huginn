@@ -83,11 +83,59 @@ for rel, doc in all_documents:
                     f"{rel}: deployment {name} container {container_name} has no image"
                 )
 
+def rust_function_body(source, signature):
+    """Return the source from `signature` through its matching closing brace."""
+    start = source.index(signature)
+    index = source.index("{", start)
+    depth = 0
+    in_string = False
+    in_char = False
+    in_line_comment = False
+    in_block_comment = False
+    i = index
+    while i < len(source):
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < len(source) else ""
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+        elif in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                i += 1
+        elif in_string:
+            if ch == "\\":
+                i += 1
+            elif ch == '"':
+                in_string = False
+        elif in_char:
+            if ch == "\\":
+                i += 1
+            elif ch == "'":
+                in_char = False
+        elif ch == "/" and nxt == "/":
+            in_line_comment = True
+            i += 1
+        elif ch == "/" and nxt == "*":
+            in_block_comment = True
+            i += 1
+        elif ch == '"':
+            in_string = True
+        elif ch == "'":
+            in_char = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return source[start : i + 1]
+        i += 1
+    raise ValueError(f"unbalanced braces in {signature!r}")
+
+
 # The example Secret must provide every key validate_for_prod requires, and
 # the four secret keys must use distinct example values.
-validate_start = hub_source.index("pub fn validate_for_prod")
-validate_end = hub_source.index("fn parse_rate_limit", validate_start)
-validate_block = hub_source[validate_start:validate_end]
+validate_block = rust_function_body(hub_source, "pub fn validate_for_prod")
 required_keys = sorted(set(re.findall(r"HUGINN_[A-Z0-9_]+", validate_block)))
 if not required_keys:
     errors.append("could not extract required secret keys from validate_for_prod")
