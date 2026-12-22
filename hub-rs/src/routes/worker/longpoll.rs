@@ -260,7 +260,7 @@ where
         .as_ref()
         .is_some_and(crate::services::shutdown::ShutdownSignal::is_shutting_down)
     {
-        return Ok(None);
+        return Ok(task);
     }
     let deadline = Instant::now() + wait.min(max_wait);
     while task.is_none() {
@@ -447,6 +447,31 @@ mod tests {
             .unwrap();
         assert!(result.is_none(), "the long-poll returns null on shutdown");
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn long_poll_returns_a_task_claimed_during_shutdown() {
+        let events = TaskEvents::new();
+        let shutdown = crate::services::shutdown::Shutdown::new();
+        let signal = shutdown.subscribe();
+        let shutdown_for_claim = shutdown.clone();
+        let task = long_poll_with_shutdown(
+            &events,
+            "vm-claim-shutdown",
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            signal,
+            move || {
+                let shutdown = shutdown_for_claim.clone();
+                async move {
+                    shutdown.trigger();
+                    Ok(Some("task"))
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(task, Some("task"));
     }
 
     #[tokio::test]

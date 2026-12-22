@@ -26,7 +26,7 @@ impl Shutdown {
     }
 
     pub fn trigger(&self) {
-        let _ = self.tx.send(true);
+        self.tx.send_replace(true);
     }
 
     pub fn is_shutting_down(&self) -> bool {
@@ -80,6 +80,15 @@ async fn wait_on(rx: &mut watch::Receiver<bool>) {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn trigger_without_subscribers_is_not_lost() {
+        let shutdown = Shutdown::new();
+        shutdown.trigger();
+        assert!(shutdown.is_shutting_down());
+        let late = shutdown.subscribe();
+        assert!(late.is_shutting_down());
+    }
 
     #[tokio::test]
     async fn trigger_wakes_every_subscriber() {
