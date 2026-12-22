@@ -5,7 +5,10 @@
 -- after a longer window. The settings row stores when the first cleanup
 -- window started and when cleanup last ran.
 --
--- The partial indexes cover the terminal-row selection used by cleanup.
+-- The partial indexes cover the terminal-row selection used by cleanup. The
+-- output-pending index only includes rows that still have output to clear
+-- (regular output or browser steps), so output-less finished tasks never enter
+-- it.
 --
 -- Inverse migration:
 --   DROP INDEX IF EXISTS public.ix_tasks_output_pending_finished_at;
@@ -41,4 +44,5 @@ CREATE INDEX IF NOT EXISTS ix_tasks_output_pending_finished_at
           'timeout'::task_status,
           'dead_letter'::task_status,
           'cancelled'::task_status
-      );
+      )
+      AND (stdout IS NOT NULL OR stderr IS NOT NULL OR payload ? 'steps');

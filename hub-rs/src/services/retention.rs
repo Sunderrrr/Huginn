@@ -17,6 +17,8 @@ use crate::models::enums::ActorType;
 
 /// Maximum number of task rows touched by one cleanup batch.
 pub const RETENTION_BATCH_LIMIT: i64 = 500;
+/// Maximum number of batches processed by one cleanup sweep.
+pub const RETENTION_MAX_BATCHES_PER_SWEEP: u32 = 20;
 /// First cleanup waits this long after the first start of this version.
 pub const FIRST_CLEANUP_DELAY_HOURS: i64 = 24;
 /// Minimum time between two cleanup runs.
@@ -158,6 +160,25 @@ pub async fn sweep_task_retention_at(
     cfg: RetentionConfig,
     now: DateTime<Utc>,
 ) -> Result<Option<RetentionReport>, DbError> {
+    sweep_task_retention_with(pool, cfg, now, RETENTION_MAX_BATCHES_PER_SWEEP).await
+}
+
+async fn sweep_task_retention_with(
+    pool: &PgPool,
+    cfg: RetentionConfig,
+    now: DateTime<Utc>,
+    max_batches: u32,
+) -> Result<Option<RetentionReport>, DbError> {
+    sweep_task_retention_bounded(pool, cfg, now, max_batches, RETENTION_BATCH_LIMIT).await
+}
+
+async fn sweep_task_retention_bounded(
+    pool: &PgPool,
+    cfg: RetentionConfig,
+    now: DateTime<Utc>,
+    max_batches: u32,
+    batch_limit: i64,
+) -> Result<Option<RetentionReport>, DbError> {
     init_first_start_at(pool, cfg, now).await?;
 
     type RetentionState = (Option<DateTime<Utc>>, Option<DateTime<Utc>>);
@@ -180,18 +201,26 @@ pub async fn sweep_task_retention_at(
     }
 
     let mut report = RetentionReport::default();
+    let mut capped = false;
     if cfg.task_days > 0 {
         let cutoff = now - chrono::Duration::days(cfg.task_days);
-        report.tasks_deleted = delete_all_batches(pool, cutoff).await?;
+        let (deleted, hit_cap) = delete_all_batches(pool, cutoff, batch_limit, max_batches).await?;
+        report.tasks_deleted = deleted;
+        capped |= hit_cap;
     }
     if cfg.task_output_days > 0 {
         let cutoff = now - chrono::Duration::days(cfg.task_output_days);
-        report.outputs_cleared = clear_all_regular_output_batches(pool, cutoff, now).await?;
+        let (cleared, hit_cap) =
+            clear_all_regular_output_batches(pool, cutoff, now, batch_limit, max_batches).await?;
+        report.outputs_cleared = cleared;
+        capped |= hit_cap;
     }
     if cfg.browser_output_days > 0 {
         let cutoff = now - chrono::Duration::days(cfg.browser_output_days);
-        report.browser_outputs_cleared =
-            clear_all_browser_output_batches(pool, cutoff, now).await?;
+        let (cleared, hit_cap) =
+            clear_all_browser_output_batches(pool, cutoff, now, batch_limit, max_batches).await?;
+        report.browser_outputs_cleared = cleared;
+        capped |= hit_cap;
     }
 
     if !report.is_empty() {
@@ -212,10 +241,12 @@ pub async fn sweep_task_retention_at(
         );
     }
 
-    sqlx::query("UPDATE settings SET task_retention_last_cleanup_at = $1 WHERE id = 1")
-        .bind(now)
-        .execute(pool)
-        .await?;
+    if !capped {
+        sqlx::query("UPDATE settings SET task_retention_last_cleanup_at = $1 WHERE id = 1")
+            .bind(now)
+            .execute(pool)
+            .await?;
+    }
     Ok(Some(report))
 }
 
@@ -274,11 +305,15 @@ fn clear_browser_output_batch_sql() -> String {
     )
 }
 
-async fn delete_task_batch(pool: &PgPool, cutoff: DateTime<Utc>) -> Result<u64, DbError> {
+async fn delete_task_batch(
+    pool: &PgPool,
+    cutoff: DateTime<Utc>,
+    batch_limit: i64,
+) -> Result<u64, DbError> {
     let mut tx = pool.begin().await?;
     let ids: Vec<(uuid::Uuid,)> = sqlx::query_as(&delete_batch_sql())
         .bind(cutoff)
-        .bind(RETENTION_BATCH_LIMIT)
+        .bind(batch_limit)
         .fetch_all(&mut *tx)
         .await?;
     tx.commit().await?;
@@ -289,11 +324,12 @@ async fn clear_regular_output_batch(
     pool: &PgPool,
     cutoff: DateTime<Utc>,
     now: DateTime<Utc>,
+    batch_limit: i64,
 ) -> Result<u64, DbError> {
     let mut tx = pool.begin().await?;
     let ids: Vec<(uuid::Uuid,)> = sqlx::query_as(&clear_regular_output_batch_sql())
         .bind(cutoff)
-        .bind(RETENTION_BATCH_LIMIT)
+        .bind(batch_limit)
         .bind(now)
         .fetch_all(&mut *tx)
         .await?;
@@ -305,11 +341,12 @@ async fn clear_browser_output_batch(
     pool: &PgPool,
     cutoff: DateTime<Utc>,
     now: DateTime<Utc>,
+    batch_limit: i64,
 ) -> Result<u64, DbError> {
     let mut tx = pool.begin().await?;
     let ids: Vec<(uuid::Uuid,)> = sqlx::query_as(&clear_browser_output_batch_sql())
         .bind(cutoff)
-        .bind(RETENTION_BATCH_LIMIT)
+        .bind(batch_limit)
         .bind(now)
         .fetch_all(&mut *tx)
         .await?;
@@ -317,48 +354,66 @@ async fn clear_browser_output_batch(
     Ok(ids.len() as u64)
 }
 
-async fn delete_all_batches(pool: &PgPool, cutoff: DateTime<Utc>) -> Result<u64, DbError> {
+async fn delete_all_batches(
+    pool: &PgPool,
+    cutoff: DateTime<Utc>,
+    batch_limit: i64,
+    max_batches: u32,
+) -> Result<(u64, bool), DbError> {
     let mut total = 0;
-    loop {
-        let n = delete_task_batch(pool, cutoff).await?;
+    for batch_index in 0..max_batches {
+        let n = delete_task_batch(pool, cutoff, batch_limit).await?;
         total += n;
-        if n < RETENTION_BATCH_LIMIT as u64 {
-            break;
+        if n < batch_limit as u64 {
+            return Ok((total, false));
+        }
+        if batch_index + 1 == max_batches {
+            return Ok((total, true));
         }
     }
-    Ok(total)
+    Ok((total, false))
 }
 
 async fn clear_all_regular_output_batches(
     pool: &PgPool,
     cutoff: DateTime<Utc>,
     now: DateTime<Utc>,
-) -> Result<u64, DbError> {
+    batch_limit: i64,
+    max_batches: u32,
+) -> Result<(u64, bool), DbError> {
     let mut total = 0;
-    loop {
-        let n = clear_regular_output_batch(pool, cutoff, now).await?;
+    for batch_index in 0..max_batches {
+        let n = clear_regular_output_batch(pool, cutoff, now, batch_limit).await?;
         total += n;
-        if n < RETENTION_BATCH_LIMIT as u64 {
-            break;
+        if n < batch_limit as u64 {
+            return Ok((total, false));
+        }
+        if batch_index + 1 == max_batches {
+            return Ok((total, true));
         }
     }
-    Ok(total)
+    Ok((total, false))
 }
 
 async fn clear_all_browser_output_batches(
     pool: &PgPool,
     cutoff: DateTime<Utc>,
     now: DateTime<Utc>,
-) -> Result<u64, DbError> {
+    batch_limit: i64,
+    max_batches: u32,
+) -> Result<(u64, bool), DbError> {
     let mut total = 0;
-    loop {
-        let n = clear_browser_output_batch(pool, cutoff, now).await?;
+    for batch_index in 0..max_batches {
+        let n = clear_browser_output_batch(pool, cutoff, now, batch_limit).await?;
         total += n;
-        if n < RETENTION_BATCH_LIMIT as u64 {
-            break;
+        if n < batch_limit as u64 {
+            return Ok((total, false));
+        }
+        if batch_index + 1 == max_batches {
+            return Ok((total, true));
         }
     }
-    Ok(total)
+    Ok((total, false))
 }
 
 #[cfg(test)]
@@ -443,6 +498,13 @@ mod tests {
         .fetch_all(pool)
         .await
         .unwrap()
+    }
+
+    async fn last_cleanup_at(pool: &PgPool) -> Option<DateTime<Utc>> {
+        sqlx::query_scalar("SELECT task_retention_last_cleanup_at FROM settings WHERE id = 1")
+            .fetch_one(pool)
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
@@ -783,25 +845,25 @@ mod tests {
 
         let cutoff = now - chrono::Duration::days(30);
         assert_eq!(
-            clear_regular_output_batch(&pool, cutoff, now)
+            clear_regular_output_batch(&pool, cutoff, now, RETENTION_BATCH_LIMIT)
                 .await
                 .unwrap(),
             500
         );
         assert_eq!(
-            clear_regular_output_batch(&pool, cutoff, now)
+            clear_regular_output_batch(&pool, cutoff, now, RETENTION_BATCH_LIMIT)
                 .await
                 .unwrap(),
             500
         );
         assert_eq!(
-            clear_regular_output_batch(&pool, cutoff, now)
+            clear_regular_output_batch(&pool, cutoff, now, RETENTION_BATCH_LIMIT)
                 .await
                 .unwrap(),
             201
         );
         assert_eq!(
-            clear_regular_output_batch(&pool, cutoff, now)
+            clear_regular_output_batch(&pool, cutoff, now, RETENTION_BATCH_LIMIT)
                 .await
                 .unwrap(),
             0
@@ -1078,5 +1140,172 @@ mod tests {
             browser_text.contains("ix_tasks_output_pending_finished_at"),
             "{browser_text}"
         );
+    }
+
+    #[tokio::test]
+    async fn capped_regular_output_sweep_stops_at_max_batches_and_retries() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let now = Utc::now();
+        let cfg = RetentionConfig {
+            task_output_days: 30,
+            task_days: 0,
+            browser_output_days: 0,
+        };
+        init_first_start_at(&pool, cfg, now - chrono::Duration::days(2))
+            .await
+            .unwrap();
+        let old = now - chrono::Duration::days(31);
+        sqlx::query(
+            "INSERT INTO tasks (id, vm_id, type, payload, status, stdout, retries, created_by, \
+             finished_at, created_at, updated_at) \
+             SELECT gen_random_uuid(), gen_random_uuid(), 'command'::task_type, '{}'::jsonb, \
+                    'succeeded'::task_status, 'batch output', 0, 'test', $1, $1, $1 \
+             FROM generate_series(1, 5)",
+        )
+        .bind(old)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let first = sweep_task_retention_bounded(&pool, cfg, now, 1, 2)
+            .await
+            .unwrap()
+            .expect("cleanup ran");
+        assert_eq!(first.outputs_cleared, 2);
+        let (cleared,): (i64,) =
+            sqlx::query_as("SELECT count(*) FROM tasks WHERE output_deleted = true")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(cleared, 2, "a capped sweep clears exactly one batch");
+        assert!(
+            last_cleanup_at(&pool).await.is_none(),
+            "a capped sweep must not advance the hourly clock"
+        );
+        let audits = cleanup_audits(&pool).await;
+        assert_eq!(audits.len(), 1, "a capped run still writes its audit row");
+        assert_eq!(audits[0]["outputs_cleared"], 2);
+
+        let second = sweep_task_retention_bounded(&pool, cfg, now, 1, 2)
+            .await
+            .unwrap()
+            .expect("a second sweep runs immediately");
+        assert_eq!(second.outputs_cleared, 2);
+        assert!(last_cleanup_at(&pool).await.is_none());
+        assert_eq!(cleanup_audits(&pool).await.len(), 2);
+
+        let third = sweep_task_retention_bounded(&pool, cfg, now, 1, 2)
+            .await
+            .unwrap()
+            .expect("the final sweep runs immediately");
+        assert_eq!(third.outputs_cleared, 1);
+        assert_eq!(
+            last_cleanup_at(&pool).await.map(|t| t.timestamp()),
+            Some(now.timestamp())
+        );
+        let (remaining,): (i64,) =
+            sqlx::query_as("SELECT count(*) FROM tasks WHERE stdout IS NOT NULL")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(remaining, 0);
+    }
+
+    #[tokio::test]
+    async fn capped_delete_and_browser_sweeps_stop_and_resume() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let now = Utc::now();
+        let cfg = RetentionConfig {
+            task_output_days: 0,
+            task_days: 365,
+            browser_output_days: 7,
+        };
+        init_first_start_at(&pool, cfg, now - chrono::Duration::days(2))
+            .await
+            .unwrap();
+        let old_delete = now - chrono::Duration::days(400);
+        let old_browser = now - chrono::Duration::days(8);
+        sqlx::query(
+            "INSERT INTO tasks (id, vm_id, type, payload, status, retries, created_by, \
+             finished_at, created_at, updated_at) \
+             SELECT gen_random_uuid(), gen_random_uuid(), 'command'::task_type, '{}'::jsonb, \
+                    'succeeded'::task_status, 0, 'test', $1, $1, $1 \
+             FROM generate_series(1, 3)",
+        )
+        .bind(old_delete)
+        .execute(&pool)
+        .await
+        .unwrap();
+        for _ in 0..3 {
+            insert_task(
+                &pool,
+                TaskType::Browser,
+                TaskStatus::Succeeded,
+                Some(old_browser),
+                Some("capture"),
+                None,
+                serde_json::json!({"steps": [{"action": "get_text"}], "timeout": 60}),
+            )
+            .await;
+        }
+
+        let first = sweep_task_retention_bounded(&pool, cfg, now, 1, 2)
+            .await
+            .unwrap()
+            .expect("cleanup ran");
+        assert_eq!(first.tasks_deleted, 2);
+        assert_eq!(first.browser_outputs_cleared, 2);
+        let (tasks_left,): (i64,) = sqlx::query_as("SELECT count(*) FROM tasks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(tasks_left, 4);
+        let (browser_cleared,): (i64,) = sqlx::query_as(
+            "SELECT count(*) FROM tasks \
+             WHERE type = 'browser'::task_type AND output_deleted = true",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            browser_cleared, 2,
+            "only one browser output batch is cleared"
+        );
+        assert!(last_cleanup_at(&pool).await.is_none());
+        assert_eq!(cleanup_audits(&pool).await.len(), 1);
+
+        let second = sweep_task_retention_bounded(&pool, cfg, now, 1, 2)
+            .await
+            .unwrap()
+            .expect("a second sweep runs immediately");
+        assert_eq!(second.tasks_deleted, 1);
+        assert_eq!(second.browser_outputs_cleared, 1);
+        assert_eq!(
+            last_cleanup_at(&pool).await.map(|t| t.timestamp()),
+            Some(now.timestamp())
+        );
+        assert_eq!(cleanup_audits(&pool).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn output_pending_index_excludes_rows_without_output() {
+        let Some((pool, _guard)) = fresh_pool().await else {
+            return;
+        };
+        let indexdef: String = sqlx::query_scalar(
+            "SELECT indexdef FROM pg_indexes \
+             WHERE schemaname = 'public' AND tablename = 'tasks' \
+               AND indexname = 'ix_tasks_output_pending_finished_at'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(indexdef.contains("stdout IS NOT NULL"), "{indexdef}");
+        assert!(indexdef.contains("stderr IS NOT NULL"), "{indexdef}");
+        assert!(indexdef.contains("payload ? 'steps'"), "{indexdef}");
     }
 }
