@@ -275,3 +275,14 @@ if [ "$METRICS_CODE" != "200" ] || [ "${METRICS_BODY%%|*}" != "hub" ]; then
   fail "case 5: /metrics/foo with another Host from allowed peer returned $METRICS_CODE ($METRICS_BODY), expected 200 from hub"
 fi
 printf 'PASS: with HUGINN_METRICS_ALLOWED_CIDRS=%s/32 /metrics reaches the hub (200)\n' "$PEER_IP"
+
+# Case 6: a CDN in front of the hub caches .exe files by default and would mix
+# an old binary with a new manifest, so /dist must forbid any storage. A 404
+# carries the header too: the test mounts no artifacts.
+dist_headers="$(curl -sS --noproxy '*' --cacert "$CERT" \
+  --resolve "localhost:$PORT:127.0.0.1" -o /dev/null -D - \
+  "https://localhost:$PORT/dist/huginn-worker-windows-amd64.exe" | tr -d '\r')"
+if ! grep -qix 'cache-control: no-store' <<< "$dist_headers"; then
+  fail "case 6: /dist does not answer Cache-Control: no-store, got: $dist_headers"
+fi
+printf 'PASS: /dist files are never stored by a cache\n'

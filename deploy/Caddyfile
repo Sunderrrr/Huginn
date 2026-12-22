@@ -105,6 +105,10 @@
 		file_server
 	}
 	handle /dist/* {
+		# File names do not change between versions. A CDN such as Cloudflare
+		# caches .exe files for hours, and a worker would then compare an old
+		# binary with the new checksums.txt and refuse the update.
+		header Cache-Control "no-store"
 		root * /srv
 		file_server
 	}
