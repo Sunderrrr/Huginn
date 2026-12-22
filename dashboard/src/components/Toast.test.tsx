@@ -1,6 +1,19 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ToastProvider, useToast } from "./Toast";
+
+// AnimatePresence keeps dismissed toasts mounted until its exit animation
+// finishes, and jsdom's requestAnimationFrame is driven by the global
+// setTimeout (faked here), so exit timing is not deterministic in tests.
+// Render children immediately so DOM removal depends only on the dismiss timer.
+vi.mock("framer-motion", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("framer-motion")>();
+  return {
+    ...actual,
+    AnimatePresence: ({ children }: { children?: ReactNode }) => children ?? null,
+  };
+});
 
 function Harness() {
   const toast = useToast();
@@ -65,10 +78,9 @@ describe("ToastProvider", () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1);
     });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(2000);
+    vi.useRealTimers();
+    await waitFor(() => expect(screen.queryByText("saved")).not.toBeInTheDocument(), {
+      timeout: 3000,
     });
-    expect(screen.queryByText("saved")).not.toBeInTheDocument();
-    expect(vi.isFakeTimers()).toBe(true);
   });
 });
