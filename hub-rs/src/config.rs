@@ -635,60 +635,42 @@ mod tests {
         }
     }
 
-    struct EnvGuard {
-        name: &'static str,
-        previous: Option<std::ffi::OsString>,
-    }
-
-    impl EnvGuard {
-        fn set(name: &'static str, value: &str) -> Self {
-            let previous = std::env::var_os(name);
-            std::env::set_var(name, value);
-            Self { name, previous }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            match &self.previous {
-                Some(value) => std::env::set_var(self.name, value),
-                None => std::env::remove_var(self.name),
-            }
+    #[test]
+    fn normalize_env_accepts_supported_values() {
+        for (raw, expected) in [
+            ("prod", "prod"),
+            ("PRODUCTION", "production"),
+            (" dev ", "dev"),
+            ("development", "development"),
+            ("TEST", "test"),
+        ] {
+            let normalized = normalize_env(raw).expect("supported HUGINN_ENV must load");
+            assert_eq!(normalized, expected, "HUGINN_ENV={raw:?}");
         }
     }
 
     #[test]
-    fn from_env_validates_env_and_jwt_algorithm() {
-        for (raw, expect_prod) in [
-            ("prod", true),
-            ("PRODUCTION", true),
-            (" dev ", false),
-            ("development", false),
-            ("TEST", false),
-        ] {
-            let _env = EnvGuard::set("HUGINN_ENV", raw);
-            let config = Config::from_env().expect("supported HUGINN_ENV must load");
-            assert_eq!(config.is_prod(), expect_prod, "HUGINN_ENV={raw:?}");
-        }
+    fn normalize_env_rejects_unsupported_values() {
+        let err = normalize_env("staging").expect_err("unsupported HUGINN_ENV must refuse startup");
+        assert!(
+            err.contains("HUGINN_ENV"),
+            "error must name the variable: {err}"
+        );
+    }
 
-        {
-            let _env = EnvGuard::set("HUGINN_ENV", "staging");
-            let err = Config::from_env().expect_err("unsupported HUGINN_ENV must refuse startup");
-            assert!(
-                err.contains("HUGINN_ENV"),
-                "error must name the variable: {err}"
-            );
-        }
+    #[test]
+    fn validate_jwt_algorithm_accepts_hs256() {
+        assert_eq!(validate_jwt_algorithm("HS256").unwrap(), "HS256");
+    }
 
-        {
-            let _env = EnvGuard::set("HUGINN_ENV", "dev");
-            let _alg = EnvGuard::set("HUGINN_JWT_ALGORITHM", "RS256");
-            let err = Config::from_env().expect_err("non-HS256 jwt algorithm must refuse startup");
-            assert!(
-                err.contains("HUGINN_JWT_ALGORITHM"),
-                "error must name the variable: {err}"
-            );
-        }
+    #[test]
+    fn validate_jwt_algorithm_rejects_non_hs256() {
+        let err = validate_jwt_algorithm("RS256")
+            .expect_err("non-HS256 jwt algorithm must refuse startup");
+        assert!(
+            err.contains("HUGINN_JWT_ALGORITHM"),
+            "error must name the variable: {err}"
+        );
     }
 
     #[test]
