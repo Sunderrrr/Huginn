@@ -109,14 +109,23 @@ pub async fn init_first_start_at(
     Ok(Some(announcement))
 }
 
+/// Compute `now - days`, returning `None` when the window is disabled or the
+/// duration/date subtraction would overflow.
+fn cutoff(now: DateTime<Utc>, days: i64) -> Option<DateTime<Utc>> {
+    if days <= 0 {
+        return None;
+    }
+    let duration = chrono::Duration::try_days(days)?;
+    now.checked_sub_signed(duration)
+}
+
 async fn count_announcement(
     pool: &PgPool,
     cfg: RetentionConfig,
     now: DateTime<Utc>,
 ) -> Result<RetentionAnnouncement, DbError> {
     let mut out = RetentionAnnouncement::default();
-    if cfg.task_output_days > 0 {
-        let cutoff = now - chrono::Duration::days(cfg.task_output_days);
+    if let Some(cutoff) = cutoff(now, cfg.task_output_days) {
         let (count,): (i64,) = sqlx::query_as(&format!(
             "SELECT count(*) FROM tasks \
              WHERE status IN ({TERMINAL_STATUSES}) AND type <> 'browser'::task_type \
@@ -128,8 +137,7 @@ async fn count_announcement(
         .await?;
         out.output_rows = count;
     }
-    if cfg.browser_output_days > 0 {
-        let cutoff = now - chrono::Duration::days(cfg.browser_output_days);
+    if let Some(cutoff) = cutoff(now, cfg.browser_output_days) {
         let (count,): (i64,) = sqlx::query_as(&format!(
             "SELECT count(*) FROM tasks \
              WHERE status IN ({TERMINAL_STATUSES}) AND type = 'browser'::task_type \
@@ -141,8 +149,7 @@ async fn count_announcement(
         .await?;
         out.browser_output_rows = count;
     }
-    if cfg.task_days > 0 {
-        let cutoff = now - chrono::Duration::days(cfg.task_days);
+    if let Some(cutoff) = cutoff(now, cfg.task_days) {
         let (count,): (i64,) = sqlx::query_as(&format!(
             "SELECT count(*) FROM tasks \
              WHERE status IN ({TERMINAL_STATUSES}) AND finished_at < $1"
@@ -202,21 +209,18 @@ async fn sweep_task_retention_bounded(
 
     let mut report = RetentionReport::default();
     let mut capped = false;
-    if cfg.task_days > 0 {
-        let cutoff = now - chrono::Duration::days(cfg.task_days);
+    if let Some(cutoff) = cutoff(now, cfg.task_days) {
         let (deleted, hit_cap) = delete_all_batches(pool, cutoff, batch_limit, max_batches).await?;
         report.tasks_deleted = deleted;
         capped |= hit_cap;
     }
-    if cfg.task_output_days > 0 {
-        let cutoff = now - chrono::Duration::days(cfg.task_output_days);
+    if let Some(cutoff) = cutoff(now, cfg.task_output_days) {
         let (cleared, hit_cap) =
             clear_all_regular_output_batches(pool, cutoff, now, batch_limit, max_batches).await?;
         report.outputs_cleared = cleared;
         capped |= hit_cap;
     }
-    if cfg.browser_output_days > 0 {
-        let cutoff = now - chrono::Duration::days(cfg.browser_output_days);
+    if let Some(cutoff) = cutoff(now, cfg.browser_output_days) {
         let (cleared, hit_cap) =
             clear_all_browser_output_batches(pool, cutoff, now, batch_limit, max_batches).await?;
         report.browser_outputs_cleared = cleared;
@@ -505,6 +509,17 @@ mod tests {
             .fetch_one(pool)
             .await
             .unwrap()
+    }
+
+    #[test]
+    fn cutoff_rejects_overflowing_days_without_panicking() {
+        let now = Utc::now();
+        assert!(cutoff(now, i64::MAX).is_none());
+        assert!(cutoff(now, 30).is_some());
+        assert_eq!(
+            cutoff(now, 30),
+            now.checked_sub_signed(chrono::Duration::days(30))
+        );
     }
 
     #[tokio::test]

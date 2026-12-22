@@ -520,9 +520,18 @@ async fn sweeper(pool: sqlx::PgPool, config: Config, events: Arc<TaskEvents>, bu
         }
 
         // 6. Task output and row retention (hourly, after the 24 h delay).
-        let retention_cfg = services::retention::RetentionConfig::from_config(&config);
-        if let Err(e) = services::retention::sweep_task_retention(&pool, retention_cfg).await {
-            tracing::warn!("task retention cleanup failed: {e}");
+        {
+            let pool = pool.clone();
+            let config = config.clone();
+            run_sweeper_step("task_retention", async move {
+                let retention_cfg = services::retention::RetentionConfig::from_config(&config);
+                if let Err(e) =
+                    services::retention::sweep_task_retention(&pool, retention_cfg).await
+                {
+                    tracing::warn!("task retention cleanup failed: {e}");
+                }
+            })
+            .await;
         }
     }
 }
