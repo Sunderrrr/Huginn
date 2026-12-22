@@ -147,8 +147,9 @@ infrastructure: lock down the hub, use TLS, and keep the audit log.
   on the maintainer's machine, outside CI. The worker embeds two public key
   slots (current and next) and refuses an update that is not signed by one of
   them, an artifact whose SHA-256 does not match, or a version **lower than its
-  own**. The shipped public key files are empty, so a worker built from this
-  repository refuses updates until a production key is provisioned. A deliberate
+  own**. `current.pub` holds the public key of this project's releases, and
+  `next.pub` stays empty until a key rotation. A fork that publishes its own
+  releases must replace `current.pub`. A deliberate
   rollback is allowed only through `allow_downgrade_to` in the worker's
   root-only local file. The swap is atomic and rollback-safe. The host allowlist
   guards against SSRF; the signature guards against a replaced binary.
