@@ -6,6 +6,39 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2.0.0] — 2026-12-22
+
+This version groups everything released since 1.10.1, including the 1.10.2 to
+1.11.0 tags. It is a major version because several changes need an action from
+you. Read the upgrade notes before you update the hub.
+
+### Upgrade notes
+- **Back up the database first.** The migrations up to 0019 run when the hub
+  starts, and an older hub cannot use the migrated database. To go back,
+  restore the backup and the old images together.
+- **Check the production secrets.** The hub does not start if two of the four
+  secrets are equal, if one has fewer than 8 different characters, or if the
+  bootstrap admin password is a placeholder or shorter than 12 characters.
+- **Decide how long to keep task data.** The first cleanup runs 24 hours after
+  the upgrade. By default it clears task output after 30 days, browser output
+  after 7 days, and deletes finished tasks after 365 days. Set a duration to
+  `0` to keep that data.
+- **Pending tasks older than 24 hours are cancelled.** Set
+  `HUGINN_PENDING_TASK_MAX_AGE_HOURS` to change the delay.
+- **Replace MCP tokens in time.** Existing tokens expire 90 days after the
+  migration and are limited to the operator role. The stdio MCP server also
+  needs `HUGINN_MCP_USER_TOKEN`.
+- **Set an age key for S3 backups**, or allow unencrypted backups in the
+  settings. Without one of the two, S3 backups are refused.
+- **Deploy the hub and the dashboard together** if you use OIDC, because the
+  login flow between them changed.
+- **Update the workers after the hub.** Existing workers keep the execution
+  mode they have. New workers start in `whitelist` mode, and `custom` or
+  `unrestricted` must also be allowed on the machine itself.
+- **Worker updates must be signed.** If you build your own workers, put your
+  public key in `worker-rs/release-keys/current.pub` first. See
+  [docs/releases.md](docs/releases.md).
+
 ### Security
 - **Workers now embed the project's release public key.** Until now
   `worker-rs/release-keys/current.pub` was empty and a worker built from this
