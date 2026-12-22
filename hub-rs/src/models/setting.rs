@@ -286,11 +286,14 @@ impl Default for SettingValues {
     }
 }
 
-pub async fn get_settings_row(pool: &PgPool) -> Result<Option<Setting>, DbError> {
+pub async fn get_settings_row<'e, E>(executor: E) -> Result<Option<Setting>, DbError>
+where
+    E: sqlx::PgExecutor<'e>,
+{
     let row =
         sqlx::query_as::<_, Setting>(&format!("SELECT {COLUMNS} FROM settings WHERE id = $1"))
             .bind(SETTINGS_SINGLETON_ID)
-            .fetch_optional(pool)
+            .fetch_optional(executor)
             .await?;
     Ok(row)
 }

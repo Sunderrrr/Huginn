@@ -117,7 +117,7 @@ pub async fn create_action_task_tx(
     }
     let normalized = validate_action(action_name, params).map_err(ExecError::Action)?;
     if action_name == "update_worker" {
-        let row = crate::models::setting::get_settings_row(&state.pool).await?;
+        let row = crate::models::setting::get_settings_row(&mut **tx).await?;
         let Some(row) = row else {
             return Err(ExecError::Settings);
         };
@@ -166,7 +166,7 @@ async fn create_custom_action_task_tx(
     idempotency_key: Option<&str>,
 ) -> Result<Task, ExecError> {
     require_active(vm)?;
-    let action = crate::models::custom_action::get_by_name(&state.pool, action_name).await?;
+    let action = crate::models::custom_action::get_by_name(&mut **tx, action_name).await?;
     let Some(action) = action.filter(|a| a.enabled) else {
         return Err(ExecError::Action(format!(
             "unknown action: {}",
@@ -179,7 +179,7 @@ async fn create_custom_action_task_tx(
             py_repr(action_name)
         )));
     }
-    if !crate::models::custom_action::vm_allowed(&state.pool, action.id, vm.id).await? {
+    if !crate::models::custom_action::vm_allowed(&mut **tx, action.id, vm.id).await? {
         return Err(ExecError::Forbidden(format!(
             "VM's tags are not permitted to run {}",
             py_repr(action_name)
@@ -376,13 +376,13 @@ pub async fn create_browser_install_task(
 /// Transactional variant of [`create_browser_install_task`].
 pub async fn create_browser_install_task_tx(
     tx: &mut Transaction<'_, Postgres>,
-    state: &FleetState,
+    _state: &FleetState,
     vm: &VM,
     created_by: &str,
 ) -> Result<(Task, String), ExecError> {
     require_active(vm)?;
     // Never fetch a release here: only the approved pin may be installed.
-    let settings = crate::models::setting::get_settings_row(&state.pool)
+    let settings = crate::models::setting::get_settings_row(&mut **tx)
         .await?
         .ok_or(ExecError::Settings)?;
     if settings.browser_engine_version.is_empty() {
@@ -485,6 +485,170 @@ mod tests {
     use crate::models::enums::WorkerArch;
 
     // ---- exec-mode gating (no database: refusals happen before the queue) ---
+
+    /// A pool with exactly one connection: any code path that checks out a
+    /// second connection while a transaction is open waits for the acquire
+    /// timeout and fails instead of silently borrowing from a larger pool.
+    async fn fresh_single_connection_pool(
+    ) -> Option<(sqlx::PgPool, tokio::sync::MutexGuard<'static, ()>)> {
+        let Ok(url) = std::env::var("HUGINN_TEST_DATABASE_URL") else {
+            eprintln!("skipped: HUGINN_TEST_DATABASE_URL not set");
+            return None;
+        };
+        let guard = crate::db::LIVE_DB_GUARD.lock().await;
+        let pool = crate::db::pool_options(1)
+            .acquire_timeout(std::time::Duration::from_secs(2))
+            .connect(&url)
+            .await
+            .expect("connect");
+        sqlx::query("DROP SCHEMA public CASCADE")
+            .execute(&pool)
+            .await
+            .expect("drop schema");
+        sqlx::query("CREATE SCHEMA public")
+            .execute(&pool)
+            .await
+            .expect("create schema");
+        crate::db::run_migrations(&pool).await.expect("migrations");
+        Some((pool, guard))
+    }
+
+    async fn approved_vm(pool: &sqlx::PgPool, name: &str, mode: ExecMode) -> VM {
+        let vm =
+            crate::models::vm::create(pool, crate::models::vm::VmNew::new(name, WorkerArch::Amd64))
+                .await
+                .expect("create VM");
+        crate::models::vm::approve(pool, vm.id, None)
+            .await
+            .expect("approve VM")
+            .expect("VM exists");
+        crate::models::vm::set_exec_mode(pool, vm.id, mode)
+            .await
+            .expect("set exec mode")
+            .expect("VM is active")
+    }
+
+    #[tokio::test]
+    async fn custom_action_task_uses_only_the_transaction_connection() {
+        let Some((pool, guard)) = fresh_single_connection_pool().await else {
+            return;
+        };
+        let state = FleetState::new(pool.clone(), crate::config::Config::default());
+        let vm = approved_vm(&pool, "vm-custom-action", ExecMode::Custom).await;
+        let tag = crate::models::tag::create_tag(&pool, "prod", "#46d39a")
+            .await
+            .expect("create tag");
+        crate::models::tag::set_vm_tags(&pool, vm.id, &[tag.id])
+            .await
+            .expect("tag VM");
+        let action = crate::models::custom_action::create(
+            &pool,
+            crate::models::custom_action::CustomActionNew {
+                name: "restart-nginx".into(),
+                description: "restart nginx".into(),
+                commands: vec![vec!["systemctl".into(), "restart".into(), "nginx".into()]],
+                created_by: Some("admin".into()),
+                tag_ids: vec![tag.id],
+            },
+        )
+        .await
+        .expect("create custom action");
+
+        let task = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            create_action_task(&state, &vm, &action.name, &params(&[]), "admin", None),
+        )
+        .await
+        .expect("create_action_task deadlocked waiting for a second pool connection")
+        .expect("create_action_task must succeed with a one-connection pool");
+
+        assert_eq!(task.vm_id, vm.id);
+        assert_eq!(task.action_name.as_deref(), Some(action.name.as_str()));
+        let (count,): (i64,) = sqlx::query_as("SELECT count(*) FROM tasks WHERE id = $1")
+            .bind(task.id)
+            .fetch_one(&pool)
+            .await
+            .expect("count task");
+        assert_eq!(count, 1);
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn update_worker_action_uses_only_the_transaction_connection() {
+        let Some((pool, guard)) = fresh_single_connection_pool().await else {
+            return;
+        };
+        let state = FleetState::new(pool.clone(), crate::config::Config::default());
+        crate::models::setting::upsert(
+            &pool,
+            crate::models::setting::SettingValues {
+                target_worker_version: "v1.2.3".into(),
+                target_release_repo: "example/huginn".into(),
+                allowed_release_domains: json!(["github.com"]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("seed settings");
+        let vm = approved_vm(&pool, "vm-update-worker", ExecMode::Unrestricted).await;
+
+        let task = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            create_action_task(&state, &vm, "update_worker", &params(&[]), "admin", None),
+        )
+        .await
+        .expect("update_worker deadlocked waiting for a second pool connection")
+        .expect("update_worker must succeed with a one-connection pool");
+
+        assert_eq!(task.vm_id, vm.id);
+        assert_eq!(task.action_name.as_deref(), Some("update_worker"));
+        assert_eq!(task.payload["target_version"], json!("v1.2.3"));
+        let (count,): (i64,) = sqlx::query_as("SELECT count(*) FROM tasks WHERE id = $1")
+            .bind(task.id)
+            .fetch_one(&pool)
+            .await
+            .expect("count task");
+        assert_eq!(count, 1);
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn browser_install_task_uses_only_the_transaction_connection() {
+        let Some((pool, guard)) = fresh_single_connection_pool().await else {
+            return;
+        };
+        let state = FleetState::new(pool.clone(), crate::config::Config::default());
+        crate::models::setting::upsert(
+            &pool,
+            crate::models::setting::SettingValues {
+                browser_engine_version: "v0.2.4".into(),
+                browser_engine_sha256_amd64: "a".repeat(64),
+                browser_engine_sha256_arm64: "b".repeat(64),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("seed settings");
+        let vm = approved_vm(&pool, "vm-browser-install", ExecMode::Custom).await;
+
+        let (task, version) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            create_browser_install_task(&state, &vm, "admin"),
+        )
+        .await
+        .expect("browser install deadlocked waiting for a second pool connection")
+        .expect("browser install must succeed with a one-connection pool");
+
+        assert_eq!(version, "v0.2.4");
+        assert_eq!(task.vm_id, vm.id);
+        let (count,): (i64,) = sqlx::query_as("SELECT count(*) FROM tasks WHERE id = $1")
+            .bind(task.id)
+            .fetch_one(&pool)
+            .await
+            .expect("count task");
+        assert_eq!(count, 1);
+        drop(guard);
+    }
 
     fn test_state() -> FleetState {
         let pool = crate::db::pool_options(1)

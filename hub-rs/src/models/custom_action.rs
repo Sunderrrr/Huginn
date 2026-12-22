@@ -96,12 +96,15 @@ pub async fn get(pool: &PgPool, action_id: Uuid) -> Result<Option<CustomAction>,
     Ok(row)
 }
 
-pub async fn get_by_name(pool: &PgPool, name: &str) -> Result<Option<CustomAction>, DbError> {
+pub async fn get_by_name<'e, E>(executor: E, name: &str) -> Result<Option<CustomAction>, DbError>
+where
+    E: sqlx::PgExecutor<'e>,
+{
     let row = sqlx::query_as::<_, CustomAction>(&format!(
         "SELECT {COLUMNS} FROM custom_actions WHERE name = $1"
     ))
     .bind(name)
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await?;
     Ok(row)
 }
@@ -218,7 +221,10 @@ pub async fn remove(pool: &PgPool, action_id: Uuid) -> Result<bool, DbError> {
 /// True if the VM carries at least one of the action's allowed tags. An action
 /// with no allowed tags runs nowhere (explicit-scope by design), mirroring
 /// `custom_actions.vm_allowed`.
-pub async fn vm_allowed(pool: &PgPool, action_id: Uuid, vm_id: Uuid) -> Result<bool, DbError> {
+pub async fn vm_allowed<'e, E>(executor: E, action_id: Uuid, vm_id: Uuid) -> Result<bool, DbError>
+where
+    E: sqlx::PgExecutor<'e>,
+{
     let (allowed,): (bool,) = sqlx::query_as(
         "SELECT EXISTS (SELECT 1 FROM custom_action_tags cat \
          JOIN vm_tags vt ON vt.tag_id = cat.tag_id \
@@ -226,7 +232,7 @@ pub async fn vm_allowed(pool: &PgPool, action_id: Uuid, vm_id: Uuid) -> Result<b
     )
     .bind(action_id)
     .bind(vm_id)
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await?;
     Ok(allowed)
 }
