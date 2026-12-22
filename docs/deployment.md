@@ -304,8 +304,10 @@ Releases are signed locally on the maintainer workstation once the draft exists:
 `gh release edit vX.Y.Z --draft=false`. Do not sign with a bare `minisign`
 command: workers also check the version in the signed comment, which the script
 writes. The shipped
-`worker-rs/release-keys/current.pub` and `next.pub` are empty, so a worker built
-from this tree refuses updates until a production public key is provisioned.
+`worker-rs/release-keys/current.pub` holds the public key of this project's
+releases, and `next.pub` is empty until a key rotation. If you publish your own
+releases, replace `current.pub` with your own public key
+before you build.
 Locally, `deploy/build-artifacts.sh` produces the same artifacts for the
 self-hosted `/dist` route. Its `checksums.txt` must be signed there too. Key
 rotation is described in [releases.md](releases.md).

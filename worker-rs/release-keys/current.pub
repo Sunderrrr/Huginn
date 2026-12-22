@@ -1,3 +1,2 @@
-# No production worker release public key has been provisioned yet.
-# Put the current minisign public key here (untrusted comment + base64 key)
-# when the production signing key exists. Until then, updates are refused.
+untrusted comment: minisign public key ADB4C55B71E30FB5
+RWS1D+NxW8W0rVe5HCwst7icCpRH4dU5CybMNRN3UEH1V4GHoFLnqagS

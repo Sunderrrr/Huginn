@@ -186,8 +186,8 @@ sqlx 0.8 keeps in `Cargo.lock`.
   alone.
 - **Worker updates are signed**: the checksums manifest must match an embedded
   public key, and downgrades are refused unless a root-only local exception is
-  set. The shipped public key files are empty, so workers built from this tree
-  refuse updates until a production key is provisioned.
+  set. `current.pub` holds the project
+  release public key; `next.pub` stays empty until a key rotation.
 - **The worker service runs as root** by design (service restart,
   self-replacement, engine install). `/opt/huginn/obscura` and `/etc/huginn`
   must stay root-owned. The browser engine itself runs under a dynamic

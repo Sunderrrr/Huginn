@@ -7,6 +7,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Security
+- **Workers now embed the project's release public key.** Until now
+  `worker-rs/release-keys/current.pub` was empty and a worker built from this
+  repository refused every update. From this version on, a worker accepts only
+  updates signed with the matching key. If you build and publish your own
+  worker releases, replace `current.pub` with your own public key.
 - **You can check where a published worker binary comes from.** The release
   workflow adds a GitHub build attestation to each worker binary and to
   `checksums.txt`. `gh attestation verify` shows the workflow run and the commit
@@ -779,7 +784,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   first mode adopted by older workers, task cancellation at claim and the
   sweeper behaviour, per-user MCP tokens capped at operator with expiry, rate
   profiles and trusted-proxy limits, the browser engine systemd sandbox and
-  network policy, signed worker updates with empty shipped key files, the
+  network policy, signed worker updates, the
   versioned audit chain and exported anchors, admin-approved Obscura releases,
   and installers that pin the script and CA fingerprints without changing the
   system trust store.

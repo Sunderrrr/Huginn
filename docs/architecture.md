@@ -63,9 +63,8 @@ single source of truth:
   every 15 minutes, to be stored on another machine.
 - **Versioning** — the target worker version and the release-host allowlist
   (SSRF guard for update downloads). Updates are minisign-signed and never
-  downgrade without a root-only local exception. The shipped release public key
-  files are empty, so workers refuse updates until a production key is
-  provisioned.
+  downgrade without a root-only local exception. Workers embed the release public key
+  from `current.pub`; `next.pub` stays empty until a key rotation.
 
 A background sweeper re-queues stuck idempotent tasks, marks other stuck tasks
 failed, dead-letters after the retry budget, cancels pending tasks older than
@@ -186,7 +185,7 @@ and killed with the task, so nothing is left listening after it.
 |---|---|---|
 | The hub prints an audit anchor to its standard output every 15 minutes. Storing it elsewhere is the operator's job. | Without stored anchors, a full rewrite of the chain in the database is not detected. With them, a direct database rewrite is detected only for rows older than the last stored anchor, and not at all by an attacker who also controls the anchor host. Rows written before migration 0013 do not protect their timestamp. | [security.md](security.md#auditability) |
 | The Obscura release is trusted on first download from its upstream GitHub project, then pinned by an admin. | Huginn verifies that the binary matches the pinned digest, not that upstream is honest. | [browser.md](browser.md) |
-| Worker releases are signed with minisign; two public key slots (current and next) are embedded. | The shipped key files are empty, so workers refuse updates until a production key is provisioned. A stolen current key can sign updates until every worker runs a release that drops it. | [deployment.md](deployment.md) |
+| Worker releases are signed with minisign; two public key slots (current and next) are embedded. | `current.pub` holds the project public key and `next.pub` is empty until a rotation, so a lost private key means running the installer again on each host. A stolen current key can sign updates until every worker runs a release that drops it. | [deployment.md](deployment.md) |
 | Each browser task runs the engine in a transient systemd unit with its own random loopback address in `127.64.0.0/10`, the only loopback address it may use. | A compromised engine can reach a VM service listening on `0.0.0.0` through that address. A service bound to `127.0.0.1` stays unreachable. Private LAN access is a root-only local opt-in. | [browser.md](browser.md#security-model) |
 | A worker enforces a local exec-mode ceiling (`max_exec_mode`) in its root-only `worker.json` and reports it in every heartbeat. | New installs default to `whitelist`. A worker installed before the ceiling existed adopts the first mode received from the hub after the update. The dashboard shows the requested mode alongside the local limit and the stricter effective mode. The reported value is informational and never used to authorize a task. | [enrollment.md](enrollment.md#local-execution-ceiling-max_exec_mode) |
 
