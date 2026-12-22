@@ -6,6 +6,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- **A CDN in front of the hub no longer serves an old Windows worker.**
+  Cloudflare caches `.exe` files by default, so an update within a few hours
+  of the previous one failed with a checksum mismatch. Caddy now sends
+  `Cache-Control: no-store` for `/dist`. After the upgrade, purge the CDN cache
+  once or wait for the old copy to expire.
+
 ## [2.0.0] — 2026-12-22
 
 This version groups everything released since 1.10.1, including the 1.10.2 to
