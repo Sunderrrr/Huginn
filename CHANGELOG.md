@@ -33,7 +33,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   after `HUGINN_TASK_RETENTION_DAYS` (365 days). Set a value to `0` to keep
   that data. Unfinished tasks and the audit log are never touched. After the
   upgrade, the hub logs how many rows match and waits 24 hours before the
-  first cleanup. Then it runs every hour, 500 rows at a time, and audits each
+  first cleanup. Then it runs every hour in sweeps of at most 20 batches of 500
+  rows, continuing on the next tick if a sweep hits the cap, and audits each
   run that changed something (migration 0017). The task API returns
   `output_deleted` and the dashboard shows "Output deleted".
 - **Caddy no longer asks Let's Encrypt for a certificate it does not need.**
