@@ -188,8 +188,16 @@ impl Config {
     /// Boolean and numeric parsing mirrors pydantic's coercion loosely but
     /// strictly enough for deployment env files.
     pub fn from_env() -> Result<Self, String> {
+        Self::from_vars(std::env::vars_os())
+    }
+
+    /// Load from the given `HUGINN_*` variables, starting from defaults.
+    pub fn from_vars<I>(vars: I) -> Result<Self, String>
+    where
+        I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    {
         let mut c = Config::default();
-        let envs = read_huginn_env(std::env::vars_os())?;
+        let envs = read_huginn_env(vars)?;
         let get = |name: &str| envs.get(name).cloned();
 
         if let Some(v) = get("HUGINN_ENV") {
@@ -654,6 +662,56 @@ mod tests {
         let err = normalize_env("staging").expect_err("unsupported HUGINN_ENV must refuse startup");
         assert!(
             err.contains("HUGINN_ENV"),
+            "error must name the variable: {err}"
+        );
+    }
+
+    #[test]
+    fn from_vars_loads_supported_huginn_env_values() {
+        for (raw, expected_prod) in [
+            ("prod", true),
+            ("PRODUCTION", true),
+            (" dev ", false),
+            ("development", false),
+            ("TEST", false),
+        ] {
+            let config = Config::from_vars([(
+                std::ffi::OsString::from("HUGINN_ENV"),
+                std::ffi::OsString::from(raw),
+            )])
+            .unwrap_or_else(|err| panic!("HUGINN_ENV={raw:?} must load: {err}"));
+            assert_eq!(config.is_prod(), expected_prod, "HUGINN_ENV={raw:?}");
+        }
+    }
+
+    #[test]
+    fn from_vars_rejects_unsupported_huginn_env() {
+        let err = Config::from_vars([(
+            std::ffi::OsString::from("HUGINN_ENV"),
+            std::ffi::OsString::from("staging"),
+        )])
+        .expect_err("HUGINN_ENV=staging must refuse startup");
+        assert!(
+            err.contains("HUGINN_ENV"),
+            "error must name the variable: {err}"
+        );
+    }
+
+    #[test]
+    fn from_vars_rejects_unsupported_jwt_algorithm() {
+        let err = Config::from_vars([
+            (
+                std::ffi::OsString::from("HUGINN_ENV"),
+                std::ffi::OsString::from("dev"),
+            ),
+            (
+                std::ffi::OsString::from("HUGINN_JWT_ALGORITHM"),
+                std::ffi::OsString::from("RS256"),
+            ),
+        ])
+        .expect_err("HUGINN_JWT_ALGORITHM=RS256 must refuse startup");
+        assert!(
+            err.contains("HUGINN_JWT_ALGORITHM"),
             "error must name the variable: {err}"
         );
     }
