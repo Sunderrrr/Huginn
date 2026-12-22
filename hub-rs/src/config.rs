@@ -7,6 +7,9 @@ use std::collections::{HashMap, HashSet};
 /// Minimum length for the human-typed bootstrap admin password.
 const BOOTSTRAP_ADMIN_PASSWORD_MIN_LEN: usize = 12;
 
+/// Upper bound for the retention window settings (100 years).
+pub const MAX_RETENTION_DAYS: i64 = 36_500;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     // Core
@@ -478,6 +481,7 @@ fn parse_retention_days(raw: &str, fallback: i64) -> i64 {
         .parse::<i64>()
         .ok()
         .filter(|value| *value >= 0)
+        .map(|value| value.min(MAX_RETENTION_DAYS))
         .unwrap_or(fallback)
 }
 
@@ -934,5 +938,34 @@ mod tests {
         assert_eq!(parse_retention_days(" 12 ", 30), 12);
         assert_eq!(parse_retention_days("-1", 30), 30);
         assert_eq!(parse_retention_days("bad", 30), 30);
+    }
+
+    #[test]
+    fn retention_days_never_exceed_max() {
+        for raw in ["100000000", &i64::MAX.to_string()] {
+            let parsed = parse_retention_days(raw, 30);
+            assert_eq!(
+                parsed, MAX_RETENTION_DAYS,
+                "parse_retention_days({raw:?}) returned {parsed}"
+            );
+        }
+        let config = Config::from_vars([
+            (
+                std::ffi::OsString::from("HUGINN_TASK_OUTPUT_RETENTION_DAYS"),
+                std::ffi::OsString::from("100000000"),
+            ),
+            (
+                std::ffi::OsString::from("HUGINN_TASK_RETENTION_DAYS"),
+                std::ffi::OsString::from("100000000"),
+            ),
+            (
+                std::ffi::OsString::from("HUGINN_BROWSER_OUTPUT_RETENTION_DAYS"),
+                std::ffi::OsString::from("100000000"),
+            ),
+        ])
+        .expect("config parses");
+        assert_eq!(config.task_output_retention_days, MAX_RETENTION_DAYS);
+        assert_eq!(config.task_retention_days, MAX_RETENTION_DAYS);
+        assert_eq!(config.browser_output_retention_days, MAX_RETENTION_DAYS);
     }
 }

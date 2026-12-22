@@ -31,7 +31,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   by default), and the screenshots and steps of browser tasks after
   `HUGINN_BROWSER_OUTPUT_RETENTION_DAYS` (7 days). It deletes finished tasks
   after `HUGINN_TASK_RETENTION_DAYS` (365 days). Set a value to `0` to keep
-  that data. Unfinished tasks and the audit log are never touched. After the
+  that data. Values above 36,500 days (100 years) are capped at 36,500 days. Unfinished tasks
+  and the audit log are never touched. After the
   upgrade, the hub logs how many rows match and waits 24 hours before the
   first cleanup. Then it runs every hour in sweeps of at most 20 batches of 500
   rows, continuing on the next tick if a sweep hits the cap, and audits each
