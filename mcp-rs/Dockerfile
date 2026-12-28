@@ -1,7 +1,7 @@
 # Huginn MCP server image (Rust).
 # Base images pinned by digest (a tag can be re-pointed silently, a digest
 # cannot); Dependabot keeps them current (.github/dependabot.yml).
-FROM rust:1-slim@sha256:1a939748a7cbab172de91a014e3804a97af1394a8c844faa67fce9401c4e40fb AS build
+FROM rust:1-slim@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269b7be7b27cfb4d72062e AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
