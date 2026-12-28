@@ -17,7 +17,7 @@ RUN cargo build --release --locked
 
 # Runtime: debian slim + CA roots (OIDC/HTTPS outcalls). Runs unprivileged
 # like the Python hub did (uid 10001).
-FROM debian:stable-slim@sha256:a717a33469731894e77e912ea7d714e27c2dc38ee6554fd1a3102e92999cfc66
+FROM debian:stable-slim@sha256:09afc6087a444deec19abd798c3329eb75ced50e45e37455e4fe638ef4bc84db
 # The digest pins the base image; upgrade picks up Debian security fixes
 # published since.
 RUN apt-get update \
